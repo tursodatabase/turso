@@ -96,6 +96,55 @@ pub struct CostModelParams {
     /// Estimated bytes per row for hash table spill estimation.
     pub(super) hash_bytes_per_row: f64,
 
+    // === Hash Search Cost ===
+    // The three costs of a hash search (`HashSearch` in plan.rs) are measured.
+    // A cost of 0.003 is the work of `cpu_cost_per_row` for one row of a
+    // scan: 490 instructions, or 0.049 microseconds on the machine of the
+    // measurements.
+    /// CPU cost to add one row to the hash table of a hash search: the key,
+    /// the payload columns and the insert. The cost of the scan that reads
+    /// the row is not a part of it. A build took 0.26 to 0.31 microseconds
+    /// for each row of four tables of the IMDB data (134,000 to 1,380,000
+    /// rows), the scan included. The insert alone was 1,370 instructions
+    /// with callgrind: the time also has the allocation of each entry and
+    /// the cache misses of a large table.
+    pub(super) hash_search_build_row_cost: f64,
+
+    /// CPU cost of one search of the hash table of a hash search: the key of
+    /// the outer row, its hash and the read of the bucket (1,100 to 1,570
+    /// instructions with callgrind).
+    pub(super) hash_search_probe_cost: f64,
+
+    /// CPU cost of one row that a hash search gives: the comparison of the
+    /// key and the copy of the payload columns to registers (480 and about
+    /// 600 instructions with callgrind). One search with its row took 0.23
+    /// to 0.25 microseconds on tables of 134,000 and 235,000 rows, and 0.34
+    /// to 0.35 microseconds on tables of 901,000 and 1,380,000 rows with
+    /// keys in no order.
+    pub(super) hash_search_match_cost: f64,
+
+    /// CPU cost of one page that a search reads because the page is not in
+    /// the page cache of Turso, when the file cache of the operating system
+    /// has the page. The rule for the moment of the build of a hash search
+    /// counts these pages (`HashSearchBuildRule`).
+    ///
+    /// Measured on the IMDB data, with searches for values in no order and
+    /// page caches of 2,000 pages and of 200,000 pages or more. The time of
+    /// one search and the pages that one search read:
+    ///
+    /// ```text
+    /// searches                           small cache       large cache
+    /// rowid of title (2.5 million rows)  1.15 us, 0.56     0.73 us, 0.02
+    /// index of aka_name (901,000 rows)   0.98 us, 0.29     0.75 us, 0.00
+    /// index of movie_info_idx            0.83 us, 0.25     0.63 us, 0.00
+    /// ```
+    ///
+    /// The difference is 0.78 to 0.82 microseconds for one page. A page
+    /// that the file cache of the operating system does not have costs
+    /// more: then the build of the hash table comes later than the best
+    /// moment.
+    pub(super) hash_search_page_read_cost: f64,
+
     // === Join Optimization ===
     /// Selectivity heuristic factor for closed ranges (e.g., `x > 5 AND x < 10`).
     /// Applied when both lower and upper bounds exist on an index column.
@@ -139,6 +188,12 @@ impl CostModelParams {
             hash_insert_cost: 0.002,
             hash_lookup_cost: 0.003,
             hash_bytes_per_row: 100.0,
+
+            // Hash search costs
+            hash_search_build_row_cost: 0.0155,
+            hash_search_probe_cost: 0.008,
+            hash_search_match_cost: 0.0065,
+            hash_search_page_read_cost: 0.049,
 
             // Join optimization
             closed_range_selectivity_factor: 0.2,
@@ -268,6 +323,16 @@ impl CostModelParams {
             ("hash_cpu_cost", self.hash_cpu_cost),
             ("hash_insert_cost", self.hash_insert_cost),
             ("hash_lookup_cost", self.hash_lookup_cost),
+            (
+                "hash_search_build_row_cost",
+                self.hash_search_build_row_cost,
+            ),
+            ("hash_search_probe_cost", self.hash_search_probe_cost),
+            ("hash_search_match_cost", self.hash_search_match_cost),
+            (
+                "hash_search_page_read_cost",
+                self.hash_search_page_read_cost,
+            ),
         ];
 
         for (name, val) in cost_params {

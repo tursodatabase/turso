@@ -48,6 +48,7 @@ mod body;
 mod close;
 mod conditions;
 mod hash;
+mod hash_search;
 mod in_seek;
 mod init;
 mod multi_index;
@@ -58,7 +59,11 @@ use body::emit_unmatched_row_conditions_and_loop;
 pub(crate) use body::LoopBodyEmitter;
 pub(super) use close::emit_null_rows;
 pub(crate) use close::CloseLoop;
-use close::{emit_autoindex, AutoIndexResult};
+use close::{emit_autoindex, emit_table_read_advance, AutoIndexResult};
+use hash_search::{
+    close_hash_search_loop, end_hash_search, init_hash_search, open_hash_search_loop,
+};
+pub(in crate::translate) use hash_search::{HashSearchMetadata, HashSearchRegisters};
 use in_seek::{
     emit_in_seek_end, emit_in_seek_key, emit_in_seek_start, emit_in_values_loop_start,
     open_in_seek_source_cursor,
@@ -66,6 +71,7 @@ use in_seek::{
 pub(crate) use init::{init_distinct, InitLoop};
 use multi_index::emit_multi_index_scan_loop;
 pub(crate) use open::OpenLoop;
+use open::{emit_table_read_start, TableReadCursors};
 use seek::{InValuesSkip, SeekEmitter};
 
 #[derive(Debug)]

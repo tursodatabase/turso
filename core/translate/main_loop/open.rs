@@ -124,6 +124,28 @@ impl OpenLoop {
                 table.resolve_cursors(program, mode.clone())?;
 
             match &table.op {
+                _ if table.hash_search.is_some() => open_hash_search_loop(
+                    program,
+                    t_ctx,
+                    table_references,
+                    predicates,
+                    table,
+                    table
+                        .hash_search
+                        .as_deref()
+                        .expect("the arm is for a table with a hash search"),
+                    joined_table_index,
+                    TableReadCursors {
+                        table_cursor_id,
+                        index_cursor_id,
+                        temp_cursor_id,
+                    },
+                    LoopLabels {
+                        loop_start,
+                        loop_end,
+                        next,
+                    },
+                )?,
                 Operation::HashJoin(hash_join_op) => {
                     let live_table_ids = live_table_ids.get_or_insert_with(|| {
                         join_order.iter().map(|member| member.table_id).collect()

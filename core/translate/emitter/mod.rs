@@ -14,7 +14,10 @@ use super::{
         translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
-    main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
+    main_loop::{
+        HashSearchMetadata, HashSearchRegisters, LeftJoinMetadata, LoopLabels, RightJoinMetadata,
+        SemiAntiJoinMetadata,
+    },
     order_by::SortMetadata,
     plan::{
         BitSet, HashJoinType, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
@@ -173,6 +176,9 @@ pub struct Resolver<'a> {
     /// `PRAGMA optimizer_options` has `ignore_column_stats`: the optimizer
     /// does not use the statistics of columns.
     pub(super) ignore_column_stats: bool,
+    /// `PRAGMA optimizer_options` has `no_hash_search`: the optimizer gives
+    /// no hash search to a table of a join.
+    pub(super) no_hash_search: bool,
     /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
     pub(super) defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
@@ -441,6 +447,7 @@ impl<'a> Resolver<'a> {
             dqs_dml,
             automatic_index: true,
             ignore_column_stats: false,
+            no_hash_search: false,
             defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
@@ -534,6 +541,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             ignore_column_stats: self.ignore_column_stats,
+            no_hash_search: self.no_hash_search,
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
@@ -558,6 +566,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             ignore_column_stats: self.ignore_column_stats,
+            no_hash_search: self.no_hash_search,
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
@@ -1236,6 +1245,12 @@ pub struct TranslateCtx<'a> {
     pub(super) meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
     pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
+    /// The registers of the state of the hash search of a table, stored by
+    /// the setup of the loops.
+    pub(super) meta_hash_search_registers: SmallVec<[Option<HashSearchRegisters>; 1]>,
+    /// Metadata stored during `open_loop` for a table with a hash search,
+    /// consumed by `close_loop`.
+    pub(super) meta_hash_searches: SmallVec<[Option<HashSearchMetadata>; 1]>,
     pub(super) unsafe_testing: bool,
 }
 
@@ -1277,6 +1292,8 @@ impl<'a> TranslateCtx<'a> {
             cdc_cursor_id: None,
             meta_window: None,
             meta_in_seeks: (0..table_count).map(|_| None).collect(),
+            meta_hash_search_registers: (0..table_count).map(|_| None).collect(),
+            meta_hash_searches: (0..table_count).map(|_| None).collect(),
             unsafe_testing,
         }
     }

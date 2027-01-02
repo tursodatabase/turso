@@ -96,6 +96,51 @@ Rowid range searches show their lower bound first, for example `(rowid>? AND row
 | `CORRELATED SCALAR SUBQUERY` | A correlated subquery that returns a single value |
 | `MATERIALIZE name` | The rows of a CTE or FROM clause subquery are stored in a temporary table before the steps that read it. Its child steps are the plan of the subquery's body |
 
+### Hash table on a table of a join
+
+A join can read a table with a hash table in place of an index. The statement reads each
+row of the table one time, and puts the rows that pass the conditions of the table into a
+hash table in memory. The key of the hash table is the column that the join compares with
+a column of an earlier table. Then one search of the hash table replaces one search of the
+index.
+
+A search of an index is fast when its pages are in the page cache. It is slow when the
+table is larger than the page cache and the join searches for values in no order: then
+most searches read a page from the file. A search of a hash table reads no page, but the
+build of the hash table reads the complete table. Thus the statement starts with the index
+and counts the pages that its searches read from the file. It builds the hash table when
+these page reads have cost as much as the build. A statement with few searches, or with
+searches that find their pages in the page cache, builds no hash table.
+
+The statement returns the same rows in the same order with the hash table and without it.
+Only its run time changes. The plan is the plan with the index, so `EXPLAIN QUERY PLAN`
+shows the step with the index. `EXPLAIN QUERY PLAN FORMAT=JSON` adds a `hash_search` field
+to that step:
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT count(*) FROM orders o JOIN customers c ON c.region_id = o.region_id;
+-- SCAN orders AS o
+-- SEARCH c USING INDEX idx_customers_region (region_id=?)
+```
+
+The optimizer gives a table a hash table only when all of these conditions are true:
+
+- `ANALYZE` stored the number of rows of the table.
+- The estimated size of the hash table is not more than its memory (64 MB).
+- The table is an ordinary table with a rowid, and the join is an inner join or a left
+  join.
+- The join reads the table with a search of the rowid, with a search that has an equality
+  for each column of an index, or with a scan.
+- The index of the search is not a partial index, and it has no expression column.
+
+If the hash table gets larger than its memory during the build, the statement removes it
+and continues without it.
+
+The option `no_hash_search` of
+[PRAGMA optimizer_options](/docs/sql-reference/pragmas#pragma-optimizer_options) turns
+the hash table off.
+
 ## Examples
 
 ### Comparing Query Plans

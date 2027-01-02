@@ -4154,6 +4154,7 @@ fn bind_insert_returning(
             namespace,
             indexed: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
         }],

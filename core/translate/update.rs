@@ -348,6 +348,7 @@ pub(super) fn bind_update(
         namespace,
         indexed,
         plan_estimate: None,
+        hash_search: None,
         row_filter: None,
         permissions: None,
     };

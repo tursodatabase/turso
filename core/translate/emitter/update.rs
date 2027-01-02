@@ -552,6 +552,7 @@ fn prepare_update_write_phase(
                 namespace: NamespaceRef::root_of(MAIN_DB_ID),
                 indexed: None,
                 plan_estimate: None,
+                hash_search: None,
                 row_filter: None,
                 permissions: None,
             }],

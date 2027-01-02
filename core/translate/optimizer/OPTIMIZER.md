@@ -155,6 +155,55 @@ The part is for a seek key that has each column that the join makes equal.
 A hash join scans its probe table one time or more.
 Thus the join step makes a hash join only when the best other access method costs more than one scan of the table, and then the cost decides.
 
+### Hash table on a table of a join
+
+A table of the selected plan can have a hash search (`HashSearch` in `plan.rs`, `hash_search.rs`).
+The join order search does not see it, so the plan is the plan without it.
+The statement builds a hash table on the table one time, with the conditions that read only that table.
+Then it searches the hash table for each row of the tables before.
+This is the direction of a hash join of PostgreSQL with a base table as the inner side (`initial_cost_hashjoin()` and `final_cost_hashjoin()` in `costsize.c`).
+The hash join of `access_method.rs` has the other direction: its hash table holds rows of the tables before, and it scans the right table.
+
+PostgreSQL selects a hash join from the estimate of the outer rows.
+Here, the statement selects at run time.
+It starts with the access method of the table (the other access), and it builds the hash table when the searches with that access have cost as much as the build.
+This is the rule of the ski rental problem: the statement pays at most two times the cost of the best choice, for each number of searches.
+Thus an estimate of the tables before that is too low or too high does not decide.
+The rule is a decision of this implementation.
+
+The cost of the searches that ran is measured, not estimated.
+The cursors of the other access count two things (`BTreeCursor::page_reads`, `BTreeCursor::root_searches`):
+
+- The pages that they read from outside the page cache.
+- The searches that started at the root page. A search for a key of the leaf page that the cursor is on does not start there.
+
+The optimizer cannot estimate these numbers well.
+They depend on the order of the values that the statement searches for, and on the pages that stay in the page cache.
+The instruction `HashSearchDecide` reads the counts one time for 64 searches.
+It gives each page read the cost `hash_search_page_read_cost`, and each search from the root the cost of `search_cpu_cost()`.
+It subtracts the cost of the same number of searches of the hash table.
+
+These are measurements on the IMDB data, in microseconds for one search, with a page cache of 2,000 pages:
+
+| Access | Values | Rows of the table | B-tree | Hash table |
+| --- | --- | --- | --- | --- |
+| Index and table row | No order | 901,000 | 1.31 | 0.34 |
+| Index and table row | No order | 1,380,000 | 1.51 | 0.35 |
+| Index and table row | In order | 901,000 | 0.26 | 0.18 |
+| Index and table row | In order | 1,380,000 | 0.27 | 0.25 |
+| Rowid | No order | 2,500,000 | 1.15 | |
+| Rowid | In order | 2,500,000 | 0.17 | |
+
+One page that is not in the page cache costs 0.78 to 0.82 microseconds when the file cache of the operating system has it.
+The build costs 0.26 to 0.31 microseconds for each row.
+
+A table gets a hash search only when these conditions are true:
+
+- `ANALYZE` stored its number of rows, and the estimate of the hash table is not larger than its memory budget (`DEFAULT_MEM_BUDGET`). If the build finds that the hash table is larger, the statement removes it and continues with the other access.
+- The other access gives the rows of one search in the order of the rowid: a search of the rowid, a search with an equality for each column of an index, or a scan of the table. The build reads the table in the order of the rowid, so the hash table gives the rows of one search in that order too. Thus the statement returns the same rows in the same order for each moment of the build, and a plan can use the order of the other access.
+- The index of the other access is not a partial index, and it has no expression column. The loop of the table does not test the condition of a partial index, and a hash table of the complete table would need that test on each of its rows.
+- The key terms and the conditions of the build cannot fail for a row that no search finds.
+
 ### Rows of a join
 
 The number of rows of the join of a set of tables does not depend on the table order.
@@ -342,5 +391,6 @@ This keeps large query output out of benchmark logs.
 - `cost.rs` estimates rows and execution work.
 - `cardinality.rs` estimates the rows of the join of a set of tables.
 - `join.rs` searches table orders and estimates the cost of join prefixes.
+- `hash_search.rs` decides which tables of a join can have a hash search, and the rule for the moment of the build.
 - `order.rs` finds plans that can remove sorting.
 - `unnest.rs` changes supported subqueries into joins.

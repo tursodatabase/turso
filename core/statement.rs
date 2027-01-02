@@ -374,6 +374,46 @@ impl Statement {
         hash_builds
     }
 
+    /// Makes each hash search of the statement build its hash table after
+    /// `searches` searches with the other access of its table, whatever
+    /// these searches cost, and returns the number of hash searches of the
+    /// statement.
+    #[cfg(feature = "test_helper")]
+    pub fn set_hash_search_build_after(&mut self, searches: u64) -> usize {
+        let mut hash_searches = 0;
+        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
+            if let vdbe::insn::Insn::HashSearchDecide { data } = insn {
+                data.rule = vdbe::insn::HashSearchBuildRule {
+                    build_cost: searches,
+                    other_search_cost: 1,
+                    hash_search_cost: 0,
+                    page_read_cost: 0,
+                    root_search_cost: 0,
+                };
+                hash_searches += 1;
+            }
+        }
+        hash_searches
+    }
+
+    /// Sets the memory of the hash table of each hash search of the
+    /// statement, and returns the number of these hash tables. A hash table
+    /// that gets larger stops its build, and the statement continues with
+    /// the other access of the table.
+    #[cfg(feature = "test_helper")]
+    pub fn set_hash_search_mem_budget(&mut self, bytes: usize) -> usize {
+        let mut hash_searches = 0;
+        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
+            if let vdbe::insn::Insn::HashBuild { data } = insn {
+                if data.pc_if_over_budget.is_some() {
+                    data.mem_budget = bytes;
+                    hash_searches += 1;
+                }
+            }
+        }
+        hash_searches
+    }
+
     /// Each place in the program that compares values, with the collation it
     /// compares them with: the instructions, and the keys of the ephemeral
     /// indexes. Functions and aggregates that never compare values carry an

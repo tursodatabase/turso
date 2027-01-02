@@ -370,6 +370,9 @@ pub(super) fn plan_satisfies_order_target(
                 index: index_opt,
                 build_index,
                 constraint_refs,
+                // A hash search gives the rows in the order of the access
+                // here ([crate::translate::plan::HashSearch]).
+                hash_search: _,
             } => {
                 if *build_index {
                     let constraint_refs = usable_constraints_for_lhs_mask(

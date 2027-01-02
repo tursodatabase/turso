@@ -282,6 +282,150 @@ pub struct HashBuildData {
     pub(crate) num_payload: usize,
     /// Whether to track which entries are matched (for FULL OUTER JOIN).
     pub(crate) track_matched: bool,
+    /// Where to jump when a row does not fit `mem_budget`. With a target, the
+    /// hash table does not spill to disk: the program closes it and reads the
+    /// rows in a different way. `None` lets the hash table spill.
+    pub(crate) pc_if_over_budget: Option<BranchOffset>,
+}
+
+/// Where an entry of a hash table has the value of a column of a cursor that
+/// reads its row from the hash table ([Insn::HashRowCursors]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HashRowColumn {
+    /// The rowid of the entry.
+    Rowid,
+    /// The column at this position of the record of the entry.
+    Record(u32),
+}
+
+/// Data for HashRowCursors instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct HashRowCursorsData {
+    pub(crate) hash_table_id: usize,
+    /// Each cursor with the place of each of its columns in an entry. `None`
+    /// is a table cursor: the record of an entry has the columns of the
+    /// table at their positions.
+    pub(crate) cursors: Vec<(CursorID, Option<Arc<[HashRowColumn]>>)>,
+}
+
+/// When a statement builds the hash table of a hash search
+/// ([Insn::HashSearchDecide]).
+///
+/// The statement searches the table with its other access first. It adds
+/// the cost that these searches have above the cost of the same number of
+/// searches of the hash table, and it builds the hash table when the sum has
+/// reached the cost of the build. From then on, a search of the hash table
+/// replaces each search with the other access.
+///
+/// This is the rule of the ski rental problem: rent until the rent that is
+/// paid is the price, then buy. The statement then pays at most two times
+/// the cost of the best choice that knows the number of searches, whatever
+/// that number is. Thus the moment of the build does not depend on the
+/// estimate of the rows of the tables before. The rule is a decision of
+/// this implementation, and its text was not read from a source.
+///
+/// The statement measures the two parts of the cost of a search of a B-tree
+/// that the optimizer cannot estimate well, with counts of the cursors of
+/// the other access:
+///
+/// - The pages that a cursor read from outside the page cache
+///   (`BTreeCursor::page_reads`). They are few when the B-tree is in the
+///   page cache, and when the statement searches for keys in the order of
+///   the B-tree.
+/// - The searches of a cursor that started at the root page
+///   (`BTreeCursor::root_searches`). A search for a key of the leaf page
+///   that the cursor is on does not start there and costs much less. The
+///   cursor of the table does one search for each row that an index search
+///   gives, also for a row that fails a condition of the table. The hash
+///   table has only the rows that pass these conditions.
+///
+/// The costs have the unit of the cost model of the optimizer, times
+/// [HashSearchBuildRule::COST_UNIT].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashSearchBuildRule {
+    /// The cost of the build: the scan of the table and the insert of each
+    /// row.
+    pub(crate) build_cost: u64,
+    /// The part of the cost of one search with the other access that the
+    /// statement does not measure: the rows of a scan of the table. It is 0
+    /// for a search of a B-tree.
+    pub(crate) other_search_cost: u64,
+    /// The cost of one search of the hash table, with its rows.
+    pub(crate) hash_search_cost: u64,
+    /// The cost of one page that a cursor of the other access reads from
+    /// outside the page cache.
+    pub(crate) page_read_cost: u64,
+    /// The cost of one search of a cursor of the other access that starts at
+    /// the root page.
+    pub(crate) root_search_cost: u64,
+}
+
+impl HashSearchBuildRule {
+    /// The number that a cost of 1.0 of the cost model has in a rule.
+    pub(crate) const COST_UNIT: f64 = 1e6;
+
+    /// The statement looks at the counts of the cursors one time for this
+    /// number of searches. The check costs about as much as one search of a
+    /// hash table, so it adds less than 2% to the cheapest searches, and the
+    /// build comes at most this number of searches late.
+    const SEARCHES_BETWEEN_CHECKS: u64 = 64;
+
+    /// The cost that `searches` searches with the other access had above
+    /// the same number of searches of the hash table, when the cursors of
+    /// the other access read `page_reads` pages from outside the page cache
+    /// and started `root_searches` searches at the root page.
+    fn cost_above_hash_searches(&self, searches: u64, page_reads: u64, root_searches: u64) -> u64 {
+        searches
+            .saturating_mul(self.other_search_cost)
+            .saturating_add(page_reads.saturating_mul(self.page_read_cost))
+            .saturating_add(root_searches.saturating_mul(self.root_search_cost))
+            .saturating_sub(searches.saturating_mul(self.hash_search_cost))
+    }
+
+    /// The number of searches that the statement runs with the other access
+    /// before it looks at the counts again, after `searches` searches with
+    /// the counts `page_reads` and `root_searches`. `None` when the cost of
+    /// these searches has reached the cost of the build.
+    pub(super) fn searches_to_next_check(
+        &self,
+        searches: u64,
+        page_reads: u64,
+        root_searches: u64,
+    ) -> Option<u64> {
+        let cost = self.cost_above_hash_searches(searches, page_reads, root_searches);
+        let remaining = self.build_cost.checked_sub(cost).filter(|cost| *cost > 0)?;
+        Some(
+            match self.other_search_cost.saturating_sub(self.hash_search_cost) {
+                0 => Self::SEARCHES_BETWEEN_CHECKS,
+                // The part of the cost that the statement does not measure
+                // reaches the cost of the build after this number of
+                // searches.
+                search_cost => remaining
+                    .div_ceil(search_cost)
+                    .min(Self::SEARCHES_BETWEEN_CHECKS),
+            },
+        )
+    }
+}
+
+/// Data for HashSearchDecide instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct HashSearchDecideData {
+    /// The register that is not 0 when the hash table is built.
+    pub(crate) use_hash_reg: usize,
+    /// The register that counts down the searches to the next run of the
+    /// instruction.
+    pub(crate) countdown_reg: usize,
+    /// The register with the number of searches that the statement ran or
+    /// started with the other access.
+    pub(crate) searches_reg: usize,
+    /// The cursors of the other access of the table.
+    pub(crate) cursors: Vec<CursorID>,
+    pub(crate) rule: HashSearchBuildRule,
+    /// Where to jump when the hash table is built.
+    pub(crate) pc_if_hash: BranchOffset,
+    /// Where to jump when the statement searches with the other access.
+    pub(crate) pc_if_other: BranchOffset,
 }
 
 /// Key columns of a seek that use `IS` instead of `=`, so NULL may match in
@@ -2289,6 +2433,34 @@ pub enum Insn {
         data: Box<HashBuildData>,
     },
 
+    /// Makes each cursor of `data` read its row from the hash table of `data`
+    /// and not from its B-tree: the row is the entry that the last HashProbe
+    /// or HashNext of the hash table found. The payload of an entry is one
+    /// record with the columns of the table at their positions.
+    ///
+    /// Column, ColumnRange, RowId and IdxRowId read such a cursor. NullRow
+    /// gives it a row of NULLs until the next HashProbe or HashNext that
+    /// finds an entry, and IfNullRow tests for that row. Next and Prev find
+    /// no row: HashNext gives the next row. HashClose gives the cursors back
+    /// to their B-trees.
+    HashRowCursors {
+        data: Box<HashRowCursorsData>,
+    },
+
+    /// Decides how the statement searches the table of a hash search for the
+    /// current row of the tables before. The program runs the instruction
+    /// when the count of `countdown_reg` is at 0.
+    ///
+    /// If the hash table is built, jumps to `pc_if_hash`. Else, it computes
+    /// the cost of the searches that ran with the other access from their
+    /// number in `searches_reg` and from the counts of the cursors. If that
+    /// cost has reached the cost of the build ([HashSearchBuildRule]), falls
+    /// through to the build. Else, sets `countdown_reg` for the searches to
+    /// the next run of the instruction and jumps to `pc_if_other`.
+    HashSearchDecide {
+        data: Box<HashSearchDecideData>,
+    },
+
     /// Deduplicate using a hash table. Jumps to target_pc if duplicate found.
     HashDistinct {
         data: Box<HashDistinctData>,
@@ -2331,7 +2503,8 @@ pub enum Insn {
     /// Advance to next matching row in hash table bucket.
     /// Used for handling hash collisions and duplicate keys.
     /// If another match is found, store rowid in dest_reg (and payload in payload_dest_reg if set).
-    /// If no more matches, jump to target_pc.
+    /// If no more matches, jump to target_pc. A hash table that does not exist has no rows:
+    /// its build put no row into it.
     HashNext {
         hash_table_id: usize,
         dest_reg: usize,
@@ -2746,6 +2919,8 @@ impl InsnVariants {
             InsnVariants::Filter => execute::op_filter,
             InsnVariants::HashBuild => execute::op_hash_build,
             InsnVariants::HashDistinct => execute::op_hash_distinct,
+            InsnVariants::HashRowCursors => execute::op_hash_row_cursors,
+            InsnVariants::HashSearchDecide => execute::op_hash_search_decide,
             InsnVariants::HashBuildFinalize => execute::op_hash_build_finalize,
             InsnVariants::HashProbe => execute::op_hash_probe,
             InsnVariants::HashNext => execute::op_hash_next,
@@ -2958,5 +3133,71 @@ mod error_size_tests {
         // The niche-packed boxed-error result returns in registers; anything
         // past 16 bytes goes back through memory on every executed insn.
         assert!(std::mem::size_of::<super::execute::InsnResult>() <= 16);
+    }
+}
+
+#[cfg(test)]
+mod hash_search_build_rule_tests {
+    use super::HashSearchBuildRule;
+
+    /// The rule of a table that the other access reads with searches of a
+    /// B-tree.
+    const SEARCH: HashSearchBuildRule = HashSearchBuildRule {
+        build_cost: 1_000_000,
+        other_search_cost: 0,
+        hash_search_cost: 100,
+        page_read_cost: 500,
+        root_search_cost: 300,
+    };
+
+    #[test]
+    fn searches_on_the_current_leaf_page_and_in_the_page_cache_never_build() {
+        // No page read and no search from the root: the searches cost less
+        // than searches of the hash table.
+        for searches in [0, 1, 64, 1_000_000_000] {
+            assert_eq!(SEARCH.searches_to_next_check(searches, 0, 0), Some(64));
+        }
+    }
+
+    #[test]
+    fn page_reads_build_when_they_have_cost_as_much_as_the_build() {
+        // 2,000 page reads cost 1,000,000. 1,000 searches of the hash table
+        // cost 100,000, so the build needs 200 page reads more.
+        assert_eq!(SEARCH.searches_to_next_check(1_000, 2_000, 0), Some(64));
+        assert_eq!(SEARCH.searches_to_next_check(1_000, 2_199, 0), Some(64));
+        assert_eq!(SEARCH.searches_to_next_check(1_000, 2_200, 0), None);
+    }
+
+    #[test]
+    fn searches_from_the_root_page_build_when_they_cost_more_than_hash_searches() {
+        // One search from the root for each search: each search costs 200
+        // more than a search of the hash table.
+        assert_eq!(SEARCH.searches_to_next_check(4_999, 0, 4_999), Some(64));
+        assert_eq!(SEARCH.searches_to_next_check(5_000, 0, 5_000), None);
+        // An index search that gives 10 rows does 11 searches from the root:
+        // one of the index, and one of the table for each row.
+        assert_eq!(SEARCH.searches_to_next_check(312, 0, 312 * 11), Some(64));
+        assert_eq!(SEARCH.searches_to_next_check(313, 0, 313 * 11), None);
+    }
+
+    #[test]
+    fn a_scan_builds_after_the_searches_that_cost_as_much_as_the_build() {
+        let scan = HashSearchBuildRule {
+            other_search_cost: 300_100,
+            ..SEARCH
+        };
+        // Each scan costs 300,000 more than a search of the hash table.
+        assert_eq!(scan.searches_to_next_check(0, 0, 0), Some(4));
+        assert_eq!(scan.searches_to_next_check(3, 0, 0), Some(1));
+        assert_eq!(scan.searches_to_next_check(4, 0, 0), None);
+    }
+
+    #[test]
+    fn a_rule_without_build_cost_builds_for_the_first_search() {
+        let rule = HashSearchBuildRule {
+            build_cost: 0,
+            ..SEARCH
+        };
+        assert_eq!(rule.searches_to_next_check(0, 0, 0), None);
     }
 }

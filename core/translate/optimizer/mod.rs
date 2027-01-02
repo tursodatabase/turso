@@ -72,6 +72,7 @@ use constraints::{
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, StatementTables, TableRows};
+use hash_search::attach_hash_searches;
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
     CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext, JOIN_TABLES_INLINE,
@@ -96,6 +97,7 @@ mod column_selectivity;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
+mod hash_search;
 pub(crate) mod join;
 mod lift_common_subexpressions;
 pub(crate) mod multi_index;
@@ -113,6 +115,9 @@ pub(super) enum OptimizerOption {
     /// collects with an option of `PRAGMA analyze_options`. Each estimate is
     /// then the estimate of a database without these statistics.
     IgnoreColumnStats,
+    /// The optimizer gives no hash search to a table of a join
+    /// ([crate::translate::plan::HashSearch]).
+    NoHashSearch,
 }
 
 impl crate::connection::ListedOption for OptimizerOption {
@@ -123,6 +128,7 @@ impl crate::connection::ListedOption for OptimizerOption {
             Self::IgnoreColumnStats => {
                 crate::connection::CompiledSetting::OptimizerIgnoreColumnStats
             }
+            Self::NoHashSearch => crate::connection::CompiledSetting::OptimizerNoHashSearch,
         }
     }
 }
@@ -3717,6 +3723,16 @@ fn find_table_access_plan(
         )?,
         None => false,
     };
+    // The selected plan is complete, and its order and its cost do not
+    // change from here on.
+    attach_hash_searches(
+        &planning_context,
+        &cardinality,
+        &base_table_rows,
+        &best_plan,
+        &mut access_methods_arena,
+        initial_input_cardinality,
+    )?;
     let subquery_calls = count_subquery_calls_for_plan(
         &planning_context,
         &cardinality,
@@ -3979,10 +3995,11 @@ fn operation_for_unmatched_right_rows(
             index,
             build_index,
             constraint_refs,
+            hash_search,
         } => {
             turso_assert!(
-                !build_index,
-                "the unmatched-right pass cannot build an index"
+                !build_index && hash_search.is_none(),
+                "the unmatched-right pass cannot build an index or a hash table"
             );
             if let Some(index) = partial_index(index.as_ref()) {
                 // SQLite proves the partial-index predicate in its copied
@@ -4128,6 +4145,7 @@ fn apply_table_access_plan(
 
     for table in table_references.joined_tables_mut() {
         table.plan_estimate = None;
+        table.hash_search = None;
     }
     let mut input_rows = initial_input_rows;
     let mut total_cost = 0.0;
@@ -4268,7 +4286,14 @@ fn apply_table_access_plan(
                 index,
                 build_index,
                 constraint_refs,
+                hash_search,
             } => {
+                let hash_search = hash_search.take();
+                // For a table with a hash search: which terms were consumed
+                // before the access of the table consumes its terms.
+                let consumed_before: Option<Vec<bool>> = hash_search
+                    .as_ref()
+                    .map(|_| where_clause.iter().map(|term| term.consumed).collect());
                 if *build_index {
                     turso_assert!(index.is_none(), "a new temporary index must not exist yet");
                     let prior_tables: TableMask =
@@ -4312,7 +4337,6 @@ fn apply_table_access_plan(
                             iter_dir: *iter_dir,
                             index: index.clone(),
                         });
-                    continue;
                 } else {
                     let is_outer_join = table_references.joined_tables()[table_idx]
                         .join_info
@@ -4343,6 +4367,49 @@ fn apply_table_access_plan(
                         table_references,
                         resolver,
                     )?;
+                }
+                // The loop body of the table tests no consumed term. A row of
+                // the hash table passes the terms of the hash search, and a
+                // row of the other access passes the terms that this access
+                // consumed above. Thus each of the two ways to read the table
+                // tests the terms that only the other way makes true, before
+                // the body (see `open_hash_search_loop` for the program).
+                if let (Some(mut hash_search), Some(consumed_before)) =
+                    (hash_search, consumed_before)
+                {
+                    let hash_terms: BitSet = hash_search
+                        .keys
+                        .iter()
+                        .map(|key| key.where_clause_idx)
+                        .chain(hash_search.prefilter.iter().copied())
+                        .try_collect()?;
+                    for (position, term) in where_clause.iter_mut().enumerate() {
+                        let is_hash_term = hash_terms.get(position);
+                        let is_access_term = term.consumed && !consumed_before[position];
+                        if is_hash_term && !term.consumed {
+                            hash_search.other_checks.push(position);
+                            term.consumed = true;
+                        } else if is_access_term && !is_hash_term {
+                            hash_search.hash_checks.push(position);
+                        }
+                    }
+                    let table = &table_references.joined_tables()[table_idx];
+                    hash_search.key_labels = hash_search
+                        .keys
+                        .iter()
+                        .map(|key| {
+                            let build_expr = key.get_build_expr(where_clause);
+                            let name = if let Expr::Column { column, .. } = build_expr {
+                                table.columns()[*column].name.as_str()
+                            } else if matches!(build_expr, Expr::RowId { .. }) {
+                                "rowid"
+                            } else {
+                                "<expr>"
+                            };
+                            format!("{name}=?")
+                        })
+                        .collect();
+                    table_references.joined_tables_mut()[table_idx].hash_search = Some(hash_search);
                 }
             }
             AccessMethodParams::VirtualTable(access) => {

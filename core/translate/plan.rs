@@ -34,7 +34,7 @@ use crate::{
     vdbe::{
         affinity::{self, Affinity},
         builder::{CursorKey, CursorType, ProgramBuilder, Subroutine},
-        insn::{to_u32, CmpInsFlags, HashDistinctData, IdxInsertFlags, Insn},
+        insn::{to_u32, CmpInsFlags, HashDistinctData, HashSearchBuildRule, IdxInsertFlags, Insn},
         BranchOffset, CursorID,
     },
     Result, VirtualTable, MAIN_DB_ID, TEMP_DB_ID,
@@ -2063,6 +2063,10 @@ pub struct JoinedTable {
     pub(crate) indexed: Option<ast::Indexed>,
     /// Cost and row estimates for the selected table access.
     pub(crate) plan_estimate: Option<TablePlanEstimate>,
+    /// The hash search of this table, if the optimizer selected one. Then
+    /// `op` is the access that the statement uses when the hash table does
+    /// not fit its memory budget. Boxed because few tables have one.
+    pub(crate) hash_search: Option<Box<HashSearch>>,
     /// The condition that row-level security puts on the rows of the table.
     /// It is checked as soon as the loop reads a row, before any other
     /// condition, so no expression of the query sees a row it fails.
@@ -3385,6 +3389,63 @@ impl HashJoinKey {
     }
 }
 
+/// A hash search of a table of a join.
+///
+/// The statement builds a hash table on the table one time, with the rows
+/// that pass the `prefilter` terms. Then it searches the hash table for each
+/// row of the tables that come before the table in the join order. Thus the
+/// build side is the new table of the join step, as the inner side of a hash
+/// join of PostgreSQL is. [HashJoinOp] has the other direction: its hash
+/// table holds rows of the tables before, and it scans the new table.
+///
+/// The hash table must fit `mem_budget`. If the build finds that it does
+/// not, the statement drops the hash table and reads the table with
+/// [JoinedTable::op] for each row of the tables before. This is a decision
+/// of this implementation: the loops of the statement cannot store the rows
+/// of the tables before, as a hash join that writes batches to disk does,
+/// and the cost of a build that stops is at most the work for one budget.
+///
+/// The statement reads the table with [JoinedTable::op] first, and builds
+/// the hash table when the searches with that access have cost as much as
+/// the build (`build_rule`). Thus the choice between the two ways to read
+/// the table does not depend on the estimate of the rows of the tables
+/// before: when that estimate is too low, the statement still gets the hash
+/// table, and when it is too high or a LIMIT stops the statement, no build
+/// runs.
+///
+/// The rows of one search are the same with the two ways to read the table,
+/// and they have the same order: the build reads the table in the order of
+/// the rowid, and the optimizer gives a hash search only to a table whose
+/// [JoinedTable::op] gives the rows of one search in that order. Thus the
+/// moment of the build changes the time of the statement and nothing else.
+#[derive(Debug, Clone)]
+pub(crate) struct HashSearch {
+    /// The equality terms of the table and the tables before it. The build
+    /// side of each key is the side of this table.
+    pub(crate) keys: Vec<HashJoinKey>,
+    /// The positions in the WHERE clause of the terms that the build applies
+    /// to each row of the table. They read only this table.
+    pub(super) prefilter: Vec<usize>,
+    /// The positions in the WHERE clause of the terms that are true for each
+    /// row of the hash table and that [JoinedTable::op] does not make true.
+    /// The loop body does not test them, so a row of that access must pass
+    /// them. The join order search tries many hash searches, so only the
+    /// hash search of the selected plan has this list and the next one.
+    pub(super) other_checks: Vec<usize>,
+    /// The positions in the WHERE clause of the terms that
+    /// [JoinedTable::op] makes true and that are not true for each row of the
+    /// hash table. The loop body does not test them, so a row of the hash
+    /// table must pass them.
+    pub(super) hash_checks: Vec<usize>,
+    /// The memory budget of the hash table, in bytes.
+    pub(super) mem_budget: usize,
+    /// When the statement builds the hash table.
+    pub(super) build_rule: HashSearchBuildRule,
+    /// The text of each key for the plan output, such as `x=?`. Only the
+    /// hash search of the selected plan has it.
+    pub(super) key_labels: Vec<String>,
+}
+
 /// Hash join semantics. Build = LHS (populates hash table), Probe = RHS (scanned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HashJoinType {
@@ -3986,6 +4047,7 @@ impl JoinedTable {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
         })
@@ -4059,6 +4121,7 @@ impl JoinedTable {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
         }
@@ -4104,6 +4167,7 @@ impl JoinedTable {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
         })

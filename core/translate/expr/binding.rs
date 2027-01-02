@@ -1080,6 +1080,7 @@ fn self_table_references(
             namespace,
             indexed: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
         }],

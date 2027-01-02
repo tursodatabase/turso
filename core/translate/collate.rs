@@ -1571,6 +1571,7 @@ mod tests {
             join_info: None,
             table,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,
@@ -1609,6 +1610,7 @@ mod tests {
             internal_id: TableInternalId::from(1),
             join_info: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
@@ -1650,6 +1652,7 @@ mod tests {
             internal_id: TableInternalId::from(2),
             join_info: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
@@ -1701,6 +1704,7 @@ mod tests {
             internal_id: TableInternalId::from(1),
             join_info: None,
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,

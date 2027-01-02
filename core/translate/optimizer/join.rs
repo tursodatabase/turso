@@ -468,10 +468,10 @@ pub struct JoinN {
 /// tries, and most joins have at most this many tables.
 pub(super) const JOIN_TABLES_INLINE: usize = 8;
 
-struct WhereTermInfo {
-    table_mask: TableMask,
-    extra_steps: usize,
-    equal_tables: Option<(TableInternalId, TableInternalId, Option<TableInternalId>)>,
+pub(super) struct WhereTermInfo {
+    pub(super) table_mask: TableMask,
+    pub(super) extra_steps: usize,
+    pub(super) equal_tables: Option<(TableInternalId, TableInternalId, Option<TableInternalId>)>,
     /// Whether the term reads a table of an outer query. It is found the first
     /// time that a hash join candidate needs it, because most searches have no
     /// such candidate.
@@ -480,10 +480,10 @@ struct WhereTermInfo {
 
 /// What the join order search reads about the `WHERE` terms. The search does
 /// not change the terms, so this is built once for each search.
-struct WhereTermsInfo {
+pub(super) struct WhereTermsInfo {
     /// One entry for each `WHERE` term, in the same order. Most searches have
     /// one term, so the list keeps the entry of one term inline.
-    terms: SmallVec<[WhereTermInfo; 1]>,
+    pub(super) terms: SmallVec<[WhereTermInfo; 1]>,
     /// For each table, the union of the table masks of the terms that read it.
     /// Most searches have one table, so the list keeps one entry inline.
     table_connections: SmallVec<[TableMask; 1]>,
@@ -1236,7 +1236,7 @@ impl WhereTermInfo {
     /// The answer of `expr_reads_an_outer_query` for `term`, the term of this
     /// info. The terms, the table references and the subqueries do not change
     /// during the search, so the answer is the same each time.
-    fn reads_an_outer_query(
+    pub(super) fn reads_an_outer_query(
         &self,
         term: &WhereTerm,
         table_references: &TableReferences,
@@ -2518,7 +2518,7 @@ impl JoinSearch<'_, '_> {
 }
 
 impl WhereTermsInfo {
-    fn new(
+    pub(super) fn new(
         where_clause: &[WhereTerm],
         table_references: &TableReferences,
         subqueries: &[NonFromClauseSubquery],
@@ -4299,6 +4299,7 @@ pub(super) mod tests {
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,
@@ -4405,6 +4406,7 @@ pub(super) mod tests {
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,
@@ -4528,6 +4530,7 @@ pub(super) mod tests {
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,
@@ -4743,6 +4746,7 @@ pub(super) mod tests {
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,

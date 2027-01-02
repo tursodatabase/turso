@@ -2276,6 +2276,15 @@ impl ProgramBuilder {
                 }
                 Insn::HashNext { target_pc, .. } => resolve(target_pc, "HashNext")?,
                 Insn::HashDistinct { data } => resolve(&mut data.target_pc, "HashDistinct")?,
+                Insn::HashBuild { data } => {
+                    if let Some(target_pc) = &mut data.pc_if_over_budget {
+                        resolve(target_pc, "HashBuild")?;
+                    }
+                }
+                Insn::HashSearchDecide { data } => {
+                    resolve(&mut data.pc_if_hash, "HashSearchDecide")?;
+                    resolve(&mut data.pc_if_other, "HashSearchDecide")?;
+                }
                 Insn::HashScanUnmatched { target_pc, .. } => {
                     resolve(target_pc, "HashScanUnmatched")?
                 }

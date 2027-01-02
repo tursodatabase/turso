@@ -1,0 +1,249 @@
+@database :memory:
+
+# A hash search of a table of a join: the statement builds a hash table on
+# the table one time and searches it for each row of the tables before. The
+# statement starts with the index of the table. It builds the hash table when
+# the searches of the index have cost as much as the build. The rows of the
+# statement and their order are the same with the hash table and without it.
+#
+# a has 6,001 rows. Its key values have no order. t has 251 rows, and 180
+# different key values. s has no index. One row of each table has a NULL key.
+
+setup tables {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER);
+    CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, y TEXT, z INTEGER);
+    CREATE INDEX t_k ON t(k);
+    CREATE TABLE s (k INTEGER, w INTEGER);
+    INSERT INTO a SELECT value, (value * 7919) % 300, value FROM generate_series(1, 6000);
+    INSERT INTO t SELECT value, value % 180, 'y' || value, value % 7 FROM generate_series(1, 250);
+    INSERT INTO s SELECT value % 90, value FROM generate_series(1, 120);
+    INSERT INTO a VALUES (6001, NULL, 6001);
+    INSERT INTO t VALUES (251, NULL, 'y251', 6);
+    INSERT INTO s VALUES (NULL, 121);
+    ANALYZE;
+}
+
+# big has 20,000 rows on about 1,000 pages, and the page cache has 200 pages.
+# The statistics are those of random and ascending with 100 rows, and the two
+# tables have 4,000 rows. Thus the optimizer selects the index of big for 100
+# searches, and the statement does 4,000 searches. The searches for the keys
+# of random, which have no order, read many pages from outside the page cache,
+# so the statement builds the hash table after some of them. Thus it reads
+# big in the two ways.
+setup large_table {
+    CREATE TABLE big (id INTEGER PRIMARY KEY, k INTEGER, z INTEGER, v INTEGER, pad TEXT);
+    CREATE INDEX big_k ON big(k);
+    INSERT INTO big SELECT value, value / 10, value % 100, value, printf('%0180d', value) FROM generate_series(1, 20000);
+    CREATE TABLE random (id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE TABLE ascending (id INTEGER PRIMARY KEY, k INTEGER);
+    INSERT INTO random SELECT value, (value * 7919) % 2000 FROM generate_series(1, 100);
+    INSERT INTO ascending SELECT value, value / 4 FROM generate_series(1, 100);
+    ANALYZE;
+    INSERT INTO random SELECT value, (value * 7919) % 2000 FROM generate_series(101, 4000);
+    INSERT INTO ascending SELECT value, value / 4 FROM generate_series(101, 4000);
+    PRAGMA cache_size = 200;
+}
+
+# The text of EXPLAIN QUERY PLAN is the text of the plan without the hash
+# table: the statement starts with that plan, and builds the hash table only
+# if the searches cost much. The JSON form shows the hash search. The test
+# uses a LEFT JOIN, because a is then the first table of the plan for each
+# size of the memory of a hash table.
+@setup tables
+@skip-if sqlite "the JSON form of EXPLAIN QUERY PLAN is an extension of Turso"
+test plan-in-json-has-the-hash-search {
+    EXPLAIN QUERY PLAN FORMAT=JSON SELECT sum(t.z) FROM a LEFT JOIN t ON t.k = a.k;
+}
+expect pattern {
+    "detail":"SEARCH t USING INDEX t_k \(k=\?\) LEFT-JOIN","op":.*"hash_search":.*"constraints":\["k=\?"\],"build_rule":
+}
+
+@setup tables
+test plan-text-is-the-text-without-the-hash-table {
+    EXPLAIN QUERY PLAN SELECT sum(t.z) FROM a LEFT JOIN t ON t.k = a.k;
+}
+expect pattern {
+    (?m)SEARCH t USING INDEX t_k \(k=\?\) LEFT-JOIN$
+}
+
+@setup tables
+test inner-join {
+    SELECT count(*), sum(a.x), sum(t.z) FROM a JOIN t ON t.k = a.k;
+}
+expect {
+    5000|15006100|15000
+}
+
+# A condition that reads only t runs in the build of the hash table.
+@setup tables
+test inner-join-with-a-condition-on-the-table-of-the-hash-table {
+    SELECT count(*), sum(a.x), sum(t.z) FROM a JOIN t ON t.k = a.k WHERE t.z < 3;
+}
+expect {
+    2140|6413040|2160
+}
+
+@setup tables
+test left-join-keeps-the-rows-without-a-match {
+    SELECT count(*), sum(a.x), sum(t.z), min(t.y), max(t.rowid)
+    FROM a LEFT JOIN t ON t.k = a.k AND t.z < 3;
+}
+expect {
+    6201|18608301|2160|y1|247
+}
+
+@setup tables
+test left-join-gives-null-for-the-row-without-a-match {
+    SELECT count(*), sum(a.x) FROM a LEFT JOIN t ON t.k = a.k AND t.z < 3 WHERE t.id IS NULL;
+}
+expect {
+    4061|12195261
+}
+
+# No row passes the WHERE clause. The columns of the result row that are not
+# aggregates are NULL, also after a search found a row of t.
+@setup tables
+test aggregate-over-no-rows-gives-null-columns {
+    SELECT count(*), a.x, t.y, t.id FROM a JOIN t ON t.k = a.k WHERE a.x + t.z > 100000;
+}
+expect {
+    0|||
+}
+
+@setup tables
+test rows-have-the-rowid-and-the-columns-of-the-table {
+    SELECT a.id, t.id, t.y, t.z FROM a JOIN t ON t.k = a.k WHERE a.id > 5990 ORDER BY a.id, t.id;
+}
+expect {
+    5991|129|y129|3
+    5993|67|y67|4
+    5993|247|y247|2
+    5995|5|y5|5
+    5995|185|y185|3
+    5996|124|y124|5
+    5998|62|y62|6
+    5998|242|y242|4
+    6000|180|y180|5
+}
+
+@setup tables
+test condition-with-like-on-the-table-of-the-hash-table {
+    SELECT a.id, t.rowid, t.k FROM a JOIN t ON t.k = a.k
+    WHERE t.y LIKE 'y24%' AND a.id > 5900 ORDER BY 1, 2;
+}
+expect {
+    5935|245|65
+    5940|240|60
+    5993|247|67
+    5998|242|62
+}
+
+# The key of the second hash table is an expression of a row of the first
+# one.
+@setup tables
+test join-of-three-tables {
+    SELECT count(*) FROM a JOIN t ON t.k = a.k JOIN t AS t2 ON t2.k = t.z + 10;
+}
+expect {
+    10000
+}
+
+# s has no index, so it gets an automatic index or a hash join, and t can
+# have a hash search before it.
+@setup tables
+test join-with-a-table-without-an-index {
+    SELECT count(*), sum(a.x), sum(s.w) FROM a JOIN s ON s.k = a.k;
+    SELECT count(*), sum(a.x), sum(s.w), count(s.w) FROM a LEFT JOIN s ON s.k = a.k AND s.w > 60;
+    SELECT count(*) FROM a JOIN t ON t.k = a.k JOIN s ON s.k = t.z;
+    SELECT count(*), sum(s.w) FROM a JOIN t ON t.k = a.k LEFT JOIN s ON s.k = t.z;
+}
+expect {
+    2400|7218600|145200
+    6001|18009001|108600|1200
+    9300
+    9300|480000
+}
+
+@setup large_table
+test searches-that-read-many-pages {
+    SELECT count(*), sum(big.v) FROM random JOIN big ON big.k = random.k WHERE big.z = 3;
+    SELECT count(*), sum(big.v), count(big.id) FROM random LEFT JOIN big ON big.k = random.k AND big.z < 30;
+}
+expect {
+    400|3981200
+    14798|119574000|11998
+}
+
+@setup large_table
+test searches-for-keys-in-the-order-of-the-index {
+    SELECT count(*), sum(big.v) FROM ascending JOIN big ON big.k = ascending.k WHERE big.z = 3;
+}
+expect {
+    400|1991200
+}
+
+@setup large_table
+test rows-of-a-table-larger-than-the-page-cache {
+    SELECT random.id, big.id, big.v FROM random JOIN big ON big.k = random.k
+    WHERE random.id > 3998 AND big.z < 40 ORDER BY random.id, big.id;
+}
+expect {
+    3999|810|810
+    3999|811|811
+    3999|812|812
+    3999|813|813
+    3999|814|814
+    3999|815|815
+    3999|816|816
+    3999|817|817
+    3999|818|818
+    3999|819|819
+    4000|1|1
+    4000|2|2
+    4000|3|3
+    4000|4|4
+    4000|5|5
+    4000|6|6
+    4000|7|7
+    4000|8|8
+    4000|9|9
+}
+
+# A search of a partial index gets no hash table. The index p_k_long_y has
+# each column that the second statement reads, so the statement does not open
+# the table, and it cannot test the condition of the index on a row of a hash
+# table.
+setup partial_index {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, z INTEGER, y TEXT);
+    CREATE INDEX p_k_large_z ON p(k) WHERE z > 2;
+    CREATE INDEX p_k_long_y ON p(k) WHERE length(y) > 2;
+    INSERT INTO a SELECT value, (value * 7919) % 300 FROM generate_series(1, 3000);
+    INSERT INTO p SELECT value, value % 180, value % 7, 'y' || value FROM generate_series(1, 250);
+    ANALYZE;
+}
+
+@setup partial_index
+test search-of-a-partial-index {
+    SELECT count(*), count(p.id), sum(p.id) FROM a LEFT JOIN p ON p.k = a.k AND p.z > 2;
+    SELECT count(*), count(p.id), sum(p.id) FROM a LEFT JOIN p ON p.k = a.k AND length(p.y) > 2;
+}
+expect {
+    3200|1430|180370
+    3610|2410|313300
+}
+
+# The statement returns the same rows with the option that turns the hash
+# search off.
+@setup tables
+@skip-if sqlite "PRAGMA optimizer_options is an extension of Turso"
+test statement-returns-the-same-rows-without-hash-search {
+    PRAGMA optimizer_options = 'no_hash_search';
+    SELECT count(*), sum(a.x), sum(t.z) FROM a JOIN t ON t.k = a.k;
+    SELECT count(*), sum(a.x), sum(t.z), min(t.y), max(t.rowid)
+    FROM a LEFT JOIN t ON t.k = a.k AND t.z < 3;
+}
+expect {
+    5000|15006100|15000
+    6201|18608301|2160|y1|247
+}

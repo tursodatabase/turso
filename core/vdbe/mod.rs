@@ -1016,6 +1016,18 @@ pub(crate) struct DeferredSeekState {
     pub rowid: i64,
 }
 
+/// A cursor that reads its row from a hash table. See
+/// [Insn::HashRowCursors].
+#[derive(Debug, Clone)]
+struct HashRowCursor {
+    hash_table_id: usize,
+    /// The place of each column of the cursor in an entry. `None` is a table
+    /// cursor.
+    columns: Option<Arc<[insn::HashRowColumn]>>,
+    /// NullRow ran after the last HashProbe or HashNext that found an entry.
+    is_null_row: bool,
+}
+
 enum VacuumOpState {
     None,
     IntoFile(Box<VacuumIntoOpContext>),
@@ -1209,6 +1221,10 @@ pub struct ProgramState {
     /// The DeferredSeek that waits on each table cursor. Empty until the
     /// first DeferredSeek instruction runs, because most programs have none.
     deferred_seeks: Vec<Option<DeferredSeekState>>,
+    /// The cursors that read their row from a hash table. Empty until the
+    /// first HashRowCursors instruction runs, because most programs have
+    /// none.
+    hash_rows: Vec<Option<HashRowCursor>>,
     /// Indicate whether a coroutine has ended for a given yield register.
     /// If an element is present, it means the coroutine with the given register number has ended.
     ended_coroutine: Vec<u32>,
@@ -1440,6 +1456,7 @@ impl ProgramState {
             result_row: None,
             last_compare: None,
             deferred_seeks: Vec::new(),
+            hash_rows: Vec::new(),
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
@@ -1649,6 +1666,9 @@ impl ProgramState {
             if !self.deferred_seeks.is_empty() {
                 self.deferred_seeks.resize(max_cursors, None);
             }
+            if !self.hash_rows.is_empty() {
+                self.hash_rows.resize(max_cursors, None);
+            }
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
@@ -1685,6 +1705,7 @@ impl ProgramState {
         self.registers.clear(..);
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
+        self.hash_rows.iter_mut().for_each(|row| *row = None);
         self.ended_coroutine.clear();
         self.once.clear();
         self.execution_state = ProgramExecutionState::Init;
@@ -1775,6 +1796,21 @@ impl ProgramState {
         self.deferred_seeks
             .get_mut(cursor_id)
             .and_then(Option::take)
+    }
+
+    /// The hash table row that the cursor `cursor_id` reads, if it reads one.
+    #[inline]
+    fn hash_row(&self, cursor_id: CursorID) -> Option<&HashRowCursor> {
+        self.hash_rows.get(cursor_id).and_then(Option::as_ref)
+    }
+
+    /// Makes the cursor `cursor_id` read its row from a hash table. The first
+    /// call makes an entry for each cursor of the program.
+    fn set_hash_row(&mut self, cursor_id: CursorID, row: HashRowCursor) {
+        if self.hash_rows.is_empty() {
+            self.hash_rows.resize(self.cursors.len(), None);
+        }
+        self.hash_rows[cursor_id] = Some(row);
     }
 
     /// Records a DeferredSeek on the table cursor `cursor_id`. The first call

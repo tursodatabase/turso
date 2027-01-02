@@ -458,6 +458,7 @@ fn bind_delete_clauses(
         namespace,
         indexed,
         plan_estimate: None,
+        hash_search: None,
         row_filter: None,
         permissions: None,
     }];

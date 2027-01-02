@@ -2606,12 +2606,16 @@ fn insn_to_row(
             } else {
                 String::new()
             };
+            let over_budget_info = data
+                .pc_if_over_budget
+                .map(|target_pc| format!(" over_budget={}", target_pc.as_debug_int()))
+                .unwrap_or_default();
             (
                 "HashBuild",
                 data.cursor_id as i64,
                 data.key_start_reg as i64,
                 data.num_keys as i64,
-                Value::build_text(format!("r=[{}] budget={}{payload_info}", data.hash_table_id, data.mem_budget)),
+                Value::build_text(format!("r=[{}] budget={}{payload_info}{over_budget_info}", data.hash_table_id, data.mem_budget)),
                 0,
                 String::new(),
             )
@@ -2657,6 +2661,47 @@ fn insn_to_row(
                 String::new(),
             )
         }
+        Insn::HashRowCursors { data } => (
+            "HashRowCursors",
+            data.hash_table_id as i64,
+            0,
+            0,
+            Value::build_text(
+                data.cursors
+                    .iter()
+                    .map(|(cursor_id, _)| format!("cursor={cursor_id}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            0,
+            String::new(),
+        ),
+        Insn::HashSearchDecide { data } => (
+            "HashSearchDecide",
+            data.use_hash_reg as i64,
+            data.pc_if_other.as_debug_int() as i64,
+            data.pc_if_hash.as_debug_int() as i64,
+            Value::build_text(format!(
+                "build_cost={} other_search_cost={} hash_search_cost={} page_read_cost={} root_search_cost={}{}",
+                data.rule.build_cost,
+                data.rule.other_search_cost,
+                data.rule.hash_search_cost,
+                data.rule.page_read_cost,
+                data.rule.root_search_cost,
+                data.cursors
+                    .iter()
+                    .map(|cursor_id| format!(" cursor={cursor_id}"))
+                    .collect::<String>(),
+            )),
+            0,
+            format!(
+                "if r[{}] goto {}; if cost<build_cost goto {}, r[{}]=searches to the next check",
+                data.use_hash_reg,
+                data.pc_if_hash.as_debug_int(),
+                data.pc_if_other.as_debug_int(),
+                data.countdown_reg,
+            ),
+        ),
         Insn::HashDistinct { data } => (
             "HashDistinct",
             data.hash_table_id as i64,

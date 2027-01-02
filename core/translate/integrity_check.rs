@@ -280,6 +280,7 @@ fn translate_integrity_check_for_schema(
                 namespace: table_namespace,
                 indexed: None,
                 plan_estimate: None,
+                hash_search: None,
                 row_filter: None,
                 permissions: None,
             }],

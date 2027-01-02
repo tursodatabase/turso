@@ -14,7 +14,10 @@ use crate::{
         SeekKeyComponent, SetOperation, TablePlanEstimate,
     },
     types::SeekOp,
-    vdbe::{insn::Insn, Program},
+    vdbe::{
+        insn::{HashSearchBuildRule, Insn},
+        Program,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +267,17 @@ pub enum EqpDetail {
         subquery: Option<EqpSubquery>,
         estimate: Option<TablePlanEstimate>,
     },
+    /// An access of a table that can change to searches of a hash table: the
+    /// statement builds the hash table on the table when the searches with
+    /// `access` have cost as much as the build. The plan is the plan of
+    /// `access`, so the text of the plan is the text of `access`.
+    WithHashSearch {
+        access: Box<EqpDetail>,
+        /// The keys of the hash table, e.g. `["x=?"]`.
+        constraints: Vec<String>,
+        /// When the statement builds the hash table.
+        build_rule: HashSearchBuildRule,
+    },
     /// Scan the right operand again to emit rows that did not match.
     RightJoin {
         table: EqpTable,
@@ -378,6 +392,7 @@ impl Display for EqpDetail {
             }
             Self::IndexMethod { method, .. } => write!(f, "QUERY INDEX METHOD {method}"),
             Self::HashJoin { table, .. } => write!(f, "HASH JOIN {}", table.name_with_alias()),
+            Self::WithHashSearch { access, .. } => access.fmt(f),
             Self::RightJoin { table } => write!(f, "RIGHT-JOIN {}", table.identifier()),
             Self::Materialize { name, .. } => write!(f, "MATERIALIZE {name}"),
             Self::HashBuild { table, .. } => write!(
@@ -495,6 +510,28 @@ pub(super) fn eqp_detail_for_table_op(
     join: Option<EqpJoin>,
     subquery: Option<EqpSubquery>,
 ) -> EqpDetail {
+    let Some(hash_search) = table.hash_search.as_deref() else {
+        return eqp_detail_for_operation(table, join, subquery, table.plan_estimate);
+    };
+    EqpDetail::WithHashSearch {
+        access: Box::new(eqp_detail_for_operation(
+            table,
+            join,
+            subquery,
+            table.plan_estimate,
+        )),
+        constraints: hash_search.key_labels.clone(),
+        build_rule: hash_search.build_rule,
+    }
+}
+
+/// Build the [EqpDetail] for [JoinedTable::op] of a joined table.
+fn eqp_detail_for_operation(
+    table: &JoinedTable,
+    join: Option<EqpJoin>,
+    subquery: Option<EqpSubquery>,
+    estimate: Option<TablePlanEstimate>,
+) -> EqpDetail {
     let eqp_table = EqpTable::from_joined(table);
     match &table.op {
         Operation::Scan(scan) => {
@@ -521,14 +558,17 @@ pub(super) fn eqp_detail_for_table_op(
                 backwards,
                 join,
                 subquery,
-                estimate: table.plan_estimate,
+                estimate,
             }
         }
         Operation::Search(search) => {
             let (kind, index, constraints, backwards) = match search {
-                Search::RowidEq { .. } => {
-                    return eqp_detail_for_rowid_search(table, join, subquery)
-                }
+                Search::RowidEq { .. } => (
+                    EqpSearchKind::RowidEq,
+                    None,
+                    vec!["rowid=?".to_string()],
+                    false,
+                ),
                 Search::Seek { index, seek_def } => (
                     EqpSearchKind::Seek,
                     index
@@ -561,7 +601,7 @@ pub(super) fn eqp_detail_for_table_op(
                 backwards,
                 join,
                 subquery,
-                estimate: table.plan_estimate,
+                estimate,
             }
         }
         Operation::MultiIndexScan(multi_idx) => EqpDetail::MultiIndex {
@@ -577,7 +617,7 @@ pub(super) fn eqp_detail_for_table_op(
                         .unwrap_or_else(|| "PRIMARY KEY".to_string())
                 })
                 .collect(),
-            estimate: table.plan_estimate,
+            estimate,
         },
         Operation::IndexMethodQuery(query) => EqpDetail::IndexMethod {
             method: query
@@ -588,13 +628,13 @@ pub(super) fn eqp_detail_for_table_op(
                 .definition()
                 .method_name
                 .to_string(),
-            estimate: table.plan_estimate,
+            estimate,
         },
         Operation::HashJoin(_) => EqpDetail::HashJoin {
             table: eqp_table,
             join,
             subquery,
-            estimate: table.plan_estimate,
+            estimate,
         },
     }
 }
@@ -766,6 +806,12 @@ impl EqpDetail {
     /// Output the plan in json format for `EXPLAIN QUERY PLAN format=json`.
     fn write_json(&self, out: &mut String) {
         let mut obj = JsonBuilder::new(out);
+        self.write_json_fields(&mut obj);
+        obj.finish();
+    }
+
+    /// Write the fields of the plan step into its JSON object.
+    fn write_json_fields(&self, obj: &mut JsonBuilder) {
         match self {
             Self::ConstantRow => obj.str("type", "constant_row"),
             Self::Scan {
@@ -778,13 +824,13 @@ impl EqpDetail {
                 estimate,
             } => {
                 obj.str("type", "scan");
-                Self::write_table_fields(&mut obj, table, *join, subquery.as_ref());
+                Self::write_table_fields(obj, table, *join, subquery.as_ref());
                 obj.str("source", source.as_str());
-                Self::write_index_field(&mut obj, index.as_ref());
+                Self::write_index_field(obj, index.as_ref());
                 if *backwards {
                     obj.bool("backwards", true);
                 }
-                Self::write_estimate(&mut obj, estimate.as_ref());
+                Self::write_estimate(obj, estimate.as_ref());
             }
             Self::Search {
                 table,
@@ -797,9 +843,9 @@ impl EqpDetail {
                 estimate,
             } => {
                 obj.str("type", "search");
-                Self::write_table_fields(&mut obj, table, *join, subquery.as_ref());
+                Self::write_table_fields(obj, table, *join, subquery.as_ref());
                 obj.str("search_kind", kind.as_str());
-                Self::write_index_field(&mut obj, index.as_ref());
+                Self::write_index_field(obj, index.as_ref());
                 if index.is_none() {
                     obj.bool("integer_primary_key", true);
                 }
@@ -807,7 +853,7 @@ impl EqpDetail {
                 if *backwards {
                     obj.bool("backwards", true);
                 }
-                Self::write_estimate(&mut obj, estimate.as_ref());
+                Self::write_estimate(obj, estimate.as_ref());
             }
             Self::MultiIndex {
                 table,
@@ -816,15 +862,15 @@ impl EqpDetail {
                 estimate,
             } => {
                 obj.str("type", "multi_index");
-                Self::write_table_fields(&mut obj, table, None, None);
+                Self::write_table_fields(obj, table, None, None);
                 obj.str("set_op", if *union { "or" } else { "and" });
                 obj.str_array("indexes", indexes);
-                Self::write_estimate(&mut obj, estimate.as_ref());
+                Self::write_estimate(obj, estimate.as_ref());
             }
             Self::IndexMethod { method, estimate } => {
                 obj.str("type", "index_method");
                 obj.str("method", method);
-                Self::write_estimate(&mut obj, estimate.as_ref());
+                Self::write_estimate(obj, estimate.as_ref());
             }
             Self::HashJoin {
                 table,
@@ -833,12 +879,33 @@ impl EqpDetail {
                 estimate,
             } => {
                 obj.str("type", "hash_join");
-                Self::write_table_fields(&mut obj, table, *join, subquery.as_ref());
-                Self::write_estimate(&mut obj, estimate.as_ref());
+                Self::write_table_fields(obj, table, *join, subquery.as_ref());
+                Self::write_estimate(obj, estimate.as_ref());
+            }
+            Self::WithHashSearch {
+                access,
+                constraints,
+                build_rule,
+            } => {
+                access.write_json_fields(obj);
+                let mut hash_search = JsonBuilder::new(obj.key("hash_search"));
+                hash_search.str_array("constraints", constraints);
+                {
+                    // The costs have the unit of the costs of `estimate`.
+                    let cost = |cost: u64| cost as f64 / HashSearchBuildRule::COST_UNIT;
+                    let mut values = JsonBuilder::new(hash_search.key("build_rule"));
+                    values.float("build_cost", cost(build_rule.build_cost));
+                    values.float("other_search_cost", cost(build_rule.other_search_cost));
+                    values.float("hash_search_cost", cost(build_rule.hash_search_cost));
+                    values.float("page_read_cost", cost(build_rule.page_read_cost));
+                    values.float("root_search_cost", cost(build_rule.root_search_cost));
+                    values.finish();
+                }
+                hash_search.finish();
             }
             Self::RightJoin { table } => {
                 obj.str("type", "right_join");
-                Self::write_table_fields(&mut obj, table, None, None);
+                Self::write_table_fields(obj, table, None, None);
             }
             Self::Materialize { cte_id, name } => {
                 obj.str("type", "materialize");
@@ -849,8 +916,8 @@ impl EqpDetail {
             }
             Self::HashBuild { table, estimate } => {
                 obj.str("type", "hash_build");
-                Self::write_table_fields(&mut obj, table, None, None);
-                Self::write_estimate(&mut obj, estimate.as_ref());
+                Self::write_table_fields(obj, table, None, None);
+                Self::write_estimate(obj, estimate.as_ref());
             }
             Self::Distinct => obj.str("type", "distinct"),
             Self::DistinctOn => obj.str("type", "distinct_on"),
@@ -891,7 +958,6 @@ impl EqpDetail {
             Self::RecursiveSetup => obj.str("type", "recursive_setup"),
             Self::RecursiveStep => obj.str("type", "recursive_step"),
         }
-        obj.finish();
     }
 }
 

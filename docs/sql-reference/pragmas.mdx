@@ -661,6 +661,7 @@ list. A name that is not an option is an error.
 | Option | Description |
 |--------|-------------|
 | `ignore_column_stats` | The optimizer does not use the column statistics. Each estimate is then the estimate of a database without column statistics. See [ANALYZE](/docs/sql-reference/statements/analyze#how-the-optimizer-uses-column-statistics). |
+| `no_hash_search` | A join builds no hash table on a table to search it for each row of the tables before. See [EXPLAIN QUERY PLAN](/docs/sql-reference/statements/explain#hash-table-on-a-table-of-a-join). |
 
 ```sql
 PRAGMA optimizer_options;                            -- empty (default)

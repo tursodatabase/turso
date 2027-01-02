@@ -52,11 +52,13 @@ use crate::vdbe::affinity::{
 };
 use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, HashRowColumn, InsertFlags,
+    Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
+use crate::vdbe::HashRowCursor;
 use crate::vdbe::{
     record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
     OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
@@ -730,6 +732,9 @@ pub(super) fn op_null_row(
         state.cursors[*cursor_id] = Some(Cursor::NullRow);
     }
     state.get_cursor(*cursor_id).set_null_flag(true);
+    if let Some(Some(row)) = state.hash_rows.get_mut(*cursor_id) {
+        row.is_null_row = true;
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -752,12 +757,15 @@ pub(super) fn op_if_null_row<C, P>(
     if !target_pc.is_offset() {
         crate::bail_corrupt_error!("Unresolved label: {target_pc:?}");
     }
-    let cursor_is_null = state
-        .cursors
-        .get(*cursor_id)
-        .expect("cursor_id should be valid")
-        .as_ref()
-        .is_some_and(Cursor::get_null_flag);
+    let cursor_is_null = match state.hash_row(*cursor_id) {
+        Some(row) => row.is_null_row,
+        None => state
+            .cursors
+            .get(*cursor_id)
+            .expect("cursor_id should be valid")
+            .as_ref()
+            .is_some_and(Cursor::get_null_flag),
+    };
     if cursor_is_null {
         state.registers.set_null(*dest);
         state.pc = target_pc.as_offset_int();
@@ -2001,6 +2009,17 @@ pub(super) fn op_column(
         },
         insn
     );
+    if state.hash_row(*cursor_id).is_some() {
+        return op_column_of_hash_row(
+            state,
+            *cursor_id,
+            ColumnFetch::Single {
+                column: *column,
+                dest: *dest,
+                default,
+            },
+        );
+    }
     let result = if state.active_op_state.is_idle() && state.deferred_seek(*cursor_id).is_none() {
         let result = op_column_fetch(program, state, *cursor_id, *column, *dest, default)?;
         if matches!(result, InsnFunctionStepResult::Step) {
@@ -2042,6 +2061,17 @@ pub(super) fn op_column_range(
         },
         insn
     );
+    if state.hash_row(*cursor_id).is_some() {
+        return op_column_of_hash_row(
+            state,
+            *cursor_id,
+            ColumnFetch::Range {
+                start_column: *start_column,
+                dest: *dest,
+                defaults,
+            },
+        );
+    }
     let result = if state.active_op_state.is_idle() && state.deferred_seek(*cursor_id).is_none() {
         let result =
             op_column_range_fetch(program, state, *cursor_id, *start_column, *dest, defaults)?;
@@ -2105,6 +2135,121 @@ impl ColumnFetch<'_> {
                 dest,
                 defaults,
             } => op_column_range_fetch(program, state, cursor_id, start_column, dest, defaults),
+        }
+    }
+}
+
+/// Column and ColumnRange for a cursor that reads its row from a hash table
+/// ([Insn::HashRowCursors]): the columns come from the record of the entry
+/// that the last HashProbe or HashNext found.
+#[inline(never)]
+fn op_column_of_hash_row(
+    state: &mut ProgramState,
+    cursor_id: usize,
+    fetch: ColumnFetch<'_>,
+) -> InsnResult {
+    let row = state.hash_rows[cursor_id]
+        .as_ref()
+        .expect("the caller found the hash row of the cursor");
+    if row.is_null_row {
+        fetch.write_null_regs(state);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    let Some(hash_table) = state
+        .hash_tables
+        .as_deref()
+        .and_then(|hash_tables| hash_tables.get(&row.hash_table_id))
+    else {
+        return Err(LimboError::InternalError(
+            "a cursor reads a row of a hash table that the statement closed".to_string(),
+        )
+        .into());
+    };
+    let Some(entry) = hash_table.current_match() else {
+        return Err(LimboError::InternalError(
+            "a cursor reads a row of a hash table before a search found one".to_string(),
+        )
+        .into());
+    };
+    let Some(ValueRef::Blob(record)) = entry.payload(hash_table.num_keys()).next() else {
+        return Err(LimboError::InternalError(
+            "the entry of a hash table that gives rows to a cursor has no record".to_string(),
+        )
+        .into());
+    };
+    let (first_column, dest, defaults) = match fetch {
+        ColumnFetch::Single {
+            column,
+            dest,
+            default,
+        } => (column, dest, std::slice::from_ref(default)),
+        ColumnFetch::Range {
+            start_column,
+            dest,
+            defaults,
+        } => (start_column, dest, defaults),
+    };
+    for (offset, default) in defaults.iter().enumerate() {
+        let column = first_column + offset;
+        let place = match &row.columns {
+            None => HashRowColumn::Record(column as u32),
+            Some(columns) => *columns.get(column).ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "the hash table row of cursor {cursor_id} has no column {column}"
+                ))
+            })?,
+        };
+        match place {
+            HashRowColumn::Rowid => state.registers.set_int(dest + offset, entry.rowid),
+            HashRowColumn::Record(position) => {
+                if !state
+                    .registers
+                    .decode_column(record, position as usize, dest + offset)?
+                {
+                    // The record has fewer columns than expected.
+                    apply_column_default(default, &mut state.registers.write(dest + offset))?;
+                }
+            }
+        }
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// The rowid of the row of a cursor that reads its row from a hash table
+/// ([Insn::HashRowCursors]), for RowId and IdxRowId.
+#[inline(never)]
+fn op_row_id_of_hash_row(state: &mut ProgramState, cursor_id: usize, dest: usize) -> InsnResult {
+    let row = state.hash_rows[cursor_id]
+        .as_ref()
+        .expect("the caller found the hash row of the cursor");
+    let rowid = if row.is_null_row {
+        None
+    } else {
+        state
+            .hash_tables
+            .as_deref()
+            .and_then(|hash_tables| hash_tables.get(&row.hash_table_id))
+            .and_then(HashTable::current_match)
+            .map(|entry| entry.rowid)
+    };
+    match rowid {
+        Some(rowid) => state.registers.set_int(dest, rowid),
+        None => state.registers.set_null(dest),
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// After HashProbe or HashNext found an entry of the hash table
+/// `hash_table_id`: the cursors that read their row from this hash table are
+/// on that entry, and no longer on a row of NULLs.
+#[inline]
+fn hash_rows_are_on_an_entry(state: &mut ProgramState, hash_table_id: usize) {
+    for row in state.hash_rows.iter_mut().flatten() {
+        if row.hash_table_id == hash_table_id {
+            row.is_null_row = false;
         }
     }
 }
@@ -3024,6 +3169,12 @@ pub(super) fn op_next(
         },
         insn
     );
+    // A cursor that reads its row from a hash table has no next row of its
+    // B-tree: HashNext gives the next row ([Insn::HashRowCursors]).
+    if state.hash_row(*cursor_id).is_some() {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let is_empty = {
         let cursor = state.get_cursor(*cursor_id);
         match cursor {
@@ -3086,6 +3237,12 @@ pub(super) fn op_prev(
         },
         insn
     );
+    // As for Next: a cursor that reads its row from a hash table has no
+    // previous row of its B-tree.
+    if state.hash_row(*cursor_id).is_some() {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let is_empty = {
         let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "Prev");
         let cursor = cursor.as_btree_mut();
@@ -5889,6 +6046,9 @@ pub(super) fn op_row_id(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RowId { cursor_id, dest }, insn);
+    if state.hash_row(*cursor_id).is_some() {
+        return op_row_id_of_hash_row(state, *cursor_id, *dest);
+    }
     if let Some(deferred) = state.deferred_seek(*cursor_id) {
         let rowid = deferred.rowid;
         // SQLite gives a null row priority over a pending deferred seek.
@@ -5955,6 +6115,9 @@ pub(super) fn op_idx_row_id(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(IdxRowId { cursor_id, dest }, insn);
+    if state.hash_row(*cursor_id).is_some() {
+        return op_row_id_of_hash_row(state, *cursor_id, *dest);
+    }
     let cursors = &mut state.cursors;
     let cursor = cursors
         .get_mut(*cursor_id)
@@ -17290,11 +17453,13 @@ pub(super) fn op_hash_build(
     let temp_store = connection.get_temp_store();
     // When temp_store=memory, disable the memory limit entirely to avoid spilling.
     // Spilling to an in-memory file has serialization overhead - simpler to never spill.
-    let mem_budget = if matches!(temp_store, crate::TempStore::Memory) {
-        usize::MAX
-    } else {
-        data.mem_budget
-    };
+    // A build that stops at the budget does not spill, so it keeps the limit.
+    let mem_budget =
+        if data.pc_if_over_budget.is_none() && matches!(temp_store, crate::TempStore::Memory) {
+            usize::MAX
+        } else {
+            data.mem_budget
+        };
     if let std::collections::hash_map::Entry::Vacant(e) = state
         .hash_tables
         .get_or_insert_with(Box::default)
@@ -17345,6 +17510,17 @@ pub(super) fn op_hash_build(
     };
     let hash_table =
         hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
+    if let Some(pc_if_over_budget) = data.pc_if_over_budget {
+        let fits = hash_table.insert_row_in_budget(keys, payload, rowid)?;
+        state.active_op_state.clear();
+        state.record_rows_read(1);
+        state.pc = if fits {
+            state.pc + 1
+        } else {
+            pc_if_over_budget.as_offset_int()
+        };
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let metrics = state.metrics.hash_join_mut()?;
     let inserted = hash_table.insert_row(keys, payload, rowid, Some(metrics))?;
     if let IOResult::IO(io) = inserted {
@@ -17596,6 +17772,7 @@ pub(super) fn op_hash_probe<C, P>(
                     payload_dest_reg,
                     num_payload,
                 )?;
+                hash_rows_are_on_an_entry(state, hash_table_id);
                 state.active_op_state.clear();
                 state.pc += 1;
                 Ok(InsnFunctionStepResult::Step)
@@ -17654,10 +17831,13 @@ pub(super) fn op_hash_next(
         insn
     );
 
-    let hash_table = hash_table_mut(&mut state.hash_tables, *hash_table_id).ok_or_else(|| {
-        mark_unlikely();
-        LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
-    })?;
+    let Some(hash_table) = hash_table_mut(&mut state.hash_tables, *hash_table_id) else {
+        // A build that put no row into the hash table made no hash table.
+        // HashProbe finds no row then, and the program of a hash search
+        // reads the next row after the row of NULLs of an outer join.
+        state.pc = target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    };
     let table_num_keys = hash_table.num_keys();
     match hash_table.next_match()? {
         Some(entry) => {
@@ -17669,6 +17849,7 @@ pub(super) fn op_hash_next(
                 *payload_dest_reg,
                 *num_payload,
             )?;
+            hash_rows_are_on_an_entry(state, *hash_table_id);
             state.pc += 1;
             Ok(InsnFunctionStepResult::Step)
         }
@@ -17694,8 +17875,98 @@ pub(super) fn op_hash_close(
     {
         hash_table.close();
     }
+    // The cursors that read their row from the hash table read their B-trees
+    // again.
+    for row in &mut state.hash_rows {
+        if row
+            .as_ref()
+            .is_some_and(|row| row.hash_table_id == *hash_table_id)
+        {
+            *row = None;
+        }
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_hash_row_cursors(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(HashRowCursors { data }, insn);
+    tracing::debug!(
+        hash_table_id = data.hash_table_id,
+        "the cursors of a table read a hash table from here on"
+    );
+    for (cursor_id, columns) in &data.cursors {
+        // A search that the statement made before the hash table can leave a
+        // seek of the table that no read completed. The row of the cursor is
+        // that of the hash table from here on.
+        state.take_deferred_seek(*cursor_id);
+        state.set_hash_row(
+            *cursor_id,
+            HashRowCursor {
+                hash_table_id: data.hash_table_id,
+                columns: columns.clone(),
+                // No search of the hash table has found an entry yet.
+                is_null_row: true,
+            },
+        );
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_hash_search_decide(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(HashSearchDecide { data }, insn);
+    if *int_register(state, data.use_hash_reg)? != 0 {
+        state.pc = data.pc_if_hash.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    let (mut page_reads, mut root_searches) = (0u64, 0u64);
+    for cursor_id in &data.cursors {
+        // A cursor of a different kind does not count its work. Then the cost
+        // of the searches is too small, and the build comes late or not at
+        // all.
+        if let Some(Cursor::BTree(cursor, _)) =
+            state.cursors.get(*cursor_id).and_then(Option::as_ref)
+        {
+            page_reads += cursor.page_reads();
+            root_searches += cursor.root_searches();
+        }
+    }
+    let searches = int_register(state, data.searches_reg)?;
+    let Some(next_searches) = data.rule.searches_to_next_check(
+        u64::try_from(*searches).unwrap_or(0),
+        page_reads,
+        root_searches,
+    ) else {
+        // The build.
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    };
+    // The search of the current row is the first of these searches.
+    *searches = searches.saturating_add(next_searches as i64);
+    *int_register(state, data.countdown_reg)? = (next_searches - 1) as i64;
+    state.pc = data.pc_if_other.as_offset_int();
+    return Ok(InsnFunctionStepResult::Step);
+
+    fn int_register(state: &mut ProgramState, register: usize) -> Result<&mut i64> {
+        state.registers.int_mut(register).ok_or_else(|| {
+            LimboError::InternalError(
+                "HashSearchDecide: the value in the register is not an integer".into(),
+            )
+        })
+    }
 }
 
 pub(super) fn op_column_stats_init(

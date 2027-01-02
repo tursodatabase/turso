@@ -622,6 +622,7 @@ pub(crate) enum CompiledSetting {
     AnalyzeColumnStatsFullScan,
     AnalyzeRowSampleFullScan,
     OptimizerIgnoreColumnStats,
+    OptimizerNoHashSearch,
 }
 
 /// An option of a pragma that holds a list of option names, such as
@@ -757,6 +758,9 @@ pub struct Connection {
     /// The option `ignore_column_stats` of PRAGMA optimizer_options: when
     /// on, the optimizer does not use the statistics of columns.
     optimizer_ignore_column_stats: CompiledFlag,
+    /// The option `no_hash_search` of PRAGMA optimizer_options: when on, the
+    /// optimizer gives no hash search to a table of a join.
+    optimizer_no_hash_search: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
     count_changes: CompiledFlag,
@@ -1065,6 +1069,7 @@ impl Connection {
             analyze_column_stats_full_scan: CompiledFlag::new(false),
             analyze_row_sample_full_scan: CompiledFlag::new(false),
             optimizer_ignore_column_stats: CompiledFlag::new(false),
+            optimizer_no_hash_search: CompiledFlag::new(false),
             count_changes: CompiledFlag::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
             dqs_dml: CompiledFlag::new(true),
@@ -4299,6 +4304,7 @@ impl Connection {
             CompiledSetting::AnalyzeColumnStatsFullScan => &self.analyze_column_stats_full_scan,
             CompiledSetting::AnalyzeRowSampleFullScan => &self.analyze_row_sample_full_scan,
             CompiledSetting::OptimizerIgnoreColumnStats => &self.optimizer_ignore_column_stats,
+            CompiledSetting::OptimizerNoHashSearch => &self.optimizer_no_hash_search,
         }
     }
 

@@ -1522,6 +1522,7 @@ pub(super) fn function_scan_table(
         namespace: NamespaceRef::root_of(crate::MAIN_DB_ID),
         indexed: None,
         plan_estimate: None,
+        hash_search: None,
         row_filter: None,
         permissions: None,
     })
@@ -2328,6 +2329,7 @@ fn add_recursive_input_table(
         namespace: NamespaceRef::root_of(crate::MAIN_DB_ID),
         indexed: None,
         plan_estimate: None,
+        hash_search: None,
         row_filter: None,
         permissions: None,
     });
@@ -2415,6 +2417,7 @@ fn add_schema_table(
         namespace,
         indexed,
         plan_estimate: None,
+        hash_search: None,
         row_filter: None,
         permissions,
     });
@@ -2642,6 +2645,7 @@ fn add_materialized_view_table(
         namespace,
         indexed: None,
         plan_estimate: None,
+        hash_search: None,
         row_filter: None,
         permissions,
     });

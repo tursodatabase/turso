@@ -1283,6 +1283,7 @@ mod tests {
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
+            hash_search: None,
             row_filter: None,
             permissions: None,
             indexed: None,

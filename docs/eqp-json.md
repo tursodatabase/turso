@@ -85,6 +85,11 @@ the exact display string. `op` adds the structured fields, discriminated by
 Fields that are absent are simply omitted (e.g. `join` on the first table,
 `index` on a rowid search).
 
+A `scan` or `search` of a table of a join can include a `hash_search` object. Then the statement can build a hash table
+on the table and search it in place of the scan or the search. It does that when the scans or searches have cost as
+much as the build. The object has the keys of the hash table (`constraints`) and the costs that decide (`build_rule`:
+`build_cost`, `other_search_cost`, `hash_search_cost`, `page_read_cost`, `root_search_cost`).
+
 Table access operations can include an `estimate` object. This object reports the values that selected the join plan.
 
 | Field | Meaning |

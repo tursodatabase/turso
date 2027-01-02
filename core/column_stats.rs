@@ -65,6 +65,7 @@ use crate::storage::sqlite3_ondisk::{read_varint, write_varint_to_vec};
 use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::types::{AsValueRef, ImmutableRecord, ImmutableRecordRef, Value, ValueRef};
 use crate::vdbe::affinity::Affinity;
+use crate::vdbe::hash_table::value_budget_size;
 use crate::Result;
 
 /// The largest number of values in the list of the most common values of a
@@ -253,6 +254,60 @@ impl ColumnStats {
         }
         let part_of_values = self.most_common[position].1 as f64 / self.most_common_base as f64;
         part_of_values * (self.rows - self.nulls) as f64 / self.rows as f64
+    }
+
+    /// The mean number of bytes of a value of the column, as the memory
+    /// budget of a hash table counts them ([value_budget_size]). `None` if
+    /// the statistics have no row.
+    ///
+    /// A most common value counts with its part of the values. The bounds of
+    /// the histogram cut the other values into buckets with equal numbers of
+    /// rows, so each bound counts the same. A wide value counts with the
+    /// smallest size of a wide value, because the statistics do not keep it.
+    pub(crate) fn mean_budget_bytes(&self) -> Option<f64> {
+        if self.rows == 0 {
+            return None;
+        }
+        let bytes = |value: &Value| value_budget_size(value.as_value_ref()) as f64;
+        let rows = self.rows as f64;
+        let null_part = self.nulls as f64 / rows;
+        let wide_part = self.wide as f64 / rows;
+        let other_part = (1.0 - null_part - wide_part).max(0.0);
+        let (common_part, common_bytes) = if self.most_common_base == 0 {
+            (0.0, 0.0)
+        } else {
+            let base = self.most_common_base as f64;
+            self.most_common
+                .iter()
+                .fold((0.0, 0.0), |(part, sum), (value, count)| {
+                    let part_of_value = *count as f64 / base;
+                    (part + part_of_value, sum + part_of_value * bytes(value))
+                })
+        };
+        let mean_of = |values: &mut dyn Iterator<Item = &Value>| {
+            let (count, sum) = values.fold((0.0, 0.0), |(count, sum), value| {
+                (count + 1.0, sum + bytes(value))
+            });
+            (count > 0.0).then(|| sum / count)
+        };
+        // The values that are not most common: the histogram has them. Without
+        // a histogram, the smallest and the largest value are the only others
+        // that the statistics keep.
+        let rest_mean = mean_of(&mut self.histogram.iter()).or_else(|| {
+            self.min_max
+                .as_ref()
+                .and_then(|(min, max)| mean_of(&mut [min, max].into_iter()))
+        });
+        let mean_of_other = match rest_mean {
+            Some(rest_mean) => common_bytes + (1.0 - common_part).max(0.0) * rest_mean,
+            None if common_part > 0.0 => common_bytes / common_part,
+            None => 0.0,
+        };
+        Some(
+            null_part * value_budget_size(ValueRef::Null) as f64
+                + wide_part * WIDE_VALUE_BYTES as f64
+                + other_part * mean_of_other,
+        )
     }
 
     /// The value that the column `stat` of `__turso_internal_stats` stores:

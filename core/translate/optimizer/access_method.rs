@@ -21,8 +21,9 @@ use crate::translate::optimizer::constraints::{
 use crate::translate::optimizer::cost::{rows_per_leaf_page_for_index, RowCountEstimate};
 use crate::translate::optimizer::cost_params::CostModelParams;
 use crate::translate::plan::{
-    plan_has_outer_scope_dependency, BitSet, HashJoinKey, HashJoinType, JoinInfo, JoinOrigin,
-    NonFromClauseSubquery, Plan, SetOperation, SubqueryState, TableReferences, WhereTerm,
+    plan_has_outer_scope_dependency, BitSet, HashJoinKey, HashJoinType, HashSearch, JoinInfo,
+    JoinOrigin, NonFromClauseSubquery, Plan, SetOperation, SubqueryState, TableReferences,
+    WhereTerm,
 };
 use crate::translate::planner::{expr_reads_an_outer_query, table_mask_from_expr};
 use crate::util::exprs_are_equivalent;
@@ -84,6 +85,11 @@ pub(crate) enum AccessMethodParams {
         /// An empty list of constraint refs means a scan (full table or index);
         /// a non-empty list means a search.
         constraint_refs: Vec<RangeConstraintRef>,
+        /// The hash search of the table, if the optimizer gave it one. Then
+        /// the other fields are the access that the statement uses before
+        /// the build of the hash table, and when the hash table does not fit
+        /// its memory budget.
+        hash_search: Option<Box<HashSearch>>,
     },
     /// Boxed, as the query of `IndexMethod`: these two variants are the
     /// largest, and the planner moves many access methods of other tables.
@@ -1021,6 +1027,7 @@ impl AccessMethodSearch<'_, '_> {
                 iter_dir: best.iter_dir,
                 index: best.index,
                 build_index: false,
+                hash_search: None,
                 // For refs that the `SmallVec` keeps inline, `into_vec` moves the
                 // `SmallVec` into an iterator and collects the refs one at a time
                 // into a `Vec` with space for four. A copy of the slice allocates
@@ -1119,6 +1126,7 @@ impl AccessMethodSearch<'_, '_> {
                         index: None,
                         build_index: true,
                         constraint_refs: Vec::new(),
+                        hash_search: None,
                     },
                 };
                 replace_if_cheaper(

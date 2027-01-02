@@ -21,59 +21,87 @@ QUERY PLAN
 `--USE SORTER FOR GROUP BY
 
 BYTECODE
-addr  opcode          p1  p2  p3  p4            p5  comment
-   0  Init             0  52   0                 0  Start at 52
-   1  Null             0  10  11                 0  r[10..11]=NULL
-   2  SorterOpen       0   3   0  k(1,B)         0  cursor=0
-   3  Integer          0   6   0                 0  r[6]=0; clear group by abort flag
-   4  Null             0   7   0                 0  r[7]=NULL; initialize group by comparison registers to NULL
-   5  Gosub           16  48   0                 0  ; go to clear accumulator subroutine
-   6  OpenRead         2   2   0  k(2,B,B)       0  table=customers, root=2, iDb=0
-   7  OpenRead         3   3   0  k(3,B,B,B)     0  table=purchases, root=3, iDb=0
-   8  Rewind           3  18   0                 0  Rewind table purchases
-   9    Column         3   1  17                 0  r[17]=purchases.customer_id
-  10    SeekRowid      2  17  17                 0  if (r[17]!=cursor 2 for table customers.rowid) goto 17
-  11    RowId          2  13   0                 0  r[13]=customers.rowid
-  12    Column         2   1  14                 0  r[14]=customers.name
-  13    Column         3   2  15                 0  r[15]=purchases.amount
-  14    RealAffinity  15   0   0                 0
-  15    MakeRecord    13   3  12                 0  r[12]=mkrec(r[13..15])
-  16    SorterInsert   0  12   0  0              0  key=r[12]
-  17  Next             3   9   0                 1
-  18  OpenPseudo       1  12   3                 0  3 columns in r[12]
-  19  SorterSort       0  35   0                 0
-  20    SorterData     0  12   1                 0  r[12]=data
-  21    Column         1   0  18                 0  r[18]=pseudo.column 0
-  22    Compare        7  18   1  k(1, Binary)   0  r[7..7]==r[18..18]
-  23    Jump          24  28  24                 0  ; start new group if comparison is not equal
-  24    Gosub          4  39   0                 0  ; check if ended group had data, and output if so
-  25    Move          18   7   1                 0  r[7..7]=r[18..18]
-  26    IfPos          6  51   0                 0  r[6]>0 -> r[6]-=0, goto 51; check abort flag
-  27    Gosub         16  48   0                 0  ; goto clear accumulator subroutine
-  28    Column         1   2  19                 0  r[19]=pseudo.column 2
-  29    AggStep        0  20  10  count          0  accum=r[10] step(r[20])
-  30    AggStep        0  19  11  sum            0  accum=r[11] step(r[19])
-  31    If             5  33   0                 0  if r[5] goto 33; don't emit group columns if continuing existing group
-  32    Column         1   1   8                 0  r[8]=pseudo.column 1
-  33    Integer        1   5   0                 0  r[5]=1; indicate data in accumulator
-  34  SorterNext       0  20   0                 0
-  35  Gosub            4  39   0                 0  ; emit row for final group
-  36  Goto             0  51   0                 0  ; group by finished
-  37  Integer          1   6   0                 0  r[6]=1
-  38  Return           4   0   0                 0
-  39  IfPos            5  41   0                 0  r[5]>0 -> r[5]-=0, goto 41; output group by row subroutine start
-  40  Return           4   0   0                 0
-  41  AggFinal         0  10   0  count          0  accum=r[10]
-  42  AggFinal         0  11   0  sum            0  accum=r[11]
-  43  Copy             8   1   0                 0  r[1]=r[8]
-  44  Copy            10   2   0                 0  r[2]=r[10]
-  45  Copy            11   3   0                 0  r[3]=r[11]
-  46  ResultRow        1   3   0                 0  output=r[1..3]
-  47  Return           4   0   0                 0
-  48  Null             0   8  11                 0  r[8..11]=NULL; clear accumulator subroutine start
-  49  Integer          0   5   0                 0  r[5]=0
-  50  Return          16   0   0                 0
-  51  Halt             0   0   0                 0
-  52  Transaction      0   1   4                 0  iDb=0 tx_mode=Read
-  53  Integer          1  20   0                 0  r[20]=1
-  54  Goto             0   1   0                 0
+addr  opcode                                p1  p2  p3  p4                                                                                                                p5  comment
+   0  Init                                   0  80   0                                                                                                                     0  Start at 80
+   1  Null                                   0  10  11                                                                                                                     0  r[10..11]=NULL
+   2  SorterOpen                             0   3   0  k(1,B)                                                                                                             0  cursor=0
+   3  Integer                                0   6   0                                                                                                                     0  r[6]=0; clear group by abort flag
+   4  Null                                   0   7   0                                                                                                                     0  r[7]=NULL; initialize group by comparison registers to NULL
+   5  Gosub                                 16  76   0                                                                                                                     0  ; go to clear accumulator subroutine
+   6  Once                                  10   0   0                                                                                                                     0  goto 10
+   7  Integer                                0  17   0                                                                                                                     0  r[17]=0
+   8  Integer                                0  18   0                                                                                                                     0  r[18]=0
+   9  Integer                                0  19   0                                                                                                                     0  r[19]=0
+  10  OpenRead                               2   2   0  k(2,B,B)                                                                                                           0  table=customers, root=2, iDb=0
+  11  OpenRead                               3   3   0  k(3,B,B,B)                                                                                                         0  table=purchases, root=3, iDb=0
+  12  Rewind                                 3  42   0                                                                                                                     0  Rewind table purchases
+  13    IfPos                               18  33   1                                                                                                                     0  r[18]>0 -> r[18]-=1, goto 33
+  14    HashSearchDecide                    17  33  27  build_cost=104500 other_search_cost=0 hash_search_cost=14500 page_read_cost=49000 root_search_cost=1590 cursor=2   0  if r[17] goto 27; if cost<build_cost goto 33, r[18]=searches to the next check
+  15    Null                                 0  21  22                                                                                                                     0  r[21..22]=NULL
+  16    OpenRead                             4   2   0  k(2,B,B)                                                                                                           0  table=customers, root=2, iDb=0
+  17    Rewind                               4  24   0                                                                                                                     0  Rewind table customers
+  18      RowId                              4  24   0                                                                                                                     0  r[24]=customers.rowid
+  19      Affinity                          24   1   0                                                                                                                     0  r[24..25] = C
+  20      Column                             4   1  22                                                                                                                     0  r[22]=customers.name
+  21      MakeRecord                        21   2  23                                                                                                                     0  r[23]=mkrec(r[21..22])
+  22      HashBuild                          4  24   1  r=[1] budget=67108864 payload=r[23]..r[23] over_budget=31                                                          0
+  23    Next                                 4  18   0                                                                                                                     0
+  24    HashBuildFinalize                    1   0   0                                                                                                                     0
+  25    HashRowCursors                       1   0   0  cursor=2                                                                                                           0
+  26    Integer                              1  17   0                                                                                                                     0  r[17]=1
+  27    Column                               3   1  25                                                                                                                     0  r[25]=purchases.customer_id
+  28    Affinity                            25   1   0                                                                                                                     0  r[25..26] = C
+  29    HashProbe                            1  25   1  r[20]=41                                                                                                           0
+  30    Goto                                 0  35   0                                                                                                                     0
+  31    HashClose                            1   0   0                                                                                                                     0
+  32    Integer            9223372036854775807  18   0                                                                                                                     0  r[18]=9223372036854775807
+  33    Column                               3   1  26                                                                                                                     0  r[26]=purchases.customer_id
+  34    SeekRowid                            2  26  41                                                                                                                     0  if (r[26]!=cursor 2 for table customers.rowid) goto 41
+  35    RowId                                2  13   0                                                                                                                     0  r[13]=customers.rowid
+  36    Column                               2   1  14                                                                                                                     0  r[14]=customers.name
+  37    Column                               3   2  15                                                                                                                     0  r[15]=purchases.amount
+  38    RealAffinity                        15   0   0                                                                                                                     0
+  39    MakeRecord                          13   3  12                                                                                                                     0  r[12]=mkrec(r[13..15])
+  40    SorterInsert                         0  12   0  0                                                                                                                  0  key=r[12]
+  41  Next                                   3  13   0                                                                                                                     1
+  42  HashClose                              1   0   0                                                                                                                     0
+  43  Integer                                0  17   0                                                                                                                     0  r[17]=0
+  44  Integer                                0  18   0                                                                                                                     0  r[18]=0
+  45  Integer                                0  19   0                                                                                                                     0  r[19]=0
+  46  OpenPseudo                             1  12   3                                                                                                                     0  3 columns in r[12]
+  47  SorterSort                             0  63   0                                                                                                                     0
+  48    SorterData                           0  12   1                                                                                                                     0  r[12]=data
+  49    Column                               1   0  27                                                                                                                     0  r[27]=pseudo.column 0
+  50    Compare                              7  27   1  k(1, Binary)                                                                                                       0  r[7..7]==r[27..27]
+  51    Jump                                52  56  52                                                                                                                     0  ; start new group if comparison is not equal
+  52    Gosub                                4  67   0                                                                                                                     0  ; check if ended group had data, and output if so
+  53    Move                                27   7   1                                                                                                                     0  r[7..7]=r[27..27]
+  54    IfPos                                6  79   0                                                                                                                     0  r[6]>0 -> r[6]-=0, goto 79; check abort flag
+  55    Gosub                               16  76   0                                                                                                                     0  ; goto clear accumulator subroutine
+  56    Column                               1   2  28                                                                                                                     0  r[28]=pseudo.column 2
+  57    AggStep                              0  29  10  count                                                                                                              0  accum=r[10] step(r[29])
+  58    AggStep                              0  28  11  sum                                                                                                                0  accum=r[11] step(r[28])
+  59    If                                   5  61   0                                                                                                                     0  if r[5] goto 61; don't emit group columns if continuing existing group
+  60    Column                               1   1   8                                                                                                                     0  r[8]=pseudo.column 1
+  61    Integer                              1   5   0                                                                                                                     0  r[5]=1; indicate data in accumulator
+  62  SorterNext                             0  48   0                                                                                                                     0
+  63  Gosub                                  4  67   0                                                                                                                     0  ; emit row for final group
+  64  Goto                                   0  79   0                                                                                                                     0  ; group by finished
+  65  Integer                                1   6   0                                                                                                                     0  r[6]=1
+  66  Return                                 4   0   0                                                                                                                     0
+  67  IfPos                                  5  69   0                                                                                                                     0  r[5]>0 -> r[5]-=0, goto 69; output group by row subroutine start
+  68  Return                                 4   0   0                                                                                                                     0
+  69  AggFinal                               0  10   0  count                                                                                                              0  accum=r[10]
+  70  AggFinal                               0  11   0  sum                                                                                                                0  accum=r[11]
+  71  Copy                                   8   1   0                                                                                                                     0  r[1]=r[8]
+  72  Copy                                  10   2   0                                                                                                                     0  r[2]=r[10]
+  73  Copy                                  11   3   0                                                                                                                     0  r[3]=r[11]
+  74  ResultRow                              1   3   0                                                                                                                     0  output=r[1..3]
+  75  Return                                 4   0   0                                                                                                                     0
+  76  Null                                   0   8  11                                                                                                                     0  r[8..11]=NULL; clear accumulator subroutine start
+  77  Integer                                0   5   0                                                                                                                     0  r[5]=0
+  78  Return                                16   0   0                                                                                                                     0
+  79  Halt                                   0   0   0                                                                                                                     0
+  80  Transaction                            0   1   4                                                                                                                     0  iDb=0 tx_mode=Read
+  81  Integer                                1  29   0                                                                                                                     0  r[29]=1
+  82  Goto                                   0   1   0                                                                                                                     0

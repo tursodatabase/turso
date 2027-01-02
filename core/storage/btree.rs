@@ -1060,6 +1060,19 @@ pub struct BTreeCursor {
     /// Advancing is only skipped if the cursor is currently pointing to a valid record
     /// when next() is called.
     skip_advance: bool,
+    /// The pages that this cursor read for a search, for a step to the next
+    /// or the previous row, or for a payload with overflow pages, and that
+    /// were not in the page cache. A hash search compares the cost of the
+    /// searches of its table with the cost of its hash table, and this
+    /// number and `root_searches` give the cost of the searches
+    /// ([crate::vdbe::insn::Insn::HashSearchDecide]). Atomic, because
+    /// [BTreeCursor::read_page] has a shared reference to the cursor.
+    page_reads: crate::sync::atomic::AtomicU64,
+    /// The searches of this cursor that started at the root page. A search
+    /// for a key of the leaf page that the cursor is on does not start
+    /// there, so searches for keys in the order of the B-tree add little to
+    /// this number.
+    root_searches: u64,
     /// Reusable buffer for cell payloads during insert/update operations.
     /// This avoids allocating a new Vec for each write operation.
     reusable_cell_payload: crate::alloc::Vec<u8>,
@@ -1455,6 +1468,8 @@ impl BTreeCursor {
             count_state: CountState::Start,
             move_to_state: MoveToState::Start,
             skip_advance: false,
+            page_reads: crate::sync::atomic::AtomicU64::new(0),
+            root_searches: 0,
             reusable_cell_payload: crate::alloc::vec![],
             blob_cache: None,
             blob_pinned_rowid: None,
@@ -1617,7 +1632,7 @@ impl BTreeCursor {
                 if let Some(IterationPendingDescent::Backwards(target)) =
                     self.iteration_pending_descent
                 {
-                    let (mem_page, c) = return_if_io!(self.pager.read_page(target));
+                    let (mem_page, c) = return_if_io!(self.read_page(target));
                     self.iteration_pending_descent = None;
                     self.descend_backwards(mem_page)?;
                     if let Some(c) = c {
@@ -1737,7 +1752,7 @@ impl BTreeCursor {
                 // applied for this step. Route a spill yield through
                 // `iteration_pending_descent` so the resume hook at the top
                 // of the loop replays only the read+descend on re-entry.
-                match self.pager.read_page(left_child_page as i64)? {
+                match self.read_page(left_child_page as i64)? {
                     IOResult::Done((mem_page, c)) => {
                         self.descend_backwards(mem_page)?;
                         if let Some(c) = c {
@@ -1953,7 +1968,7 @@ impl BTreeCursor {
                 if let Some(IterationPendingDescent::Forwards(target)) =
                     self.iteration_pending_descent
                 {
-                    let (mem_page, c) = return_if_io!(self.pager.read_page(target));
+                    let (mem_page, c) = return_if_io!(self.read_page(target));
                     self.iteration_pending_descent = None;
                     self.descend(mem_page)?;
                     if let Some(c) = c {
@@ -2013,7 +2028,7 @@ impl BTreeCursor {
                             // record the descent target in
                             // `iteration_pending_descent` so the resume hook
                             // above skips the loop-top advances on re-entry.
-                            match self.pager.read_page(right_most_pointer as i64)? {
+                            match self.read_page(right_most_pointer as i64)? {
                                 IOResult::Done((mem_page, c)) => {
                                     self.descend(mem_page)?;
                                     if let Some(c) = c {
@@ -2064,7 +2079,7 @@ impl BTreeCursor {
                 // the loop-top `stack.advance()` has already fired for this
                 // step, so we route a spill yield through
                 // `iteration_pending_descent`.
-                match self.pager.read_page(left_child_page as i64)? {
+                match self.read_page(left_child_page as i64)? {
                     IOResult::Done((mem_page, c)) => {
                         self.descend(mem_page)?;
                         if let Some(c) = c {
@@ -2642,6 +2657,7 @@ impl BTreeCursor {
                     if let Some(c) = return_if_io!(self.move_to_root_nonblock()) {
                         return Ok(IOResult::IO(IOCompletions(c)));
                     }
+                    self.root_searches += 1;
                 }
                 return_if_io!(self.indexbtree_move_to_internal(
                     seek_op,
@@ -2909,6 +2925,7 @@ impl BTreeCursor {
                 MoveToState::Start => {
                     if matches!(self.seek_state, CursorSeekState::Start) {
                         let c = return_if_io!(self.move_to_root_nonblock());
+                        self.root_searches += 1;
                         self.move_to_state = MoveToState::MoveToPage;
                         if let Some(c) = c {
                             io_yield_one!(c);
@@ -6776,8 +6793,29 @@ impl BTreeCursor {
         self.pager.io.block(|| self.pager.read_page(page_idx))
     }
 
+    /// Reads a page for a read of this cursor, and counts the page in
+    /// [BTreeCursor::page_reads] if it was not in the page cache.
     pub fn read_page(&self, page_idx: i64) -> IOResultOr<(PageRef, Option<Completion>)> {
-        self.pager.read_page(page_idx)
+        let read = self.pager.read_page(page_idx);
+        // The pager gives a completion only for a page that it reads from
+        // the file.
+        if let Ok(IOResult::Done((_, Some(_)))) = &read {
+            self.page_reads
+                .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+        }
+        read
+    }
+
+    /// The pages that the reads of this cursor got from outside the page
+    /// cache, since the cursor was made.
+    pub(crate) fn page_reads(&self) -> u64 {
+        self.page_reads.load(crate::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The searches of this cursor that started at the root page, since the
+    /// cursor was made.
+    pub(crate) fn root_searches(&self) -> u64 {
+        self.root_searches
     }
 
     pub fn allocate_page(&self, page_type: PageType, offset: usize) -> IOResultOr<PageRef> {

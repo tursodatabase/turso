@@ -420,6 +420,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 payload_start_reg,
                 num_payload,
                 track_matched: planner.hash_join_op.join_type.keeps_unmatched_build_rows(),
+                pc_if_over_budget: None,
             }),
         });
         if config.use_bloom_filter {

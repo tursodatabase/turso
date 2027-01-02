@@ -365,7 +365,7 @@ impl<'a> Iterator for EntryValues<'a> {
 }
 
 /// The size of the hash and the rowid of an entry.
-const ENTRY_HEADER_SIZE: usize = 8 + 8;
+pub(crate) const ENTRY_HEADER_SIZE: usize = 8 + 8;
 
 /// The number of bytes that [append_value] writes for the values of an entry, and
 /// the size of the entry for the memory budget of a hash table. The size for the
@@ -387,8 +387,9 @@ fn entry_sizes<V: AsValueRef>(keys: &[V], payload: &[V]) -> (usize, usize) {
     (encoded_size, budget_size)
 }
 
+/// The size of one value of an entry for the memory budget of a hash table.
 #[inline(always)]
-fn value_budget_size(value: ValueRef) -> usize {
+pub(crate) fn value_budget_size(value: ValueRef) -> usize {
     match value {
         ValueRef::Null => 1,
         ValueRef::Numeric(_) => 8,
@@ -1368,22 +1369,59 @@ impl HashTable {
             // In spilled mode, insert into partition buffer
             spill_state.partition_buffers[partition_idx].insert(entry, entry_size)?;
         } else {
-            // Normal mode, insert into hash bucket
-            self.grow_buckets_if_full()?;
-            let bucket_idx = (hash as usize) % self.buckets.len();
-            if self.buckets[bucket_idx].entries.is_empty() {
-                self.non_empty_buckets.try_push(bucket_idx)?;
-            }
-            self.buckets[bucket_idx].insert(entry)?;
-            if self.track_matched {
-                self.matched_bits[bucket_idx].try_push(false)?;
-            }
+            self.insert_into_bucket(entry)?;
         }
 
         self.num_entries += 1;
         self.mem_used += entry_size;
 
         Ok(IOResult::Done(()))
+    }
+
+    /// Inserts a row if it fits the memory budget. Returns `false`, and does
+    /// not change the table, if the row does not fit. The table does not spill
+    /// through this function: the caller that gets `false` stops the build.
+    ///
+    /// A row with a NULL join key is not inserted, because NULL is equal to no
+    /// value. Such a row always fits.
+    pub(super) fn insert_row_in_budget<V: AsValueRef>(
+        &mut self,
+        keys: &[V],
+        payload: &[V],
+        rowid: i64,
+    ) -> Result<bool> {
+        turso_assert!(
+            self.state == HashTableState::Building && !self.track_matched,
+            "a build that stops at the memory budget does not spill and keeps no match marks",
+            { "state": format!("{:?}", self.state) }
+        );
+        if has_null_key(keys) {
+            return Ok(true);
+        }
+        let hash = hash_join_key(keys, &self.collations);
+        let (encoded_size, entry_size) = entry_sizes(keys, payload);
+        if self.mem_used + entry_size > self.mem_budget {
+            return Ok(false);
+        }
+        let entry = HashEntry::new(hash, keys, payload, rowid, encoded_size)?;
+        self.insert_into_bucket(entry)?;
+        self.num_entries += 1;
+        self.mem_used += entry_size;
+        Ok(true)
+    }
+
+    /// Puts `entry` into its bucket of the in-memory table.
+    fn insert_into_bucket(&mut self, entry: HashEntry) -> Result<()> {
+        self.grow_buckets_if_full()?;
+        let bucket_idx = (entry.hash as usize) % self.buckets.len();
+        if self.buckets[bucket_idx].entries.is_empty() {
+            self.non_empty_buckets.try_push(bucket_idx)?;
+        }
+        self.buckets[bucket_idx].insert(entry)?;
+        if self.track_matched {
+            self.matched_bits[bucket_idx].try_push(false)?;
+        }
+        Ok(())
     }
 
     /// Insert keys into the hash table if not already present.
@@ -2075,6 +2113,21 @@ impl HashTable {
             }
             Ok(None)
         }
+    }
+
+    /// The entry that the last [Self::probe] or [Self::next_match] returned.
+    /// The table is in memory: a cursor reads this entry as its row, and such
+    /// a table does not spill ([Self::insert_row_in_budget]).
+    pub(super) fn current_match(&self) -> Option<&HashEntry> {
+        turso_assert!(
+            self.spill_state.is_none(),
+            "a hash table that gives rows to a cursor does not spill"
+        );
+        let entry_idx = self.probe_entry_idx.checked_sub(1)?;
+        self.buckets
+            .get(self.probe_bucket_idx)?
+            .entries
+            .get(entry_idx)
     }
 
     /// Get the next matching entry for the current probe keys.
@@ -3528,6 +3581,47 @@ mod hashtests {
             .unwrap();
         assert!(result.is_none());
         assert_eq!(metrics.probe_calls, 3);
+    }
+
+    #[test]
+    fn insert_in_budget_refuses_the_row_that_does_not_fit_and_does_not_spill() {
+        let io = Arc::new(MemoryIO::new());
+        // One entry with an integer key and an integer payload value counts as
+        // 32 bytes: 16 for the hash and the rowid, and 8 for each value.
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 3 * 32,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for i in 0..3 {
+            let fits = ht
+                .insert_row_in_budget(&[Value::from_i64(i)], &[Value::from_i64(10 * i)], i)
+                .unwrap();
+            assert!(fits, "row {i} fits the budget");
+        }
+        // A row with a NULL key is not stored, so it always fits.
+        assert!(ht
+            .insert_row_in_budget(&[Value::Null], &[Value::from_i64(0)], 99)
+            .unwrap());
+        assert!(!ht
+            .insert_row_in_budget(&[Value::from_i64(3)], &[Value::from_i64(30)], 3)
+            .unwrap());
+        assert!(!ht.has_spilled());
+        assert_eq!(ht.num_entries, 3);
+
+        // The rows that fit are in the table, and the refused row is not.
+        let _ = ht.finalize_build(None);
+        for i in 0..3 {
+            let entry = ht.probe(vec![Value::from_i64(i)], None).unwrap().unwrap();
+            assert_eq!(entry.rowid, i);
+            assert_eq!(entry.payload_values(1), vec![Value::from_i64(10 * i)]);
+        }
+        assert!(ht.probe(vec![Value::from_i64(3)], None).unwrap().is_none());
     }
 
     #[test]

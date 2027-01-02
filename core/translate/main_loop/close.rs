@@ -143,6 +143,22 @@ impl CloseLoop {
                         )?;
                     }
                 }
+                _ if table.hash_search.is_some() => {
+                    resolve_next(program);
+                    close_hash_search_loop(
+                        program,
+                        t_ctx,
+                        table,
+                        table_index,
+                        TableReadCursors {
+                            table_cursor_id,
+                            index_cursor_id,
+                            temp_cursor_id: None,
+                        },
+                        loop_labels.loop_end,
+                    );
+                    program.preassign_label_to_next_insn(loop_labels.loop_end);
+                }
                 operation => {
                     resolve_next(program);
                     let temp_cursor_id = match &mode {
@@ -259,6 +275,9 @@ impl CloseLoop {
             for join in join_order.iter() {
                 let table_index = join.original_idx;
                 let table = &tables.joined_tables()[table_index];
+                if table.hash_search.is_some() {
+                    end_hash_search(program, t_ctx, table_index);
+                }
                 if let Operation::HashJoin(hash_join_op) = &table.op {
                     let build_table = &tables.joined_tables()[hash_join_op.build_table_idx];
                     let hash_table_reg = program.hash_join_table_id(build_table.internal_id);
@@ -549,7 +568,7 @@ fn emit_unmatched_right_rows(
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this. A hash join advances its reads in [HashProbeCloseEmitter] instead.
-fn emit_table_read_advance(
+pub(super) fn emit_table_read_advance(
     program: &mut ProgramBuilder,
     t_ctx: &TranslateCtx,
     table: &JoinedTable,

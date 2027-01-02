@@ -132,6 +132,9 @@ impl InitLoop {
             }
             // Ensure non-main databases have a Transaction instruction for read access.
             program.begin_read_on_database(table.namespace.database_id, &t_ctx.resolver)?;
+            if table.hash_search.is_some() {
+                t_ctx.meta_hash_search_registers[table_index] = Some(init_hash_search(program));
+            }
             // Initialize bookkeeping for OUTER JOIN
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() {
