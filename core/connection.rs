@@ -3344,7 +3344,7 @@ impl Connection {
     }
 
     pub fn register_virtual_table(&self, table: Arc<crate::VirtualTable>) -> Result<String> {
-        let name = self.db.register_virtual_table(table)?;
+        let name = self.db.register_virtual_table(NamespaceId::ROOT, table)?;
         *self.schema.write() = self.db.clone_schema();
         self.bump_prepare_context_generation();
         Ok(name)

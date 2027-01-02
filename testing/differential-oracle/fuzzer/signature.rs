@@ -13,6 +13,10 @@
 //! - the words of the shrunk setup, as a sorted set (`CREATE`, `INDEX`,
 //!   `TEXT`, ...), and the types of its literals.
 //!
+//! A statement that only one engine refuses has a signature without the
+//! statement, and with only the kinds of the setup statements (`ATTACH`,
+//! `CREATE TEMP TRIGGER`).
+//!
 //! The [`Signature::id`] is a hash of these. Failures with the same id go
 //! into one bucket, a known failure is a file with the id as its name, and
 //! CI opens one issue for each id. This is the method of the crash buckets
@@ -41,17 +45,30 @@ pub struct Signature {
 
 impl Signature {
     pub(crate) fn of(repro: &Repro, divergence: &Divergence, mode: &str) -> Self {
-        // In these two classes the statement is not the cause of the
-        // failure (see the variants), so it is not a part of the signature.
-        let without_statement = matches!(
+        // In these classes the statement is not the cause of the failure
+        // (see the variants), so the script is not a part of the signature.
+        let without_script = matches!(
             divergence,
             Divergence::SkippedExpression(_) | Divergence::Rows(RowsDifference::ChosenDuplicate)
         );
-        if without_statement {
+        if without_script {
             return Self {
                 divergence: divergence.clone(),
                 statement: String::new(),
                 setup: Vec::new(),
+                mode: mode.to_string(),
+            };
+        }
+        // The message of a refusal names what the engine refuses, and the
+        // same refusal shows in many statements. The kinds of the setup
+        // statements keep two causes of one message apart: "no such table"
+        // after ATTACH and CREATE TEMP TRIGGER is another failure than "no
+        // such table" after CREATE VIEW.
+        if divergence.is_refusal() {
+            return Self {
+                divergence: divergence.clone(),
+                statement: String::new(),
+                setup: statement_kinds(&repro.setup),
                 mode: mode.to_string(),
             };
         }
@@ -151,6 +168,46 @@ impl fmt::Display for Signature {
         }
         Ok(())
     }
+}
+
+/// The kinds of the statements of a setup, sorted and each once. The kind
+/// is the first word of the statement. For a CREATE it has also the words
+/// that say what the statement creates: `CREATE TEMP TRIGGER`.
+fn statement_kinds(setup: &[String]) -> Vec<String> {
+    const MODIFIERS: [&str; 4] = ["TEMP", "TEMPORARY", "UNIQUE", "VIRTUAL"];
+    const OBJECTS: [&str; 4] = ["TABLE", "INDEX", "VIEW", "TRIGGER"];
+    let mut kinds = BTreeSet::new();
+    for line in setup {
+        let tokens = tokenize(line);
+        let mut tokens = tokens.iter();
+        let Some(first) = tokens.next().and_then(Token::name) else {
+            continue;
+        };
+        let mut kind = first.to_ascii_uppercase();
+        if kind == "CREATE" {
+            for token in tokens {
+                let word_of = |words: &[&'static str]| {
+                    words.iter().copied().find(|word| token.is_keyword(word))
+                };
+                if let Some(modifier) = word_of(&MODIFIERS) {
+                    kind.push(' ');
+                    kind.push_str(if modifier == "TEMPORARY" {
+                        "TEMP"
+                    } else {
+                        modifier
+                    });
+                } else {
+                    if let Some(object) = word_of(&OBJECTS) {
+                        kind.push(' ');
+                        kind.push_str(object);
+                    }
+                    break;
+                }
+            }
+        }
+        kinds.insert(kind);
+    }
+    kinds.into_iter().collect()
 }
 
 /// The expression of a failure that needs no table and no clause: the
@@ -463,6 +520,57 @@ mod tests {
                 "SELECT DISTINCT a + 0 FROM t;\n",
                 RowsDifference::EqualNumbers
             )
+        );
+    }
+
+    #[test]
+    fn the_id_of_a_refusal_has_the_message_and_the_kinds_of_the_setup() {
+        let id = |script: &str, divergence: Divergence| {
+            Signature::of(&Repro::from_script(script).unwrap(), &divergence, "").id()
+        };
+        let ambiguous = || "ambiguous column name: ?".to_string();
+        // Turso refuses the join with USING in each statement that has it.
+        let select =
+            "CREATE TABLE t (a);\nSELECT * FROM (t JOIN t AS u USING (a)) AS v JOIN t AS w;\n";
+        let with = "CREATE TABLE t (a);\nCREATE TABLE s (b);\n\
+                    WITH c AS (SELECT 0 FROM (t JOIN t AS u USING (a)) AS v JOIN s) SELECT 0 FROM c;\n";
+        assert_eq!(
+            id(select, Divergence::TursoRefusal(ambiguous())),
+            id(with, Divergence::TursoRefusal(ambiguous()))
+        );
+        // Another message, the other engine, and an error of a statement
+        // that the engine did prepare are other failures.
+        let refusal = id(select, Divergence::TursoRefusal(ambiguous()));
+        assert_ne!(
+            refusal,
+            id(
+                select,
+                Divergence::TursoRefusal("no such table: ?".to_string())
+            )
+        );
+        assert_ne!(
+            refusal,
+            id(select, Divergence::ReferenceRefusal(ambiguous()))
+        );
+        assert_ne!(refusal, id(select, Divergence::TursoError(ambiguous())));
+
+        // One message after two setups of other kinds is two failures. The
+        // event and the body of the trigger, the names and the statement
+        // are not a part of the id.
+        let no_table = || Divergence::TursoRefusal("no such table: ?".to_string());
+        let trigger = "ATTACH '' AS aux;\nCREATE TABLE t (a);\nCREATE TABLE aux.u (b);\n\
+                       CREATE TEMP TRIGGER r DELETE ON u BEGIN INSERT INTO t VALUES (0); END;\n\
+                       DELETE FROM u;\n";
+        let other_trigger = "ATTACH '' AS other;\nCREATE TABLE x (a);\nCREATE TABLE other.y (b);\n\
+                             CREATE TEMPORARY TRIGGER IF NOT EXISTS q AFTER UPDATE ON y \
+                             BEGIN DELETE FROM x; END;\nUPDATE y SET b = 1;\n";
+        let view = "CREATE TABLE t (a);\nCREATE VIEW v AS SELECT a FROM t;\nSELECT * FROM v;\n";
+        assert_eq!(id(trigger, no_table()), id(other_trigger, no_table()));
+        assert_ne!(id(trigger, no_table()), id(view, no_table()));
+        let signature = Signature::of(&Repro::from_script(trigger).unwrap(), &no_table(), "");
+        assert_eq!(
+            signature.setup,
+            ["ATTACH", "CREATE TABLE", "CREATE TEMP TRIGGER"]
         );
     }
 

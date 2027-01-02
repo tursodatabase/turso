@@ -70,7 +70,6 @@ pub trait TableUpdate: Send + Sync {
 pub trait ModuleFactory: Debug + Send + Sync {
     fn schema(&self, args: &[Value]) -> Result<String>;
     fn create(&self, args: &[Value]) -> Result<NativeTable>;
-    fn innocuous(&self) -> bool;
 }
 
 impl<M: VirtualTableModule> ModuleFactory for M {
@@ -82,10 +81,6 @@ impl<M: VirtualTableModule> ModuleFactory for M {
         Ok(NativeTable(Arc::new(RwLock::new(Box::new(
             VirtualTableModule::create(self, args)?,
         )))))
-    }
-
-    fn innocuous(&self) -> bool {
-        VirtualTableModule::innocuous(self)
     }
 }
 

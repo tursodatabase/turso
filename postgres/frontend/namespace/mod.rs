@@ -10,8 +10,10 @@
 //!
 //! The built-in rows are those of a database that `initdb` of PostgreSQL
 //! made: `pg_catalog`, `pg_toast`, `public` and `information_schema`.
-//! `public` is the default namespace of the dialect, so a new database has
-//! it and stores no row for it. `DROP SCHEMA public` writes a tombstone for
+//! Except `pg_catalog`, they are the default namespaces of the dialect, so a
+//! new database has them and stores no row for them. The views of
+//! `information_schema` are in its namespace, and a superuser can create
+//! tables there. `DROP SCHEMA public` writes a tombstone for
 //! its built-in row, and the schema loader then gives core no namespace
 //! for it. A later `CREATE SCHEMA public` makes a stored row with a new
 //! oid, as in PostgreSQL.
@@ -42,6 +44,19 @@ pub(crate) const PUBLIC_NAMESPACE_OID: i64 = turso_pg_catalog::PG_PUBLIC_NAMESPA
 /// The namespace of the schema `public`.
 pub(crate) const PUBLIC_NAMESPACE: NamespaceId = NamespaceId::new(PUBLIC_NAMESPACE_OID as u32);
 
+/// The built-in rows of `pg_namespace` without `pg_catalog`, which is the
+/// root namespace.
+pub(crate) static DEFAULT_NAMESPACES: [(NamespaceId, &str); 3] = {
+    let [pg_catalog, others @ ..] = &turso_pg_catalog::PG_NAMESPACE;
+    assert!(pg_catalog.oid == turso_pg_catalog::PG_CATALOG_NAMESPACE);
+    let [a, b, c] = others;
+    [
+        (NamespaceId::new(a.oid), a.nspname),
+        (NamespaceId::new(b.oid), b.nspname),
+        (NamespaceId::new(c.oid), c.nspname),
+    ]
+};
+
 pub(crate) const NAME_COLUMN: usize = 1;
 const OWNER_COLUMN: usize = 2;
 
@@ -66,9 +81,8 @@ pub(crate) fn namespace_of_oid(oid: u32) -> NamespaceId {
 /// each built-in schema that a statement dropped, with NULL as its name.
 /// None while the database has no stored table, which is until the open
 /// functions of the frontend create it. The query is a statement of the
-/// engine, so it reads the stored table and not the built-in rows: `public`
-/// is the default namespace of the dialect, and the other built-in schemas
-/// are not namespaces of core.
+/// engine, so it reads the stored table and not the built-in rows, which are
+/// [`DEFAULT_NAMESPACES`] and the root namespace.
 fn namespace_rows_query(schema: &Schema) -> Option<String> {
     if !schema.has_table(NamespaceId::ROOT, PgNamespace::NAME) {
         return None;

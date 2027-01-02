@@ -1,8 +1,9 @@
 //! The namespaces of the main database, as the engine keeps them for the
 //! PostgreSQL dialect: how they are stored, reloaded, copied and looked up.
 //! The id of a namespace is the oid of its row in `pg_namespace`. A new
-//! database has `public` as namespace 2200, and the first schema that a
-//! test creates takes the first oid of the oid counter, 16384.
+//! database has the built-in schemas, such as `public` as namespace 2200,
+//! and the first schema that a test creates takes the first oid of the oid
+//! counter, 16384.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -78,6 +79,42 @@ fn a_namespace_is_part_of_its_transaction_and_seen_by_other_connections(db: Temp
         Some(Qualifier::in_main("app", NamespaceId::new(16384)))
     );
     assert_eq!(query_i64(&reopened, "SELECT x FROM app.t"), 5);
+}
+
+/// A table of information_schema is stored with the id of that schema, and the views of the schema
+/// are not stored. Both are there after the file is opened again.
+#[turso_macros::test(mvcc)]
+fn information_schema_keeps_its_tables_and_views_after_a_reopen(db: TempDatabase) {
+    let views = "SELECT count(*) FROM information_schema.tables WHERE table_name = 'x'";
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE information_schema.x (id serial PRIMARY KEY, a int UNIQUE)")
+        .unwrap();
+    conn.execute("INSERT INTO information_schema.x (a) VALUES (5)")
+        .unwrap();
+    assert_eq!(query_i64(conn.inner(), views), 1);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(query_i64(conn.inner(), views), 1);
+    conn.execute("INSERT INTO information_schema.x (a) VALUES (6)")
+        .unwrap();
+    assert_eq!(
+        query_i64(
+            conn.inner(),
+            "SELECT id FROM information_schema.x WHERE a = 6"
+        ),
+        2
+    );
+    assert!(conn
+        .execute("CREATE TABLE information_schema.tables (a int)")
+        .is_err());
+    conn.execute("DROP TABLE information_schema.x").unwrap();
+    assert_eq!(query_i64(conn.inner(), views), 0);
+    drop(conn);
+
+    let db = db.reopen();
+    assert_eq!(query_i64(db.connect_postgres().inner(), views), 0);
 }
 
 #[turso_macros::test]
