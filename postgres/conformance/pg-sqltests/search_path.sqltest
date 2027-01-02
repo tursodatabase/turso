@@ -1865,6 +1865,52 @@ expect error {
     permission denied to create "pg_catalog.sp_x"
 }
 
+test create-table-with-a-foreign-key-of-an-unknown-column-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a int, FOREIGN KEY (zz) REFERENCES sp_missing);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-table-that-references-itself-without-a-key-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a int, b int REFERENCES sp_x);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-if-not-exists-of-a-shared-catalog {
+    CREATE TABLE IF NOT EXISTS pg_catalog.pg_shdescription (a int);
+    CREATE SEQUENCE IF NOT EXISTS pg_catalog.pg_shdescription;
+    SELECT count(*) FROM pg_class WHERE relname = 'pg_shdescription';
+}
+expect {
+    1
+}
+
+test create-sequence-if-not-exists-of-a-view-of-information-schema-by-another-role {
+    CREATE ROLE sp_sequence_skip;
+    SET ROLE sp_sequence_skip;
+    CREATE SEQUENCE IF NOT EXISTS information_schema.tables;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema information_schema
+}
+
+test create-sequence-if-not-exists-of-a-catalog-by-another-role-in-a-read-only-transaction {
+    CREATE ROLE sp_sequence_read_only;
+    SET ROLE sp_sequence_read_only;
+    BEGIN READ ONLY;
+    CREATE SEQUENCE IF NOT EXISTS pg_catalog.pg_class;
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE SEQUENCE in a read-only transaction
+}
+
 test create-table-if-not-exists-in-pg-toast {
     CREATE TABLE IF NOT EXISTS pg_toast.sp_x (a int);
 }

@@ -579,7 +579,8 @@ pub struct PolicyRoles {
 /// role may do that before it resolves the other names of the statement.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StatementTarget {
-    /// The schema, if the statement names one, that CREATE TABLE creates in.
+    /// The schema, if the statement names one, that CREATE TABLE or CREATE
+    /// SEQUENCE IF NOT EXISTS creates in.
     CreatedIn(Option<String>),
     /// The schema, if the statement names one, that CREATE FUNCTION creates
     /// in.
@@ -598,8 +599,8 @@ pub enum StatementTarget {
 
 /// What the statement creates or alters, when PostgreSQL checks the current
 /// role for it before it resolves the types, tables and functions that the
-/// statement names. None for other statements, and for CREATE TEMPORARY
-/// TABLE, which the translation refuses.
+/// statement names. None for other statements, and for a temporary table or
+/// sequence, which the translation refuses.
 pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::{ObjectType, RangeVar};
@@ -625,12 +626,13 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     };
     let nodes = parse_result.protobuf.nodes();
     match &nodes.first()?.0 {
-        NodeRef::CreateStmt(create) => {
-            let relation = create.relation.as_ref()?;
-            if relation.relpersistence == "t" {
-                return None;
-            }
-            Some(StatementTarget::CreatedIn(schema_of(relation)))
+        // Without IF NOT EXISTS, PostgreSQL checks the options of the sequence before the role.
+        NodeRef::CreateSeqStmt(create) if !create.if_not_exists => None,
+        NodeRef::CreateStmt(_) | NodeRef::CreateSeqStmt(_) => {
+            let relation = translator::created_relation(parse_result)?;
+            Some(StatementTarget::CreatedIn(
+                relation.schema.map(str::to_string),
+            ))
         }
         NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
             schema_of_name(&function.funcname),
@@ -815,6 +817,27 @@ fn visit_foreign_key_tables<E>(
         visit_foreign_key_tables(child, visit)?;
     }
     Ok(())
+}
+
+/// Removes the foreign keys of a CREATE TABLE statement. The DEFERRABLE of a column's foreign key
+/// stays, because it is a constraint node of its own, which can also belong to a UNIQUE.
+pub fn remove_foreign_keys(parse_result: &mut ParseResult) {
+    fn remove(nodes: &mut Vec<pg_query::protobuf::Node>) {
+        nodes.retain_mut(|node| match &mut node.node {
+            Some(NodeEnum::Constraint(constraint)) => constraint.pktable.is_none(),
+            Some(NodeEnum::ColumnDef(column)) => {
+                remove(&mut column.constraints);
+                true
+            }
+            _ => true,
+        });
+    }
+    for stmt in &mut parse_result.protobuf.stmts {
+        let node = stmt.stmt.as_mut().and_then(|stmt| stmt.node.as_mut());
+        if let Some(NodeEnum::CreateStmt(create)) = node {
+            remove(&mut create.table_elts);
+        }
+    }
 }
 
 /// The reg type that a string constant is cast to.
@@ -1427,8 +1450,13 @@ mod tests {
             target("CREATE TABLE IF NOT EXISTS t (x int)"),
             Some(StatementTarget::CreatedIn(None))
         );
-        // The translation refuses these two.
+        assert_eq!(
+            target("CREATE SEQUENCE IF NOT EXISTS app.s"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        // The translation refuses these three.
         assert_eq!(target("CREATE TEMPORARY TABLE t (x int)"), None);
+        assert_eq!(target("CREATE TEMP SEQUENCE IF NOT EXISTS s"), None);
         assert_eq!(target("ALTER TABLE IF EXISTS t ADD COLUMN y int"), None);
         // PostgreSQL resolves the names of these before it checks the role.
         assert_eq!(target("CREATE TABLE t AS SELECT 1 AS x"), None);
@@ -1668,6 +1696,21 @@ mod tests {
                 == 1
         );
         assert!(foreign_key_tables(&mut parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn remove_foreign_keys_keeps_the_other_constraints() {
+        let mut parse_result = parse(
+            "CREATE TABLE t (a int UNIQUE REFERENCES app.p NOT NULL, FOREIGN KEY (a) REFERENCES q, CHECK (a > 1))",
+        )
+        .unwrap();
+        remove_foreign_keys(&mut parse_result);
+        assert_eq!(
+            parse_result
+                .deparse(pg_query::DeparseOptions::default())
+                .unwrap(),
+            "CREATE TABLE t (a int UNIQUE NOT NULL, CHECK (a > 1))"
+        );
     }
 
     #[test]

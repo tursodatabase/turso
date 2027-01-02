@@ -92,20 +92,15 @@ pub fn try_extract_prepare(
                 ParseError::not_supported(format!("this statement in PREPARE: {error}"))
             })
     };
-    let printed_query = print(query)?;
-    let checked_query = match query {
-        NodeEnum::SelectStmt(select) if select.into_clause.is_some() => {
-            let mut select = select.clone();
-            select.into_clause = None;
-            print(&NodeEnum::SelectStmt(select))?
-        }
-        _ => printed_query.clone(),
-    };
+    let mut checked_query = query.clone();
+    if let NodeEnum::SelectStmt(select) = &mut checked_query {
+        select.into_clause = None;
+    }
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
         parameter_types,
-        query: printed_query,
-        checked_query,
+        query: print(query)?,
+        checked_query: print(&checked_query)?,
     }))
 }
 

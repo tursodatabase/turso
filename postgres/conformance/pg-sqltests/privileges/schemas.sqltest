@@ -2059,6 +2059,34 @@ expect error {
     cannot execute CREATE TABLE in a read-only transaction
 }
 
+test create-sequence-if-not-exists-reports-a-read-only-transaction-before-the-missing-create-privilege {
+    CREATE SCHEMA ps_ro_seq_s;
+    CREATE ROLE ps_ro_seq;
+    SET ROLE ps_ro_seq;
+    BEGIN READ ONLY;
+    CREATE SEQUENCE IF NOT EXISTS ps_ro_seq_s.x;
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE SEQUENCE in a read-only transaction
+}
+
+# PostgreSQL makes the sequence.
+@compat-gap "syntax:create-sequence"
+test create-temporary-sequence-if-not-exists-by-a-role-without-create {
+    CREATE ROLE ps_temp_seq;
+    SET ROLE ps_temp_seq;
+    CREATE TEMP SEQUENCE IF NOT EXISTS x;
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE TEMPORARY SEQUENCE is not supported
+}
+
 # With IF NOT EXISTS, a taken name skips the statement before the options are checked.
 test create-sequence-if-not-exists-of-a-taken-name-skips-a-wrong-option {
     CREATE SCHEMA ps_seq_skip_s;

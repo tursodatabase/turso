@@ -1210,18 +1210,16 @@ pub(super) fn translate_create_sequence(
 
     // The errors have the order of PostgreSQL: the options, the role, the taken name. With IF NOT
     // EXISTS the options come last, so that a taken name skips the statement whatever they say.
-    let new_sequence = || {
-        Sequence::new(
-            normalized_name.clone(),
-            *start,
-            *increment,
-            *min_value,
-            *max_value,
-            cycle,
-        )
-    };
-    if !if_not_exists {
-        new_sequence()?;
+    let sequence = Sequence::new(
+        normalized_name.clone(),
+        *start,
+        *increment,
+        *min_value,
+        *max_value,
+        cycle,
+    );
+    if sequence.is_err() && !if_not_exists {
+        return sequence.map(drop);
     }
     roles::check_create_in_schema(resolver, seq_name)?;
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
@@ -1242,7 +1240,7 @@ pub(super) fn translate_create_sequence(
         );
     }
 
-    let seq = new_sequence()?;
+    let seq = sequence?;
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     // The statement has always opened sqlite_schema before it creates the
     // B-tree. A catalog that writes a row for the sequence finds the cursor

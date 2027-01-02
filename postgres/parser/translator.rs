@@ -7638,6 +7638,7 @@ pub struct CreatedRelation<'a> {
     pub name: &'a str,
     /// The byte offset of the name, or of its schema.
     pub location: usize,
+    pub if_not_exists: bool,
 }
 
 /// The table or sequence that a CREATE TABLE, CREATE TABLE AS, SELECT INTO or CREATE SEQUENCE
@@ -7645,17 +7646,20 @@ pub struct CreatedRelation<'a> {
 pub fn created_relation(parse_result: &ParseResult) -> Option<CreatedRelation<'_>> {
     use pg_query::NodeRef;
 
-    let relation = match parse_result.protobuf.nodes().first()?.0 {
-        NodeRef::CreateStmt(create) => create.relation.as_ref()?,
-        NodeRef::CreateTableAsStmt(create) => create.into.as_ref()?.rel.as_ref()?,
-        NodeRef::SelectStmt(select) => select.into_clause.as_ref()?.rel.as_ref()?,
-        NodeRef::CreateSeqStmt(create) => create.sequence.as_ref()?,
+    let (relation, if_not_exists) = match parse_result.protobuf.nodes().first()?.0 {
+        NodeRef::CreateStmt(create) => (create.relation.as_ref()?, create.if_not_exists),
+        NodeRef::CreateTableAsStmt(create) => {
+            (create.into.as_ref()?.rel.as_ref()?, create.if_not_exists)
+        }
+        NodeRef::SelectStmt(select) => (select.into_clause.as_ref()?.rel.as_ref()?, false),
+        NodeRef::CreateSeqStmt(create) => (create.sequence.as_ref()?, create.if_not_exists),
         _ => return None,
     };
     (relation.relpersistence != "t").then(|| CreatedRelation {
         schema: (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str()),
         name: &relation.relname,
         location: relation.location as usize,
+        if_not_exists,
     })
 }
 

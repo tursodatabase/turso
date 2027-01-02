@@ -626,9 +626,15 @@ fn translate_parsed<'a>(
         )));
     }
 
-    let rewritten_sql = if let Some((location, schema)) =
-        created_relation_schema_from_search_path(pg_conn, &parse_result)?
+    // As in PostgreSQL, a new table or sequence without a written schema goes in the first schema
+    // of search_path that exists.
+    let rewritten_sql = if let Some(CreatedRelation {
+        schema: None,
+        location,
+        ..
+    }) = created_relation(&parse_result)
     {
+        let schema = schema_to_create_in(&pg_conn.conn, None)?;
         Some(turso_pg_parser::qualify_name_at(sql, location, &schema))
     } else {
         unnamed_index_name(sql, &parse_result, |schema, table, name| {
@@ -645,21 +651,17 @@ fn translate_parsed<'a>(
     };
     let (sql, parse_result) =
         crate::user_types::qualify_stored_type_names(&pg_conn.conn, sql, parse_result)?;
+    let built_in_schema = built_in_schema_of_new_relation(&pg_conn.conn, &parse_result);
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
-    // Core has no schema pg_toast, and finds the tables of pg_catalog in information_schema too. So
-    // refuse_new_relation_in_built_in_schema gives the error for these two.
-    let core_can_find_it =
-        created_relation(&parse_result).is_none_or(|relation| match relation.schema {
-            Some("pg_toast") => false,
-            Some("information_schema") => is_information_schema_view(relation.name),
-            _ => true,
-        });
+    // Core must not look for the name of a refused table. It has no schema pg_toast, and it finds
+    // the tables of pg_catalog in information_schema too.
     // FIXME(pg-composite): core looks for the name in the schema of the engine only, where a
     // composite type has no relation, so IF NOT EXISTS of its name fails with 42P07 where
     // PostgreSQL skips. A name lookup that asks the dialect for its own relations would replace this.
-    if let Some(table) = create_table_if_not_exists_name(&parse_result).filter(|_| core_can_find_it)
+    if let Some(table) =
+        create_table_if_not_exists_name(&parse_result).filter(|_| built_in_schema.is_none())
     {
         if pg_conn.conn.create_table_if_not_exists_is_noop(&table)? {
             let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
@@ -682,7 +684,12 @@ fn translate_parsed<'a>(
         }
     }
     refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
-    let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    let (sql, mut parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    if matches!(built_in_schema, Some("pg_catalog" | "pg_toast")) {
+        // PostgreSQL refuses the table before it looks at the foreign keys, so their errors must
+        // not come first. In information_schema it does look at them.
+        turso_pg_parser::remove_foreign_keys(&mut parse_result);
+    }
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
     let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
@@ -761,15 +768,14 @@ fn translate_parsed<'a>(
         ));
     }
     // Before write_out_serial_columns, which does not find the schema pg_toast.
-    if let Some(CreatedRelation {
-        schema: Some(schema),
-        name,
-        ..
-    }) = created_relation(&parse_result)
-    {
-        if BUILTIN_SCHEMA_NAMES.contains(&schema) {
-            refuse_new_relation_in_built_in_schema(&pg_conn.conn, schema, name, &translated, &sql)?;
-        }
+    if let (Some(schema), Some(relation)) = (built_in_schema, created_relation(&parse_result)) {
+        return Err(new_relation_in_built_in_schema_error(
+            &pg_conn.conn,
+            schema,
+            relation.name,
+            translated,
+            &sql,
+        ));
     }
     let sql = write_out_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(&pg_conn.conn, translated.cmd.stmt())?;
@@ -797,100 +803,103 @@ fn translate_parsed<'a>(
     })))
 }
 
-/// Refuses a statement that creates table or sequence `name` in `schema`, one of
-/// [BUILTIN_SCHEMA_NAMES], unless IF NOT EXISTS skips it. The errors that PostgreSQL finds first,
-/// such as an unknown type, come from preparing the statement. Most errors in a default, a check or
-/// a foreign key also come first here, but PostgreSQL gives 42501 for them.
-/// Example: `CREATE TABLE pg_catalog.x (a int)` fails with 42501.
-fn refuse_new_relation_in_built_in_schema(
+/// The schema of [BUILTIN_SCHEMA_NAMES] that a statement tries to add a table or sequence to. Such a
+/// statement always fails, with [new_relation_in_built_in_schema_error]. None for other statements,
+/// and when the name is taken and the statement has IF NOT EXISTS, which skips it.
+fn built_in_schema_of_new_relation(
+    conn: &Connection,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Option<&'static str> {
+    let relation = created_relation(parse_result)?;
+    let schema = BUILTIN_SCHEMA_NAMES
+        .into_iter()
+        .find(|built_in| relation.schema == Some(built_in))?;
+    let is_skipped =
+        relation.if_not_exists && built_in_relation_exists(conn, schema, relation.name);
+    (!is_skipped).then_some(schema)
+}
+
+/// The error of a statement that tries to add table or sequence `name` to the built-in `schema`.
+/// PostgreSQL reports some other errors first, such as an unknown type, and preparing the statement
+/// finds those. It also finds errors in a default or a check, where PostgreSQL gives 42501.
+/// Example: `CREATE TABLE pg_catalog.x (a int)` fails with 42501, and
+/// `CREATE TABLE pg_catalog.x (a nosuch)` with 42704.
+fn new_relation_in_built_in_schema_error(
     conn: &Arc<Connection>,
     schema: &str,
     name: &str,
-    translated: &TranslateResult,
+    translated: TranslateResult,
     sql: &str,
-) -> Result<()> {
-    let name_is_taken = match schema {
-        "pg_catalog" => catalog::is_catalog_relation_name(name),
-        "information_schema" => is_information_schema_view(name),
-        _ => false,
+) -> LimboError {
+    let ast::Cmd::Stmt(stmt) = translated.cmd else {
+        unreachable!("a statement that creates a relation is not an EXPLAIN");
     };
-    let mut prereqs = translated.prereqs.clone();
-    let mut cmd = translated.cmd.clone();
-    if schema == "pg_toast" {
-        // Core has no schema pg_toast. In pg_catalog it finds the same errors.
-        prereqs.iter_mut().for_each(create_in_pg_catalog);
-        if let ast::Cmd::Stmt(stmt) = &mut cmd {
-            create_in_pg_catalog(stmt);
-        }
-    }
-    let prepared = prereqs
+    let prepared = translated
+        .prereqs
         .into_iter()
-        .try_for_each(|prereq| {
-            let text = prereq.to_string();
-            conn.prepare_translated_stmt(prereq, &text).map(drop)
-        })
-        .and_then(|()| conn.prepare_translated_cmd(cmd, sql).map(drop));
-    let has_column_list = matches!(
-        &translated.cmd,
-        ast::Cmd::Stmt(ast::Stmt::CreateTable {
-            body: ast::CreateTableBody::ColumnsAndConstraints { .. },
-            ..
-        })
-    );
+        .chain([stmt])
+        .try_for_each(|mut stmt| {
+            // The parser writes pg_catalog and information_schema as `main`. Core has no schema
+            // pg_toast, and finds the same errors in `main`.
+            if let ast::Stmt::CreateTable {
+                tbl_name: target, ..
+            }
+            | ast::Stmt::CreateSequence {
+                seq_name: target, ..
+            } = &mut stmt
+            {
+                *target = relation_name("main", target.name.as_str());
+            }
+            conn.prepare_translated_stmt(stmt, sql).map(drop)
+        });
     match prepared {
-        // IF NOT EXISTS skips the statement.
-        Ok(()) if name_is_taken => return Ok(()),
         Ok(()) => {}
-        // The name is taken in pg_catalog, not in `schema`.
-        Err(LimboError::DuplicateTable(_)) if schema != "pg_catalog" && !name_is_taken => {}
-        // Core has the engine's name of a view, such as `pg_information_schema_tables`.
-        Err(LimboError::DuplicateTable(_)) => {
-            return Err(LimboError::DuplicateTable(format!(
-                "relation \"{name}\" already exists"
-            )))
+        Err(LimboError::DuplicateTable(_)) if built_in_relation_exists(conn, schema, name) => {
+            // Core's error has the engine's name of a view, such as `pg_information_schema_tables`.
+            return LimboError::DuplicateTable(format!("relation \"{name}\" already exists"));
         }
-        // The role lacks CREATE. Core knows pg_catalog and information_schema as one schema, so
-        // its error cannot name the schema.
+        // Another built-in schema has the name, not `schema`. Core cannot tell them apart.
+        Err(LimboError::DuplicateTable(_)) => {}
+        // The role lacks CREATE. Core's error cannot name the schema, so check_schema_privilege
+        // gives the error below.
         Err(LimboError::PermissionDenied(denial)) if denial.action == Action::Create => {}
-        // The sequence of a serial column is not made yet, so core does not find it. Except in
-        // information_schema, PostgreSQL also gives 42501 before it looks for the table of a
-        // foreign key, which can be the new table itself.
+        // The sequence of a serial column is not made yet, so core does not find it.
         Err(error)
-            if (!translated.serial_sequences.is_empty()
-                || has_column_list && schema != "information_schema")
+            if !translated.serial_sequences.is_empty()
                 && crate::error::sqlstate(&error) == ERRCODE_UNDEFINED_TABLE => {}
-        Err(error) => return Err(error),
+        Err(error) => return error,
     }
 
-    check_schema_privilege(conn, schema, ast::Privilege::Create)?;
+    if let Err(error) = check_schema_privilege(conn, schema, ast::Privilege::Create) {
+        return error;
+    }
     if schema == "information_schema" {
         // FIXME(pg-catalog): PostgreSQL lets a superuser create it. tursopg would store it with
         // the engine's tables, where no statement finds it. A namespace of its own for
         // information_schema replaces this refusal.
-        return Err(not_supported(format!(
-            "a table or sequence in the schema {schema}"
-        )));
+        return not_supported(format!("a table or sequence in the schema {schema}"));
     }
     // The sequence of a serial column is made before its table, so the error names the sequence.
     let name = translated
         .serial_sequences
         .first()
         .map_or(name, |sequence| sequence.name.as_str());
-    Err(sqlstate_error(
+    sqlstate_error(
         ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("permission denied to create \"{schema}.{name}\""),
         Some("System catalog modifications are currently disallowed.".to_string()),
-    ))
+    )
 }
 
-/// Changes the schema of the table or sequence that `stmt` creates to pg_catalog.
-fn create_in_pg_catalog(stmt: &mut ast::Stmt) {
-    if let ast::Stmt::CreateTable { tbl_name: name, .. }
-    | ast::Stmt::CreateSequence { seq_name: name, .. } = stmt
-    {
-        let schema =
-            turso_pg_parser::schema_qualifier("pg_catalog").expect("pg_catalog is a schema");
-        *name = relation_name(schema, name.name.as_str());
+/// Whether `schema`, one of [BUILTIN_SCHEMA_NAMES], has a relation `name`. Core has all of these
+/// relations in the root namespace, so it does not know which schema they are in.
+fn built_in_relation_exists(conn: &Connection, schema: &str, name: &str) -> bool {
+    match schema {
+        "pg_catalog" => conn.with_schema(turso_core::MAIN_DB_ID, |relations| {
+            relations.relation_kind(NamespaceId::ROOT, name).is_some()
+        }),
+        "information_schema" => is_information_schema_view(name),
+        _ => false,
     }
 }
 
@@ -2159,21 +2168,12 @@ fn name_foreign_key_tables<'a>(
     if tables.is_empty() {
         return Ok((sql, parse_result));
     }
-    // PostgreSQL refuses a new table in these schemas before it looks for the table of a foreign
-    // key. refuse_new_relation_in_built_in_schema gives that error.
-    let is_refused = created_relation(&parse_result)
-        .is_some_and(|relation| matches!(relation.schema, Some("pg_catalog" | "pg_toast")));
     let created = created_table(conn, &parse_result);
     // Resolve in source order so the first invalid target is reported first,
     // then rewrite from right to left so earlier byte offsets stay valid.
     let mut mangled = Vec::with_capacity(tables.len());
     for table in &tables {
         let name = table.name.as_str();
-        if is_refused {
-            // The translator accepts only a name without a schema.
-            mangled.push((table.location, table.name.clone()));
-            continue;
-        }
         let namespace = match table.schema.as_deref() {
             Some("pg_catalog") if catalog::is_catalog_relation_name(name) => {
                 catalog_namespace(conn)
@@ -2630,25 +2630,6 @@ fn information_schema_view_error(name: &str) -> LimboError {
         format!("referenced relation \"{name}\" is not a table"),
         None,
     )
-}
-
-/// The schema that a statement creates its table or sequence in when it names no schema, with the
-/// byte offset of the name: the first schema of `search_path` that exists, like PostgreSQL. None
-/// for other statements.
-fn created_relation_schema_from_search_path(
-    pg_conn: &Arc<PgConnectionInner>,
-    parse_result: &turso_pg_parser::ParseResult,
-) -> Result<Option<(usize, String)>> {
-    let Some(CreatedRelation {
-        schema: None,
-        location,
-        ..
-    }) = created_relation(parse_result)
-    else {
-        return Ok(None);
-    };
-    let schema = schema_to_create_in(&pg_conn.conn, None)?;
-    Ok(Some((location, schema)))
 }
 
 /// The schema that a statement creates an object in: `written`, the schema that the statement
