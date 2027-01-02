@@ -2493,20 +2493,20 @@ impl PostgreSQLTranslator {
             }
         };
 
-        let mut default_columns = Vec::new();
-        let (body, columns) = if !select_stmt.values_lists.is_empty() {
-            if !select_stmt.sort_clause.is_empty()
+        if is_values(select_stmt)
+            && (!select_stmt.sort_clause.is_empty()
                 || select_stmt.limit_count.is_some()
                 || select_stmt.limit_offset.is_some()
-                || !select_stmt.locking_clause.is_empty()
-            {
-                return Err(ParseError::not_supported(
-                    "ORDER BY, LIMIT or OFFSET on INSERT ... VALUES",
-                )
-                .with_hint(
-                    "Write INSERT ... SELECT * FROM (VALUES ...) AS v ORDER BY ... LIMIT n.",
-                ));
-            }
+                || !select_stmt.locking_clause.is_empty())
+        {
+            return Err(ParseError::not_supported(
+                "ORDER BY, LIMIT or OFFSET on INSERT ... VALUES",
+            )
+            .with_hint("Write INSERT ... SELECT * FROM (VALUES ...) AS v ORDER BY ... LIMIT n."));
+        }
+
+        let mut default_columns = Vec::new();
+        let (body, columns) = if is_values(select_stmt) && select_stmt.with_clause.is_none() {
             // VALUES clause — compute which columns are DEFAULT in ALL rows.
             let (rows, default_mask) =
                 self.translate_values(&select_stmt.values_lists, columns.len())?;
@@ -2538,7 +2538,7 @@ impl PostgreSQLTranslator {
                 (ast::InsertBody::DefaultValues, filtered_columns)
             } else {
                 let select = ast::Select {
-                    with: self.translate_with_clause(&select_stmt.with_clause)?,
+                    with: None,
                     body: ast::SelectBody {
                         select: ast::OneSelect::Values(rows),
                         compounds: vec![],
@@ -2548,12 +2548,16 @@ impl PostgreSQLTranslator {
                 };
                 (ast::InsertBody::Select(select, upsert), filtered_columns)
             }
-        } else if is_set_operation(select_stmt) || !select_stmt.distinct_clause.is_empty() {
+        } else if is_set_operation(select_stmt)
+            || is_values(select_stmt)
+            || !select_stmt.distinct_clause.is_empty()
+        {
             // PostgreSQL's transformInsertStmt types the source like a SELECT of its own and
             // then casts each output column to its target column. A subquery in FROM gives the
             // set operation or DISTINCT its column types first, so `SELECT 1.4 UNION SELECT 1.2`
             // and `SELECT DISTINCT x FROM (VALUES (1.4), (1.2)) v(x)` insert two rows into an
-            // int4 column, as in PostgreSQL.
+            // int4 column, as in PostgreSQL. VALUES with its own WITH is such a source too, and not
+            // the VALUES list of the INSERT, so `VALUES ('9')` is text and DEFAULT is an error.
             let select = ast::Select {
                 with: None,
                 body: ast::SelectBody {
