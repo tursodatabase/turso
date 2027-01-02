@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::dialect::{
-    CallSite, DialectArray, DialectCall, FrameBoundPosition, NodeOp, ScalarRequest,
+    CallSite, DialectArray, DialectCall, FrameBoundPosition, NodeOp, ScalarRequest, Strategy,
 };
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
@@ -705,30 +705,10 @@ pub(super) fn translate_typed_node(
                 });
             }
             // The last order decides, or all pairs are equal and the order is zero.
-            // `when_jump` is the result if the IfPos or IfNeg below jumps, else `!when_jump`.
             program.preassign_label_to_next_insn(decided);
-            let (when_jump, on_positive) = match strategy {
-                crate::dialect::Strategy::Less => (true, false),
-                crate::dialect::Strategy::LessEqual => (false, true),
-                crate::dialect::Strategy::GreaterEqual => (false, false),
-                crate::dialect::Strategy::Greater => (true, true),
-                crate::dialect::Strategy::Equal => {
-                    unreachable!("a row comparison with = is a comparison of each pair")
-                }
-            };
+            let (jump, when_jump) = row_order_jump(*strategy, order_reg);
             program.emit_int(i64::from(when_jump), target_register);
-            program.emit_insn(if on_positive {
-                Insn::IfPos {
-                    reg: order_reg,
-                    target_pc: done,
-                    decrement_by: 0,
-                }
-            } else {
-                Insn::IfNeg {
-                    reg: order_reg,
-                    target_pc: done,
-                }
-            });
+            program.emit_insn(jump(done));
             program.emit_int(i64::from(!when_jump), target_register);
             program.emit_insn(Insn::Goto { target_pc: done });
             program.preassign_label_to_next_insn(is_null);
@@ -1251,10 +1231,9 @@ pub(super) fn emit_in_subquery_scan(
 ) -> Result<usize> {
     let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
     let [next_row, decided, done] = std::array::from_fn(|_| program.allocate_label());
-    let ast::SubqueryRowTest {
-        any_column,
-        all_rows,
-    } = row_test;
+    let [row_order, row_is_null] = std::array::from_fn(|_| program.allocate_label());
+    let ast::SubqueryRowTest { columns, all_rows } = row_test;
+    let any_column = columns == ast::SubqueryColumnTests::Any;
     let (row_is_true, row_is_false) = if all_rows {
         (next_row, decided)
     } else {
@@ -1307,6 +1286,21 @@ pub(super) fn emit_in_subquery_scan(
             test.input_collation,
             resolver,
         )?;
+        if let ast::SubqueryColumnTests::Order(_) = columns {
+            // As in a row comparison, a NULL result of the comparison function makes the test of
+            // the row NULL, and the first result that is not zero decides the row.
+            emit_call(program, call, args, row_result);
+            program.emit_insn(Insn::IsNull {
+                reg: row_result,
+                target_pc: row_is_null,
+            });
+            program.emit_insn(Insn::If {
+                reg: row_result,
+                target_pc: row_order,
+                jump_if_null: false,
+            });
+            continue;
+        }
         let result = if column == 0 { row_result } else { test_result };
         emit_call(program, call, args, result);
         // One true column makes an OR true, and one false column makes an AND false.
@@ -1324,13 +1318,30 @@ pub(super) fn emit_in_subquery_scan(
             });
         }
     }
-    // No column decided the row: an OR is now false or NULL, and an AND is true or NULL.
-    program.emit_insn(if any_column {
-        jump_if_false(row_result)
+    if let ast::SubqueryColumnTests::Order(strategy) = columns {
+        // `row_result` holds the result of the comparison function for the first pair that is not
+        // equal, or zero when all pairs are equal.
+        program.preassign_label_to_next_insn(row_order);
+        let (jump, when_jump) = row_order_jump(strategy, row_result);
+        let (on_jump, otherwise) = if when_jump {
+            (row_is_true, row_is_false)
+        } else {
+            (row_is_false, row_is_true)
+        };
+        program.emit_insn(jump(on_jump));
+        program.emit_insn(Insn::Goto {
+            target_pc: otherwise,
+        });
     } else {
-        jump_if_true(row_result)
-    });
+        // No column decided the row: an OR is now false or NULL, and an AND is true or NULL.
+        program.emit_insn(if any_column {
+            jump_if_false(row_result)
+        } else {
+            jump_if_true(row_result)
+        });
+    }
     // The test of this row is NULL.
+    program.preassign_label_to_next_insn(row_is_null);
     program.emit_null(target_register, None);
     program.preassign_label_to_next_insn(next_row);
     program.emit_insn(Insn::Next {
@@ -1344,6 +1355,37 @@ pub(super) fn emit_in_subquery_scan(
     program.emit_int(i64::from(!not_in), target_register);
     program.preassign_label_to_next_insn(done);
     Ok(target_register)
+}
+
+/// Reads `order_reg`, the order of a row comparison: the negative or positive order of the first
+/// pair that is not equal, or zero. Returns the jump to a label, and the result of the comparison
+/// when it jumps. The result is the opposite when it does not jump.
+/// Example: for `(a, b) < (x, y)`, the jump is taken for a negative order, and the result is true.
+fn row_order_jump(strategy: Strategy, order_reg: usize) -> (impl Fn(BranchOffset) -> Insn, bool) {
+    let (when_jump, on_positive) = match strategy {
+        Strategy::Less => (true, false),
+        Strategy::LessEqual => (false, true),
+        Strategy::GreaterEqual => (false, false),
+        Strategy::Greater => (true, true),
+        Strategy::Equal => {
+            unreachable!("a row comparison with = is a comparison of each pair")
+        }
+    };
+    let jump = move |target_pc| {
+        if on_positive {
+            Insn::IfPos {
+                reg: order_reg,
+                target_pc,
+                decrement_by: 0,
+            }
+        } else {
+            Insn::IfNeg {
+                reg: order_reg,
+                target_pc,
+            }
+        }
+    };
+    (jump, when_jump)
 }
 
 /// Converts the values that a constraint error reports to text with each column's output

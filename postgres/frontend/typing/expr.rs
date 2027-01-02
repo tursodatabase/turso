@@ -602,7 +602,11 @@ impl ParseState<'_> {
             tests,
             scan: false,
             row_test: ast::SubqueryRowTest {
-                any_column,
+                columns: if any_column {
+                    ast::SubqueryColumnTests::Any
+                } else {
+                    ast::SubqueryColumnTests::All
+                },
                 all_rows: all,
             },
         };
@@ -1407,7 +1411,7 @@ impl ParseState<'_> {
 
     /// The test of an ANY or ALL sublink for one row of the subquery: `lefthand opname column` for
     /// each of `right_list`, the subquery's columns. A row compares each field with one column.
-    /// The flag is [ast::SubqueryRowTest::any_column].
+    /// The flag is true for [ast::SubqueryColumnTests::Any].
     fn sublink_comparisons(
         &mut self,
         opname: &OperatorName,
