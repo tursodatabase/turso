@@ -26,6 +26,7 @@ sync = [
     "dep:turso_sync_sdk_kit",
     "dep:hyper",
     "dep:tokio",
+    "dep:tempfile",
     "dep:hyper-rustls",
     "dep:hyper-util",
     "dep:http-body-util",
@@ -54,6 +55,7 @@ tracing.workspace = true
 
 hyper = { version = "1.8.1", features = ["http1"], optional = true }
 tokio = { workspace = true, features = ["full"], optional = true }
+tempfile = { workspace = true, optional = true }
 hyper-rustls = { version = "0.27.9", default-features = false, features = [
     "rustls-native-certs",
     "http1",

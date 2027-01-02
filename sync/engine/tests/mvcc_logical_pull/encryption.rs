@@ -533,6 +533,19 @@ fn plaintext_bootstrap_retries_all_zero_placeholders() {
 }
 
 #[test]
+fn encrypted_creation_after_plaintext_download_failed_before_first_page() {
+    let remote = Remote::new_encrypted(&["CREATE TABLE items(value TEXT)"]).unwrap();
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let marker = dir.path().join("replica.db-bootstrap");
+    std::fs::write(&marker, b"turso-bootstrap-v1").unwrap();
+    let replica =
+        Replica::open_encrypted(&dir, InProcessServer::new(remote.clone()), Some([22; 32]))
+            .unwrap();
+    assert_eq!(replica.snapshot().unwrap(), remote.snapshot().unwrap());
+    assert!(!marker.exists());
+}
+
+#[test]
 fn interrupted_bootstrap_requires_cleanup_only_for_encrypted_replicas() {
     let remote = Remote::new_encrypted(&[
         "CREATE TABLE items(value TEXT)",
@@ -554,6 +567,10 @@ fn interrupted_bootstrap_requires_cleanup_only_for_encrypted_replicas() {
                 let first = server();
                 first.metadata_write_failure.store(1, Ordering::SeqCst);
                 assert!(Replica::open_encrypted(&directory, first, local_key).is_err());
+                assert_eq!(
+                    directory.path().join("replica.db-bootstrap").exists(),
+                    local_key.is_none()
+                );
                 assert!(
                     std::fs::metadata(directory.path().join("replica.db"))
                         .unwrap()

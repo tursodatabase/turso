@@ -226,6 +226,19 @@ let db = Builder::new_remote("local.db")       // Local database path (or ":memo
     .await?;
 ```
 
+Keep `local.db-info` with `local.db`. It stores the replica's client ID and sync
+position. If the file is missing or empty and the database already contains
+the change capture table, `build()` returns an error. A new client ID could
+cause the next push to resend old edits. Restore the matching metadata from
+a consistent backup, or sync to a new path and preserve the old database
+until you recover any unpushed changes.
+
+During an initial plaintext download, the SDK creates a temporary
+`local.db-bootstrap` file. If the download stops after some pages arrive,
+keep the file in place and retry with `bootstrap_if_empty(true)`.
+If an older SDK stopped mid-download and the schema is unreadable, keep
+the original files and sync to a new path.
+
 HTTPS sync uses native root CA certificates. On Android, if native-root discovery
 fails, it reads the Conscrypt APEX certificate directory when available and
 nonempty, otherwise the system certificate directory. Set `SSL_CERT_FILE` or
