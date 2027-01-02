@@ -46,7 +46,7 @@ use crate::{
     mvcc::{database::CommitStateMachine, MvccClock},
     numeric::Numeric,
     return_if_io,
-    schema::Trigger,
+    schema::{ForeignKey, Trigger},
     state_machine::StateMachine,
     translate::plan::TableReferences,
     types::{AsValueRef, IOCompletions, IOResult},
@@ -2368,73 +2368,69 @@ impl ProgramState {
         std::mem::take(&mut self.fk_violations)
     }
 
-    /// Applies an immediate `FkCounter` count. For a violation that becomes
-    /// the first open one and names its key, `build_error` builds its error.
+    /// Applies an immediate `FkCounter` count. For the first open
+    /// violation of a key, `build_error` builds the error that names it.
     fn count_fk_immediate(
         &mut self,
         count: &FkCount,
         build_error: impl FnOnce(&ProgramState, &ConstraintInfo) -> LimboError,
     ) {
         match count {
-            FkCount::Violation { info } => {
+            FkCount::Violation { key, info } => {
                 // `build_error` reads the registers of this state, so the FK
                 // state is out of it while the closure runs.
                 let mut violations = std::mem::take(&mut self.fk_violations);
-                violations.count_violation(|| info.as_deref().map(|info| build_error(self, info)));
+                violations
+                    .count_violation(key, || info.as_deref().map(|info| build_error(self, info)));
                 self.fk_violations = violations;
             }
             FkCount::PendingAction => self.fk_violations.count_pending_action(),
-            FkCount::Repair => self.fk_violations.repair(),
+            FkCount::PendingRestrict => self.fk_violations.count_pending_restrict(),
+            FkCount::Repair { key } => self.fk_violations.repair(key),
         }
     }
 }
 
 /// Immediate foreign key violation state for a single statement.
 ///
-/// Tracks the count of open violations (`FkCounter`), the earliest counted
-/// violation error when it is known, and the `RESTRICT` violation that
-/// `FkRestrict` keeps.
+/// Tracks the count of open violations (`FkCounter`), the foreign keys that
+/// they break, and the `RESTRICT` violation that `FkRestrict` keeps.
 ///
-/// FIXME(pg-triggers): the state keeps one total count, not each open key.
-/// After a repair while other counts stay open, it no longer knows which
-/// violation is first, and the error has no key. PostgreSQL names the first
-/// violation that is still open, for example the NO ACTION key of row 1 when
-/// row 2 repairs its own CASCADE count and row 3 breaks a RESTRICT key. A
-/// record of each open key would replace `OpenFkViolation::Unknown`.
+/// FIXME(pg-triggers): the state counts the violations of each foreign key, and
+/// does not know which row a repair belongs to. PostgreSQL names the first
+/// violation that is still open, with the value of its key. After a repair, the
+/// error here names the first broken foreign key without the value.
 #[derive(Clone, Default)]
 pub(crate) struct StmtFkViolations {
     /// Net count of open immediate FK violations (and pending CASCADE,
     /// SET NULL, or SET DEFAULT action counts that have not yet run).
     count: isize,
-    /// Earliest non-action violation among the currently open counts.
-    open_violation: OpenFkViolation,
+    /// The foreign keys with open non-action violations, in the order of their
+    /// first violation.
+    broken_keys: Vec<BrokenFk>,
+    /// How many of `broken_keys` came before the first count of a RESTRICT
+    /// key, or None without such a count.
+    broken_before_restrict: Option<usize>,
     /// RESTRICT violation that `FkRestrict` kept, the one that PostgreSQL
     /// checks first (see [Self::record_restrict]).
-    /// Boxed, as the error of [OpenFkViolation::First], because few
-    /// statements have one.
+    /// Boxed, because few statements have one.
     restrict_violation: Option<Box<PendingFkRestrictViolation>>,
 }
 
-#[derive(Clone, Default)]
-enum OpenFkViolation {
-    /// No non-action violation has been counted since `count` was last zero.
-    #[default]
-    None,
-    /// The first non-action violation since `count` was last zero, with no
-    /// decrement since to make its identity uncertain.
-    First(Box<LimboError>),
-    /// A non-action violation was counted while `count` remained positive,
-    /// but its exact key is unknown (another count was already open, or a
-    /// decrement made it uncertain which violation remains open).
-    Unknown,
+#[derive(Clone)]
+struct BrokenFk {
+    key: Arc<ForeignKey>,
+    count: isize,
+    /// The error of the first violation. After a repair, it has no values.
+    error: LimboError,
 }
 
 #[derive(Clone)]
 struct PendingFkRestrictViolation {
     error: LimboError,
-    /// True if a non-action violation was already open when this RESTRICT
-    /// fired and `count` has not returned to zero since.
-    preceded_by_violation: bool,
+    /// How many of the keys in [StmtFkViolations::broken_keys] PostgreSQL
+    /// checks before this one.
+    broken_before: usize,
     /// Subprogram depth of the program that kept the violation.
     subprogram_depth: usize,
 }
@@ -2446,22 +2442,32 @@ impl StmtFkViolations {
 
     fn clear(&mut self) {
         self.count = 0;
-        self.open_violation = OpenFkViolation::None;
+        self.broken_keys.clear();
+        self.broken_before_restrict = None;
         self.restrict_violation = None;
     }
 
-    /// Counts a violation. When no count is open, it is the first open
-    /// violation, and `first_error` builds the error that names it.
-    fn count_violation(&mut self, first_error: impl FnOnce() -> Option<LimboError>) {
-        if self.count == 0 {
-            self.open_violation = match first_error() {
-                Some(err) => OpenFkViolation::First(Box::new(err)),
-                None => OpenFkViolation::Unknown,
-            };
-        } else if matches!(self.open_violation, OpenFkViolation::None) {
-            self.open_violation = OpenFkViolation::Unknown;
-        }
+    /// Counts a violation of `key`. If `key` has no other open violation,
+    /// `build_error` builds the error that names it.
+    fn count_violation(
+        &mut self,
+        key: &Arc<ForeignKey>,
+        build_error: impl FnOnce() -> Option<LimboError>,
+    ) {
         self.count += 1;
+        if let Some(broken) = self
+            .broken_keys
+            .iter_mut()
+            .find(|b| Arc::ptr_eq(&b.key, key))
+        {
+            broken.count += 1;
+        } else if let Some(error) = build_error() {
+            self.broken_keys.push(BrokenFk {
+                key: key.clone(),
+                count: 1,
+                error,
+            });
+        }
     }
 
     /// Counts a child row that the action of its key changes later in the
@@ -2470,8 +2476,16 @@ impl StmtFkViolations {
         self.count += 1;
     }
 
-    /// Takes back one count.
-    fn repair(&mut self) {
+    /// Counts a child row that the RESTRICT check of its key looks for again
+    /// after the last row of the statement.
+    fn count_pending_restrict(&mut self) {
+        self.broken_before_restrict
+            .get_or_insert(self.broken_keys.len());
+        self.count += 1;
+    }
+
+    /// Takes back one count of `key`.
+    fn repair(&mut self, key: &Arc<ForeignKey>) {
         assert!(
             self.count > 0,
             "an FK repair runs only after FkIfZero found the statement counter open"
@@ -2479,15 +2493,28 @@ impl StmtFkViolations {
         self.count -= 1;
 
         if self.count == 0 {
-            self.open_violation = OpenFkViolation::None;
+            self.broken_keys.clear();
+            self.broken_before_restrict = None;
             if let Some(restrict) = &mut self.restrict_violation {
-                restrict.preceded_by_violation = false;
+                restrict.broken_before = 0;
             }
-        } else if matches!(self.open_violation, OpenFkViolation::First(_)) {
-            // The counter is a total, so a decrement may repair the violation
-            // whose info is kept. Report no key rather than one that a later
-            // row added.
-            self.open_violation = OpenFkViolation::Unknown;
+        } else if let Some(i) = (self.broken_keys.iter()).position(|b| Arc::ptr_eq(&b.key, key)) {
+            let broken = &mut self.broken_keys[i];
+            broken.count -= 1;
+            if broken.count == 0 {
+                self.broken_keys.remove(i);
+                let restrict = self.restrict_violation.as_mut();
+                for before in (self.broken_before_restrict.iter_mut())
+                    .chain(restrict.map(|restrict| &mut restrict.broken_before))
+                {
+                    if i < *before {
+                        *before -= 1;
+                    }
+                }
+            } else if let LimboError::ConstraintViolation(violation) = &mut broken.error {
+                // The repaired violation can be the one that the error describes.
+                violation.values.clear();
+            }
         }
     }
 
@@ -2506,25 +2533,22 @@ impl StmtFkViolations {
         );
         self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
             error,
-            preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
+            broken_before: (self.broken_before_restrict).unwrap_or(self.broken_keys.len()),
             subprogram_depth,
         }));
     }
 
     fn pending_error(&self) -> Option<LimboError> {
-        let has_open_count = self.count > 0;
-        match (has_open_count, &self.restrict_violation) {
-            (false, None) => None,
-            (false, Some(restrict)) => Some(restrict.error.clone()),
-            (true, Some(restrict)) if !restrict.preceded_by_violation => {
+        let is_open = self.count > 0;
+        match (&self.restrict_violation, self.broken_keys.first()) {
+            (Some(restrict), _) if !is_open || restrict.broken_before == 0 => {
                 Some(restrict.error.clone())
             }
-            (true, _) => Some(match &self.open_violation {
-                OpenFkViolation::First(err) => LimboError::clone(err),
-                OpenFkViolation::None | OpenFkViolation::Unknown => {
-                    LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string())
-                }
-            }),
+            _ if !is_open => None,
+            (_, Some(broken)) => Some(broken.error.clone()),
+            (_, None) => Some(LimboError::ForeignKeyConstraint(
+                "FOREIGN KEY constraint failed".to_string(),
+            )),
         }
     }
 }

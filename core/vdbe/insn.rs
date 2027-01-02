@@ -725,21 +725,28 @@ pub enum FkCount {
     /// key that a child row still references. Unless a later step takes the
     /// count back, the end of the statement (or COMMIT, for a deferred key)
     /// fails. `info` names the key when the error can report it.
-    Violation { info: Option<Box<ConstraintInfo>> },
+    Violation {
+        key: Arc<ForeignKey>,
+        info: Option<Box<ConstraintInfo>>,
+    },
     /// Adds one for a child row that the CASCADE, SET NULL or SET DEFAULT
     /// action of its key changes later in the statement. The action takes the
     /// count back, so the end of the statement does not report it.
     PendingAction,
-    /// Takes back one count, for a violation that a step repairs.
-    Repair,
+    /// As [Self::PendingAction], for a child row of a RESTRICT key that the
+    /// check of the key looks for again after the last row. The check then
+    /// reports the violation before those that are counted after this one.
+    PendingRestrict,
+    /// Takes back one count of `key`, for a violation that a step repairs.
+    Repair { key: Arc<ForeignKey> },
 }
 
 impl FkCount {
     /// The change to the counter.
     pub(super) fn delta(&self) -> isize {
         match self {
-            Self::Violation { .. } | Self::PendingAction => 1,
-            Self::Repair => -1,
+            Self::Violation { .. } | Self::PendingAction | Self::PendingRestrict => 1,
+            Self::Repair { .. } => -1,
         }
     }
 }
@@ -2313,8 +2320,8 @@ pub enum Insn {
     FkCheck {
         deferred: bool,
     },
-    /// Keeps the first immediate RESTRICT foreign key violation of the
-    /// statement. The end of the statement reports it unless an earlier
+    /// Keeps the first violation that a foreign key check after the last row of
+    /// the statement finds: of a RESTRICT key, or a missing parent row. The end of the statement reports it unless an earlier
     /// violation is still open.
     FkRestrict {
         constraint_info: Box<ConstraintInfo>,

@@ -21,7 +21,7 @@ use crate::{
         fkeys::{
             build_index_affinity_string, close_probe_cursor, emit_child_key_in_parent_form,
             emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
+            open_read_table, prepare_fk_delete_actions,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -257,6 +257,13 @@ fn emit_row_loop_delete(
         )?;
     }
     program.preassign_label_to_next_insn(after_main_loop_label);
+    let target = &plan.table_references.joined_tables()[0];
+    std::mem::take(&mut t_ctx.fk_steps).run(
+        program,
+        &mut t_ctx.resolver,
+        connection,
+        target.namespace.database_id,
+    )?;
     // The DELETE that DROP TABLE runs does not end the statement. DROP TABLE
     // writes the COMMIT record after its own changes.
     if !program.flags.deletes_rows_of_dropped_table() {
@@ -519,7 +526,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     child_tbl: &BTreeTable,
     child_cursor_id: usize,
     child_rowid_reg: usize,
-    fk: &ForeignKey,
+    fk: &Arc<ForeignKey>,
     fk_ref: Option<&ResolvedFkRef>,
     on_missing: MissingParentOfOldKey,
     database_id: usize,
@@ -527,7 +534,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
 ) -> crate::Result<()> {
     let counter = resolver.fk_counter(fk);
     let emit_on_missing = |program: &mut ProgramBuilder, skip: BranchOffset| match on_missing {
-        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, counter),
+        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, counter, fk),
         MissingParentOfOldKey::Record { reg } => {
             program.emit_insn(Insn::Integer {
                 value: 1,
@@ -848,7 +855,7 @@ fn emit_delete_row_common(
     // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
     let prepared_fk_actions = if checks_fks {
-        ForeignKeyActions::prepare_fk_delete_actions(
+        prepare_fk_delete_actions(
             program,
             &mut t_ctx.resolver,
             &table_name,
@@ -857,7 +864,7 @@ fn emit_delete_row_common(
             table_reference.namespace,
         )?
     } else {
-        ForeignKeyActions::default()
+        vec![]
     };
 
     if table_reference.virtual_table().is_some() {
@@ -1013,13 +1020,13 @@ fn emit_delete_row_common(
     // Phase 2: After Delete - fire CASCADE/SetNull/SetDefault FK actions.
     // Per SQLite docs, the parent row must be deleted before FK cascade actions fire,
     // so triggers during cascade see the parent row as already deleted.
-    {
-        let delete_db_id = table_reference.namespace.database_id;
-        prepared_fk_actions.fire_prepared_fk_delete_actions(
+    for step in prepared_fk_actions {
+        t_ctx.fk_steps.run_or_add(
+            step,
             program,
             &mut t_ctx.resolver,
             connection,
-            delete_db_id,
+            table_reference.namespace.database_id,
         )?;
     }
 
@@ -1269,7 +1276,7 @@ pub(in crate::translate) fn emit_replace_delete(
 ) -> Result<()> {
     let table_name = table.name.key();
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        ForeignKeyActions::prepare_fk_delete_actions(
+        prepare_fk_delete_actions(
             program,
             resolver,
             &table_name,
@@ -1278,7 +1285,7 @@ pub(in crate::translate) fn emit_replace_delete(
             namespace,
         )?
     } else {
-        ForeignKeyActions::default()
+        vec![]
     };
 
     for (index, index_cursor_id) in index_cursors {
@@ -1347,12 +1354,13 @@ pub(in crate::translate) fn emit_replace_delete(
         is_part_of_update: true,
     });
 
-    prepared_fk_actions.fire_prepared_fk_delete_actions(
-        program,
-        resolver,
-        connection,
-        namespace.database_id,
-    )?;
+    turso_assert!(
+        !resolver.facts().foreign_keys.runs_actions_after_last_row,
+        "only SQLite has REPLACE, and it runs the steps of each row directly"
+    );
+    for step in &prepared_fk_actions {
+        step.run(program, resolver, connection, namespace.database_id)?;
+    }
     if let Some(recheck_reg) = recheck_after_replace_reg {
         program.emit_insn(Insn::Integer {
             value: 1,

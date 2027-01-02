@@ -554,7 +554,7 @@ fn no_key_to_its_own_table_has_an_update_action_while_the_gap_is_avoided() {
         let (statements, count) = generate_all(
             &schema,
             policy,
-            KnownGap::TursopgRunsKeyActionsPerRow,
+            KnownGap::TursopgRunsNestedKeyActionsFirst,
             generate_create_table,
         );
         let acting = created_tables(&statements)

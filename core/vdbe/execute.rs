@@ -17018,17 +17018,11 @@ pub(super) fn op_fk_restrict(
         "FOREIGN KEY constraint failed",
         ErrorAction::Abort,
     );
-    // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
-    // actions fires during row execution, while PostgreSQL checks every key
-    // in its trigger queue at the end of the statement. So a unique or NOT
-    // NULL violation of a later row, or of the same row of ON CONFLICT DO
-    // UPDATE, comes first in PostgreSQL. Keep this RESTRICT violation, and
-    // let the end of the statement pick the earliest violation that is still
-    // open. PostgreSQL also lets a later step of the statement remove the
-    // referencing row: it accepts `DELETE FROM t` when t references itself ON
-    // DELETE RESTRICT and the statement deletes the child row too, which
-    // fails here. A queue of trigger events for each statement would replace
-    // this.
+    // FIXME(pg-triggers): PostgreSQL checks every foreign key in its trigger
+    // queue, and fails at the first violation. Here only the RESTRICT checks
+    // and the actions are in a queue, and the other violations are counted
+    // while the rows are written. So keep this violation, and let the end of
+    // the statement pick the earliest one that is still open.
     state.record_fk_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

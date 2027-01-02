@@ -54,7 +54,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
         // not the changes that those actions cascade to. Turso runs an action
         // together with all that it causes. RESTRICT at its turn would then pass
-        // where PostgreSQL fails, so the check comes first. It fails where
+        // where PostgreSQL fails, so it comes before the actions of its row. It fails where
         // PostgreSQL passes when the action of an older key changes the same
         // child row first: PostgreSQL 18.6 updates the child row of
         // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
@@ -67,7 +67,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // checks the count at the end of the statement, so it passes; the
         // differential fuzzer avoids this as `TursopgChecksNoActionAtStatementEnd`.
         // A queue of trigger events for each statement would replace this.
-        checks_restrict_before_actions: true,
+        runs_actions_after_last_row: true,
         table_removal_runs_actions: false,
         unchanged_child_key_check: UnchangedChildKeyCheck::RowsOfThisTransaction,
     },

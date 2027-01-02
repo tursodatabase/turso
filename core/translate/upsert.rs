@@ -480,17 +480,15 @@ pub(super) fn bind_do_update(
         .dialect
         .checks()
         .check_set_row_subquery(&|| {
-            set_row_subqueries_read_changed_rows(
+            Ok(set_row_subqueries_read_changed_rows(
                 query
                     .subqueries
                     .borrow()
                     .iter()
                     .filter(|s| row_subqueries.contains(&s.internal_id)),
                 &tables.joined_tables()[0],
-                sets,
                 false,
-                resolver,
-            )
+            ))
         })?;
     // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
@@ -558,7 +556,7 @@ pub(super) fn bind_do_update(
 pub(super) fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
-    ctx: &InsertEmitCtx,
+    ctx: &mut InsertEmitCtx,
     insertion: &Insertion,
     set_column_names: &[ast::Name],
     where_clause: Option<&ast::Expr>,
@@ -1043,6 +1041,7 @@ pub(super) fn emit_upsert(
                 upsert_namespace,
                 resolver,
                 &layout,
+                &mut ctx.fk_steps,
             )?;
         }
     }
@@ -1511,6 +1510,7 @@ pub(super) fn emit_upsert(
                 connection,
                 upsert_namespace,
                 &affected_parent_fks,
+                &mut ctx.fk_steps,
             )?;
         }
     }

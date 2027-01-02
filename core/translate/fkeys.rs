@@ -22,15 +22,18 @@ use crate::{
     dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
     error::ErrorAction,
     schema::{
-        BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
-        ResolvedFkRef,
+        BTreeCharacteristics, BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index,
+        ParentKeyColumn, ResolvedFkRef,
     },
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, HaltError, Insn, Subprogram},
+        insn::{
+            to_u32, CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, HaltError, InsertFlags,
+            Insn, Subprogram,
+        },
         BranchOffset, PreparedProgram,
     },
     Connection, ConstraintKind, ConstraintViolation, LimboError, Result,
@@ -176,13 +179,14 @@ pub(super) fn emit_guarded_fk_decrement(
     program: &mut ProgramBuilder,
     label: BranchOffset,
     counter: FkCounterKind,
+    key: &Arc<ForeignKey>,
 ) {
     program.emit_insn(Insn::FkIfZero {
         counter,
         target_pc: label,
     });
     program.emit_insn(Insn::FkCounter {
-        count: FkCount::Repair,
+        count: FkCount::Repair { key: key.clone() },
         counter,
     });
 }
@@ -591,10 +595,12 @@ pub(super) fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> Co
 fn emit_fk_violation(
     program: &mut ProgramBuilder,
     counter: FkCounterKind,
+    key: &Arc<ForeignKey>,
     constraint_info: Option<ConstraintInfo>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Violation {
+            key: key.clone(),
             info: constraint_info.map(Box::new),
         },
         counter,
@@ -674,6 +680,7 @@ pub(super) fn emit_fk_update_checks(
     namespace: NamespaceRef,
     resolver: &Resolver,
     layout: &ColumnLayout,
+    queue: &mut FkStepQueue,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let table_name = table_btree.name.as_str();
@@ -783,6 +790,7 @@ pub(super) fn emit_fk_update_checks(
         resolver,
     )?;
 
+    queue.has_child_regs.clear();
     // Phase 2: Parent OLD checks, in dialect.facts().foreign_keys.order.
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
@@ -809,6 +817,7 @@ pub(super) fn emit_fk_update_checks(
             layout,
             database_id,
             resolver,
+            queue,
         )?;
         program.preassign_label_to_next_insn(skip);
     }
@@ -1009,15 +1018,21 @@ fn emit_fk_parent_old_probes(
     layout: &ColumnLayout,
     database_id: usize,
     resolver: &Resolver,
+    queue: &mut FkStepQueue,
 ) -> Result<()> {
     for fk_ref in fks {
         let is_self_ref = fk_ref.is_self_referencing();
         let self_exclude_rowid = is_self_ref.then_some(old_rowid_reg);
+        let has_child_reg =
+            init_has_child_reg(program, resolver, fk_ref, FkActionParentChange::Update);
+        if let Some(reg) = has_child_reg {
+            queue.has_child_regs.push((fk_ref.fk.clone(), reg));
+        }
         emit_fk_parent_key_probe(
             program,
             fk_ref,
             old_key_start,
-            ParentProbePass::Old,
+            ParentProbePass::Old { has_child_reg },
             self_exclude_rowid,
             database_id,
             resolver,
@@ -1183,14 +1198,15 @@ fn emit_fk_parent_new_probes(
 
 #[derive(Clone, Copy)]
 enum ParentProbePass {
-    Old,
+    /// - `has_child_reg`: see [FkStep::has_child_reg].
+    Old {
+        has_child_reg: Option<usize>,
+    },
     New,
 }
 
 /// Probe the child side for a given parent key
-/// On OLD pass: increments the FK violation counter, or, for a RESTRICT key
-/// that the dialect checks before the actions, emits `Insn::FkRestrict`,
-/// whose violation the end of the statement reports
+/// On OLD pass: increments the FK violation counter
 /// On NEW pass: decrements the FK violation counter
 fn emit_fk_parent_key_probe(
     program: &mut ProgramBuilder,
@@ -1225,15 +1241,19 @@ fn emit_fk_parent_key_probe(
         |p| match pass {
             // OLD key referenced by a child: removing/changing this parent key
             // creates a violation unless a later row or statement repairs it.
-            // A RESTRICT key that is not checked before the actions is also
-            // checked at its turn, in `fire_fk_update_actions`.
-            ParentProbePass::Old => emit_fk_referenced_parent_violation(
-                p,
-                resolver,
-                fk_ref,
-                (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
-                fk_ref.fk.on_update,
-            ),
+            // A RESTRICT key is also checked at its turn, in [FkStep::run].
+            ParentProbePass::Old { has_child_reg } => {
+                if let Some(reg) = has_child_reg {
+                    p.emit_int(1, reg);
+                }
+                emit_fk_referenced_parent_violation(
+                    p,
+                    resolver,
+                    fk_ref,
+                    (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
+                    fk_ref.fk.on_update,
+                )
+            }
 
             // NEW key referenced by a child: this parent key repairs a
             // violation that an earlier row or statement counted. The
@@ -1241,7 +1261,7 @@ fn emit_fk_parent_key_probe(
             // know which key originally incremented it.
             ParentProbePass::New => {
                 let skip = p.allocate_label();
-                emit_guarded_fk_decrement(p, skip, counter);
+                emit_guarded_fk_decrement(p, skip, counter, &fk_ref.fk);
                 p.preassign_label_to_next_insn(skip);
                 Ok(())
             }
@@ -1405,6 +1425,8 @@ pub(super) enum ChildRowWrite {
         old_rowid_reg: usize,
         kept_key_counted_reg: Option<usize>,
     },
+    /// A row that the statement has written, at the turn of its [QueuedStep::ChildCheck].
+    Queued { rowid_reg: usize },
 }
 
 /// Emits the check that the NEW child key of `fk_ref` in a row that the
@@ -1469,7 +1491,7 @@ pub(super) fn emit_fk_child_new_key_check(
             kept_key_counted_reg,
             ..
         } => kept_key_counted_reg,
-        ChildRowWrite::Insert { .. } => None,
+        ChildRowWrite::Insert { .. } | ChildRowWrite::Queued { .. } => None,
     };
     let done = program.allocate_label();
     let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
@@ -1503,15 +1525,32 @@ pub(super) fn emit_fk_child_new_key_check(
         }
 
         if let FkCounterKind::Transaction(_) = counter {
-            return emit_fk_violation(p, counter, None);
+            return emit_fk_violation(p, counter, &fk_ref.fk, None);
         }
         let regs = fk_ref
             .columns
             .iter()
             .map(|column| new_reg(column.child_pos))
             .collect();
+        if let ChildRowWrite::Queued { rowid_reg } = write {
+            emit_skip_if_row_changed(
+                p,
+                &fk_ref.child_table,
+                rowid_reg,
+                new_start_reg,
+                done,
+                database_id,
+                resolver,
+            )?;
+        }
         let constraint_info = fk_constraint_info(p, resolver, child_tbl, &fk_ref.fk, regs)?;
         match write {
+            ChildRowWrite::Queued { .. } => {
+                p.emit_insn(Insn::FkRestrict {
+                    constraint_info: Box::new(constraint_info),
+                });
+                Ok(())
+            }
             ChildRowWrite::Insert {
                 parent_may_come_later: false,
             } => emit_fk_restrict_halt(p, Some(constraint_info)),
@@ -1519,7 +1558,7 @@ pub(super) fn emit_fk_child_new_key_check(
                 parent_may_come_later: true,
             }
             | ChildRowWrite::Update { .. } => {
-                emit_fk_violation(p, FkCounterKind::Statement, Some(constraint_info))
+                emit_fk_violation(p, counter, &fk_ref.fk, Some(constraint_info))
             }
         }
     };
@@ -1575,7 +1614,9 @@ pub(super) fn emit_fk_child_new_key_check(
                 // parent value.
                 collation: match (write, &column.parent.collation) {
                     (_, collation @ CollationSeq::Dialect(_))
-                    | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
+                    | (ChildRowWrite::Update { .. } | ChildRowWrite::Queued { .. }, collation) => {
+                        collation.clone()
+                    }
                     (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
                         CollationSeq::for_internal_values()
                     }
@@ -1688,10 +1729,60 @@ pub(super) fn emit_fk_child_new_key_check(
             target_pc: done,
             jump_if_null: false,
         });
-        emit_guarded_fk_decrement(program, done, counter);
+        emit_guarded_fk_decrement(program, done, counter, &fk_ref.fk);
     }
     program.preassign_label_to_next_insn(done);
     Ok(())
+}
+
+/// Jumps to `changed` if an action deleted the row in `rowid_reg` or changed one
+/// of its foreign key columns after the statement wrote the values that start at
+/// `row_start`. An action changes only such columns.
+fn emit_skip_if_row_changed(
+    program: &mut ProgramBuilder,
+    table: &Arc<BTreeTable>,
+    rowid_reg: usize,
+    row_start: usize,
+    changed: BranchOffset,
+    database_id: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let cursor = open_read_table(program, table, database_id);
+    program.emit_insn(Insn::NotExists {
+        cursor,
+        rowid_reg,
+        target_pc: changed,
+    });
+    let positions = foreign_key_positions(table);
+    let row = emit_columns_and_dependencies(
+        program,
+        table,
+        cursor,
+        rowid_reg,
+        positions.iter().copied(),
+        resolver,
+    )?;
+    for position in positions {
+        program.emit_insn(Insn::Ne {
+            lhs: row.to_column_reg(position),
+            rhs: row_start + position,
+            target_pc: changed,
+            flags: CmpInsFlags::default().null_eq(),
+            collation: CollationSeq::for_internal_values(),
+        });
+    }
+    Ok(())
+}
+
+/// The positions of the columns that are in a foreign key of `table`.
+fn foreign_key_positions(table: &BTreeTable) -> Vec<usize> {
+    let names = table.foreign_keys.iter().flat_map(|fk| &fk.child_columns);
+    let mut positions: Vec<usize> = names
+        .map(|name| table.get_column(name).expect("a key column exists").0)
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
+    positions
 }
 
 /// Fails the statement with NotSupported when the UPDATE keeps the child key
@@ -1835,6 +1926,12 @@ impl FkActionContext {
             new_key_registers: Some(new_key_registers),
             new_key_is_stored,
         }
+    }
+
+    /// The registers of the OLD key and then of the NEW key.
+    fn key_registers(&self) -> impl Iterator<Item = usize> + '_ {
+        let new_key = self.new_key_registers.iter().flatten();
+        self.old_key_registers.iter().chain(new_key).copied()
     }
 
     /// Return which generated action program this context runs.
@@ -1996,10 +2093,7 @@ fn emit_fk_action_subprogram(
 
     // Foreign-key action subprograms can't contain RAISE(IGNORE), so ignore_jump_target
     // is a no-op that resolves to the next instruction (just falls through).
-    let mut param_registers = ctx.old_key_registers.to_vec();
-    if let Some(new_regs) = &ctx.new_key_registers {
-        param_registers.extend(new_regs.iter().copied());
-    }
+    let param_registers: Vec<usize> = ctx.key_registers().collect();
     let ignore_jump_target = program.allocate_label();
     program.emit_insn(Insn::Program {
         param_registers: param_registers.into(),
@@ -2243,197 +2337,522 @@ fn fire_fk_action(
     )
 }
 
-/// A prepared foreign key step to run after a parent row is deleted: either
-/// an `ON DELETE` action subprogram (`CASCADE`, `SET NULL`, `SET DEFAULT`), or
-/// an `ON DELETE RESTRICT` check at its turn in key order.
-pub(super) enum PreparedFkDeleteStep {
-    Action {
+/// What a foreign key does after its parent row is deleted or its parent key
+/// changes: a CASCADE, SET NULL or SET DEFAULT action, or a RESTRICT check.
+pub(super) struct FkStep {
+    fk_ref: ResolvedFkRef,
+    ctx: FkActionContext,
+    /// Holds 1 if the row had a child row when the statement wrote it. Without
+    /// one, the step has nothing to do. None when a child row can appear later.
+    has_child_reg: Option<usize>,
+}
+
+enum QueuedStep {
+    Action(FkStep),
+    /// The check that a foreign key of a written row has a parent row. The count
+    /// of violations checks this at the end of the statement too, but PostgreSQL
+    /// checks a row before the actions of the later rows. In
+    /// `up int REFERENCES t (id) ON UPDATE CASCADE`, with the rows 1 and 2,
+    /// `UPDATE t SET id = id + 10, up = 2` fails at row 1, because no row has the
+    /// key 2 until the action of row 2 changes `up` to 12.
+    ChildCheck {
         fk_ref: ResolvedFkRef,
-        ctx: FkActionContext,
-    },
-    Restrict {
-        fk_ref: ResolvedFkRef,
-        old_key_start: usize,
+        rowid_reg: usize,
+        /// The start of a row of registers that holds the values of
+        /// [foreign_key_positions].
+        row_start: usize,
     },
 }
 
-pub(super) struct ForeignKeyActions<T>(Vec<T>);
-
-impl<T> Default for ForeignKeyActions<T> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl ForeignKeyActions<PreparedFkDeleteStep> {
-    /// The foreign key work that comes before the delete of a row, in the
-    /// order of SQLite's `sqlite3FkCheck`:
-    ///
-    /// 1. For each foreign key of the row's own table, cancel the violation
-    ///    of the row when its parent is missing.
-    /// 2. For each foreign key that references the table, count the child
-    ///    rows that the delete leaves without a parent. RESTRICT fails at
-    ///    once for a dialect that checks it before the actions of the other
-    ///    keys.
-    ///
-    /// In this order, a row that was missing its parent before the statement
-    /// cannot cancel a violation that its own delete counts.
-    ///
-    /// Returns the prepared steps, which are the CASCADE/SetNull/SetDefault
-    /// actions and the other RESTRICT checks. They must be fired AFTER the row
-    /// is deleted (step 4 per SQLite docs: delete parent row first, then
-    /// perform FK cascade actions).
-    ///
-    /// The steps are in the order in which SQLite runs them (see
-    /// [crate::schema::Schema::resolved_fks_referencing]). The order decides
-    /// the result when two keys reference the row from one child row: a
-    /// RESTRICT fails only if no earlier action deleted or changed that row.
-    pub(super) fn prepare_fk_delete_actions(
-        program: &mut ProgramBuilder,
-        resolver: &mut Resolver,
-        parent_table_name: &str,
-        parent_cursor_id: usize,
-        parent_rowid_reg: usize,
-        namespace: NamespaceRef,
-    ) -> Result<ForeignKeyActions<PreparedFkDeleteStep>> {
-        let database_id = namespace.database_id;
-        let parent_bt = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(namespace.id, parent_table_name)
-            })
-            .ok_or_else(|| LimboError::InternalError("parent not btree".into()))?;
-
-        emit_fk_child_decrement_on_delete(
-            program,
-            &parent_bt,
-            parent_table_name,
-            parent_cursor_id,
-            parent_rowid_reg,
-            namespace,
-            resolver,
-        )?;
-
-        let mut prepared = Vec::new();
-
-        for fk_ref in
-            fks_referencing_deleted_table(program, resolver, namespace, parent_table_name)?
-        {
-            let parent_cols: &[String] = &fk_ref.parent_cols;
-            let ncols = parent_cols.len();
-            let key_regs_start = program.alloc_registers(ncols);
-
-            build_parent_key(
-                program,
-                &parent_bt,
-                parent_cols,
-                parent_cursor_id,
-                parent_rowid_reg,
-                key_regs_start,
-                resolver,
-            )?;
-
-            // Count the child rows that reference the old parent key, for
-            // every action, like SQLite's fkScanChildren. A RESTRICT that the
-            // dialect checks before the actions keeps its violation for the
-            // end of the statement instead. A CASCADE, SET
-            // NULL or SET DEFAULT action subtracts one for each child row that
-            // it deletes or updates. A child row that the action does not
-            // change (for example due to an affinity mismatch or
-            // RAISE(IGNORE)) leaves a count that fails the statement.
-            emit_fk_delete_parent_existence_check_single(
-                program,
-                &fk_ref,
-                key_regs_start,
-                parent_rowid_reg,
-                database_id,
-                resolver,
-            )?;
-
-            match fk_ref.fk.on_delete {
-                RefAct::NoAction => {}
-                RefAct::Restrict => {
-                    // PRAGMA defer_foreign_keys leaves the count above for
-                    // COMMIT to check.
-                    if restrict_is_checked_at_its_turn(resolver) {
-                        prepared.push(PreparedFkDeleteStep::Restrict {
-                            fk_ref,
-                            old_key_start: key_regs_start,
-                        });
-                    }
-                }
-                RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => {
-                    let old_key_registers: Vec<usize> =
-                        (key_regs_start..key_regs_start + ncols).collect();
-                    let ctx = FkActionContext::new_for_delete(old_key_registers);
-                    prepared.push(PreparedFkDeleteStep::Action { fk_ref, ctx });
-                }
+impl QueuedStep {
+    /// The registers that a record of the queue keeps.
+    fn registers(&self) -> Vec<usize> {
+        match self {
+            Self::Action(step) => step.ctx.key_registers().collect(),
+            Self::ChildCheck {
+                fk_ref,
+                rowid_reg,
+                row_start,
+            } => {
+                let positions = foreign_key_positions(&fk_ref.child_table);
+                let columns = positions.iter().map(|pos| row_start + pos);
+                std::iter::once(*rowid_reg).chain(columns).collect()
             }
         }
+    }
+}
 
-        Ok(ForeignKeyActions(prepared))
+impl FkStep {
+    pub(super) fn run(
+        &self,
+        program: &mut ProgramBuilder,
+        resolver: &mut Resolver,
+        connection: &Arc<Connection>,
+        database_id: usize,
+    ) -> Result<()> {
+        let Self { fk_ref, ctx, .. } = self;
+        let action = match ctx.parent_change() {
+            FkActionParentChange::Delete => fk_ref.fk.on_delete,
+            FkActionParentChange::Update => fk_ref.fk.on_update,
+        };
+        if action != RefAct::Restrict {
+            return fire_fk_action(program, resolver, fk_ref, connection, ctx, database_id);
+        }
+        let in_queue = resolver.facts().foreign_keys.runs_actions_after_last_row;
+        emit_scan_fk_children(
+            program,
+            fk_ref,
+            if in_queue {
+                ChildRowsSearch::ScanChildren
+            } else {
+                ChildRowsSearch::RestrictTrigger
+            },
+            ctx.old_key_registers[0],
+            None,
+            database_id,
+            resolver,
+            |p| {
+                if in_queue {
+                    let info = referenced_parent_info(
+                        p,
+                        resolver,
+                        fk_ref,
+                        ctx.old_key_registers.clone(),
+                        true,
+                    )?;
+                    p.emit_insn(Insn::FkRestrict {
+                        constraint_info: Box::new(info),
+                    });
+                    Ok(())
+                } else {
+                    // Like the RAISE(ABORT) of SQLite's RESTRICT trigger, fail at
+                    // once if a child row still references the old key, also when
+                    // the key is deferred.
+                    emit_fk_restrict_halt(p, None)
+                }
+            },
+        )
+    }
+}
+
+/// The foreign key steps of one statement. In PostgreSQL they run after the
+/// statement wrote its last row, and each written row adds its steps to this
+/// queue. In SQLite the steps of a row run directly after the row, so the
+/// queue stays empty.
+///
+/// FIXME(pg-triggers): PostgreSQL puts the steps that an action causes at the
+/// end of the same queue. Here an action is a statement with its own queue, so
+/// those steps run before the next step of this queue.
+#[derive(Default)]
+pub(super) struct FkStepQueue {
+    /// An ephemeral table with one record for each step of each row: the
+    /// position in `steps`, and then the registers of the step. The first record
+    /// opens it, and sets the register to 1. None until code adds a record.
+    table: Option<(usize, usize)>,
+    steps: Vec<QueuedStep>,
+    /// [FkStep::has_child_reg] of the keys that reference the row that an UPDATE is writing.
+    has_child_regs: Vec<(Arc<ForeignKey>, usize)>,
+}
+
+impl FkStepQueue {
+    /// Runs a step of a row that the statement has written, or adds it to the
+    /// queue.
+    pub(super) fn run_or_add(
+        &mut self,
+        step: FkStep,
+        program: &mut ProgramBuilder,
+        resolver: &mut Resolver,
+        connection: &Arc<Connection>,
+        database_id: usize,
+    ) -> Result<()> {
+        if resolver.facts().foreign_keys.runs_actions_after_last_row {
+            let no_child = program.allocate_label();
+            if let Some(reg) = step.has_child_reg {
+                program.emit_insn(Insn::IfNot {
+                    reg,
+                    target_pc: no_child,
+                    jump_if_null: true,
+                });
+            }
+            self.add(QueuedStep::Action(step), program);
+            program.preassign_label_to_next_insn(no_child);
+            Ok(())
+        } else {
+            step.run(program, resolver, connection, database_id)
+        }
     }
 
-    /// Phase 2 of FK delete actions: fire the CASCADE/SetNull/SetDefault
-    /// sub-programs and the RESTRICT checks, in their order.
-    /// Must be called AFTER the parent row is deleted from the B-tree.
-    pub(super) fn fire_prepared_fk_delete_actions(
+    /// Adds the checks of the foreign keys of a row that the statement inserted,
+    /// or updated from the values in `old_row`. Without an action in the queue
+    /// that changes a key, the count of violations gives the same result.
+    ///
+    /// FIXME(pg-triggers): PostgreSQL also queues the checks of the rows that an
+    /// action changes, and the NO ACTION checks. Those are only counted here.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn add_child_checks(
+        &mut self,
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+        table: &BTreeTable,
+        new_start: usize,
+        new_rowid_reg: usize,
+        new_layout: &ColumnLayout,
+        old_row: Option<(usize, usize, &ColumnLayout)>,
+        namespace: NamespaceRef,
+    ) -> Result<()> {
+        if !resolver.facts().foreign_keys.runs_actions_after_last_row
+            || program.flags.is_subprogram()
+            || table.foreign_keys.is_empty()
+        {
+            return Ok(());
+        }
+        let row_start = program.alloc_registers(table.columns().len());
+        let rowid_reg = program.alloc_register();
+        let copy = |program: &mut ProgramBuilder, src_reg, dst_reg| {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg,
+                extra_amount: 0,
+            });
+        };
+        copy(program, new_rowid_reg, rowid_reg);
+        for pos in foreign_key_positions(table) {
+            let column = &table.columns()[pos];
+            let new_reg = new_layout.column_register(new_start, new_rowid_reg, pos, column);
+            copy(program, new_reg, row_start + pos);
+        }
+        let fks = resolver.with_schema(namespace.database_id, |schema| {
+            schema.resolved_fks_for_child(namespace.id, table.name.as_str(), None)
+        })?;
+        for fk_ref in fks {
+            if resolver.fk_counter(&fk_ref.fk) != FkCounterKind::Statement {
+                continue;
+            }
+            let unchanged = program.allocate_label();
+            if let Some((old_start, old_rowid_reg, old_layout)) = old_row {
+                let changed = program.allocate_label();
+                for key in fk_ref.columns.iter() {
+                    let column = &table.columns()[key.child_pos];
+                    program.emit_insn(Insn::Ne {
+                        lhs: old_layout.column_register(
+                            old_start,
+                            old_rowid_reg,
+                            key.child_pos,
+                            column,
+                        ),
+                        rhs: row_start + key.child_pos,
+                        target_pc: changed,
+                        flags: CmpInsFlags::default().null_eq(),
+                        collation: CollationSeq::for_internal_values(),
+                    });
+                }
+                program.emit_insn(Insn::Goto {
+                    target_pc: unchanged,
+                });
+                program.preassign_label_to_next_insn(changed);
+            }
+            let check = QueuedStep::ChildCheck {
+                fk_ref,
+                rowid_reg,
+                row_start,
+            };
+            self.add(check, program);
+            program.preassign_label_to_next_insn(unchanged);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, step: QueuedStep, program: &mut ProgramBuilder) {
+        let (cursor_id, is_open_reg) = *self.table.get_or_insert_with(|| {
+            let table = Arc::new(BTreeTable::new(
+                program.ident_rules(),
+                0,
+                "foreign-key-steps".to_string(),
+                crate::alloc::vec![],
+                crate::alloc::vec![],
+                BTreeCharacteristics::HAS_ROWID,
+                crate::alloc::vec![],
+                crate::alloc::vec![],
+                crate::alloc::vec![],
+                None,
+            ));
+            (
+                program.alloc_cursor_id(CursorType::BTreeTable(table)),
+                program.alloc_register(),
+            )
+        });
+        let is_open = program.allocate_label();
+        program.emit_insn(Insn::If {
+            reg: is_open_reg,
+            target_pc: is_open,
+            jump_if_null: false,
+        });
+        program.emit_insn(Insn::OpenEphemeral {
+            cursor_id,
+            is_table: true,
+        });
+        program.emit_int(1, is_open_reg);
+        program.preassign_label_to_next_insn(is_open);
+        let keys = step.registers();
+        let record_start = program.alloc_registers(1 + keys.len());
+        program.emit_int(self.steps.len() as i64, record_start);
+        for (i, &key_reg) in keys.iter().enumerate() {
+            program.emit_insn(Insn::Copy {
+                src_reg: key_reg,
+                dst_reg: record_start + 1 + i,
+                extra_amount: 0,
+            });
+        }
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(record_start),
+            count: to_u32(1 + keys.len()),
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        let rowid_reg = program.alloc_register();
+        program.emit_insn(Insn::NewRowid {
+            cursor: cursor_id,
+            rowid_reg,
+            prev_largest_reg: 0,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: cursor_id,
+            key_reg: rowid_reg,
+            record_reg,
+            flag: InsertFlags::new().is_ephemeral_table_insert(),
+            table_name: CompactString::default(),
+        });
+        self.steps.push(step);
+    }
+
+    /// Runs the steps in the order in which the rows added them. It comes after
+    /// the last write of the statement.
+    #[inline(never)]
+    pub(super) fn run(
         self,
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
         connection: &Arc<Connection>,
         database_id: usize,
     ) -> Result<()> {
-        let prepared = self.0;
-        if prepared.is_empty() {
+        let Some((cursor_id, is_open_reg)) = self.table else {
             return Ok(());
-        }
-
-        // The steps stay in the vector, so that no copy of a step is in
-        // this frame, which is on the recursive path of nested programs (see
-        // translate_inner).
-        for step in &prepared {
+        };
+        let end = program.allocate_label();
+        program.emit_insn(Insn::IfNot {
+            reg: is_open_reg,
+            target_pc: end,
+            jump_if_null: true,
+        });
+        program.emit_insn(Insn::Rewind {
+            cursor_id,
+            pc_if_empty: end,
+        });
+        let next_record = program.allocate_label();
+        program.preassign_label_to_next_insn(next_record);
+        let position_reg = program.alloc_register();
+        let read_column = |program: &mut ProgramBuilder, column, dest| {
+            turso_macros::funnel_bypass!(
+                id = "table-column-read",
+                reason = "reads a record of the queue, not a table column",
+                program.emit_insn(Insn::Column {
+                    cursor_id,
+                    column,
+                    dest,
+                    default: None,
+                })
+            );
+        };
+        read_column(program, 0, position_reg);
+        for (position, step) in self.steps.iter().enumerate() {
+            let other_step = program.allocate_label();
+            let step_reg = program.alloc_register();
+            program.emit_int(position as i64, step_reg);
+            program.emit_insn(Insn::Ne {
+                lhs: position_reg,
+                rhs: step_reg,
+                target_pc: other_step,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            for (i, reg) in step.registers().into_iter().enumerate() {
+                read_column(program, 1 + i, reg);
+            }
             match step {
-                PreparedFkDeleteStep::Action { fk_ref, ctx } => {
-                    fire_fk_action(program, resolver, fk_ref, connection, ctx, database_id)?;
+                QueuedStep::Action(step) => {
+                    step.run(program, resolver, connection, database_id)?;
                 }
-                // Like the RAISE(ABORT) of SQLite's RESTRICT trigger, fail at
-                // once if a child row still references the deleted key, also
-                // when the key is deferred.
-                PreparedFkDeleteStep::Restrict {
+                QueuedStep::ChildCheck {
                     fk_ref,
-                    old_key_start,
+                    rowid_reg,
+                    row_start,
                 } => {
-                    emit_scan_fk_children(
+                    let table = &fk_ref.child_table;
+                    // The row is in the table now, so the search finds a row that is its own
+                    // parent. A register that stays NULL leaves out the comparison with the
+                    // key of the row that is being written.
+                    let no_rowid_reg = program.alloc_register();
+                    emit_fk_child_new_key_check(
                         program,
+                        table,
                         fk_ref,
-                        ChildRowsSearch::RestrictTrigger,
-                        *old_key_start,
-                        None,
+                        *row_start,
+                        no_rowid_reg,
+                        &ColumnLayout::Identity {
+                            column_count: table.columns().len(),
+                        },
+                        ChildRowWrite::Queued {
+                            rowid_reg: *rowid_reg,
+                        },
                         database_id,
                         resolver,
-                        |p| emit_fk_restrict_halt(p, None),
                     )?;
                 }
             }
+            program.preassign_label_to_next_insn(other_step);
         }
-
+        program.emit_insn(Insn::Next {
+            cursor_id,
+            pc_if_next: next_record,
+            fullscan: false,
+            is_index: false,
+        });
+        program.preassign_label_to_next_insn(end);
         Ok(())
     }
+}
+
+/// The foreign key work that comes before the delete of a row, in the
+/// order of SQLite's `sqlite3FkCheck`:
+///
+/// 1. For each foreign key of the row's own table, cancel the violation
+///    of the row when its parent is missing.
+/// 2. For each foreign key that references the table, count the child
+///    rows that the delete leaves without a parent.
+///
+/// In this order, a row that was missing its parent before the statement
+/// cannot cancel a violation that its own delete counts.
+///
+/// Returns the steps to give to [FkStepQueue::run_or_add] AFTER the row is
+/// deleted (step 4 per SQLite docs: delete parent row first, then perform FK
+/// cascade actions).
+///
+/// The steps are in the order in which SQLite runs them (see
+/// [crate::schema::Schema::resolved_fks_referencing]). The order decides
+/// the result when two keys reference the row from one child row: a
+/// RESTRICT fails only if no earlier action deleted or changed that row.
+pub(super) fn prepare_fk_delete_actions(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    parent_table_name: &str,
+    parent_cursor_id: usize,
+    parent_rowid_reg: usize,
+    namespace: NamespaceRef,
+) -> Result<Vec<FkStep>> {
+    let database_id = namespace.database_id;
+    let parent_bt = resolver
+        .with_schema(database_id, |s| {
+            s.get_btree_table(namespace.id, parent_table_name)
+        })
+        .ok_or_else(|| LimboError::InternalError("parent not btree".into()))?;
+
+    emit_fk_child_decrement_on_delete(
+        program,
+        &parent_bt,
+        parent_table_name,
+        parent_cursor_id,
+        parent_rowid_reg,
+        namespace,
+        resolver,
+    )?;
+
+    let mut steps = Vec::new();
+
+    for fk_ref in fks_referencing_deleted_table(program, resolver, namespace, parent_table_name)? {
+        let parent_cols: &[String] = &fk_ref.parent_cols;
+        let ncols = parent_cols.len();
+        let key_regs_start = program.alloc_registers(ncols);
+
+        build_parent_key(
+            program,
+            &parent_bt,
+            parent_cols,
+            parent_cursor_id,
+            parent_rowid_reg,
+            key_regs_start,
+            resolver,
+        )?;
+
+        // Count the child rows that reference the old parent key, for
+        // every action, like SQLite's fkScanChildren. A CASCADE, SET
+        // NULL or SET DEFAULT action subtracts one for each child row that
+        // it deletes or updates. A child row that the action does not
+        // change (for example due to an affinity mismatch or
+        // RAISE(IGNORE)) leaves a count that fails the statement.
+        let has_child_reg =
+            init_has_child_reg(program, resolver, &fk_ref, FkActionParentChange::Delete);
+        emit_fk_delete_parent_existence_check_single(
+            program,
+            &fk_ref,
+            key_regs_start,
+            parent_rowid_reg,
+            has_child_reg,
+            database_id,
+            resolver,
+        )?;
+
+        if has_step_after_change(resolver, fk_ref.fk.on_delete) {
+            let ctx =
+                FkActionContext::new_for_delete((key_regs_start..key_regs_start + ncols).collect());
+            steps.push(FkStep {
+                fk_ref,
+                ctx,
+                has_child_reg,
+            });
+        }
+    }
+
+    steps.sort_by_key(|step| !is_first_step(resolver, step.fk_ref.fk.on_delete));
+    Ok(steps)
+}
+
+/// Sets a new [FkStep::has_child_reg] to 0, if the queue needs no step for a deleted row, or a row
+/// with a changed key, that has no child row through `fk_ref`. The statement itself writes only the
+/// parent table, so only an action can give a child row the old key of that row. ON DELETE, only
+/// SET DEFAULT does. ON UPDATE, CASCADE does too.
+fn init_has_child_reg(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    fk_ref: &ResolvedFkRef,
+    change: FkActionParentChange,
+) -> Option<usize> {
+    let gives_a_key = |fk: &Arc<ForeignKey>| {
+        [fk.on_delete, fk.on_update].contains(&RefAct::SetDefault)
+            || (change == FkActionParentChange::Update && fk.on_update == RefAct::Cascade)
+    };
+    let needs_no_step_without_child = resolver.facts().foreign_keys.runs_actions_after_last_row
+        && !fk_ref.is_self_referencing()
+        && !fk_ref.child_table.foreign_keys.iter().any(gives_a_key);
+    needs_no_step_without_child.then(|| {
+        let reg = program.alloc_register();
+        program.emit_int(0, reg);
+        reg
+    })
 }
 
 /// Counts each child row that references the parent key in `parent_key_start`
 /// before the row is deleted, like SQLite's `sqlite3FkCheck`. A violation of a
 /// deferred key counts for COMMIT, and another violation fails the statement
-/// unless a later step of the statement removes it.
-///
-/// For an `ON DELETE RESTRICT` key of a dialect that checks such keys before
-/// the actions of the other keys, a child row is a RESTRICT violation that
-/// the end of the statement reports.
+/// unless a later step of the statement removes it. A child row also sets
+/// `has_child_reg` to 1.
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
     parent_rowid_reg: usize,
+    has_child_reg: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -2447,6 +2866,9 @@ fn emit_fk_delete_parent_existence_check_single(
         database_id,
         resolver,
         |p| {
+            if let Some(reg) = has_child_reg {
+                p.emit_int(1, reg);
+            }
             emit_fk_referenced_parent_violation(
                 p,
                 resolver,
@@ -2458,17 +2880,15 @@ fn emit_fk_delete_parent_existence_check_single(
     )
 }
 
-/// Reports that a DELETE or UPDATE removes the parent key in
-/// `parent_key_regs`, in the order of `fk_ref.parent_cols`, while a row of
-/// `fk_ref`'s child table still references it. `action` is the action of the
-/// key for that statement. A key for which [restrict_is_checked_before_actions]
-/// holds emits `Insn::FkRestrict`. Otherwise the child row is counted, and a later step of
-/// the statement, or a later statement for a deferred key, can take the count
-/// back.
+/// Counts a row of `fk_ref`'s child table that references the parent key in
+/// `parent_key_regs`, in the order of `fk_ref.parent_cols`, which a DELETE or
+/// UPDATE removes. `action` is the action of the key for that statement. A later
+/// step of the statement, or a later statement for a deferred key, can take the
+/// count back.
 ///
 /// The count carries the removed key only when it is a violation that the
 /// end of the statement reports: the key is not deferred, and it has no
-/// action that removes the reference.
+/// step that removes the reference or reports the violation itself.
 fn emit_fk_referenced_parent_violation(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2476,30 +2896,38 @@ fn emit_fk_referenced_parent_violation(
     parent_key_regs: Vec<usize>,
     action: RefAct,
 ) -> Result<()> {
-    let checked_before_actions = restrict_is_checked_before_actions(resolver, action);
-
-    if !checked_before_actions {
-        let counter = resolver.fk_counter(&fk_ref.fk);
-        let action_removes_reference = match action {
-            RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
-            RefAct::NoAction | RefAct::Restrict => false,
-        };
-
-        if action_removes_reference {
-            // The action of the key runs after this count and takes the count
-            // back for each child row that it deletes or changes.
-            program.emit_insn(Insn::FkCounter {
-                count: FkCount::PendingAction,
-                counter,
-            });
-            return Ok(());
+    let counter = resolver.fk_counter(&fk_ref.fk);
+    let pending_count = match action {
+        RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => Some(FkCount::PendingAction),
+        RefAct::Restrict
+            if resolver.facts().foreign_keys.runs_actions_after_last_row
+                && has_step_after_change(resolver, action) =>
+        {
+            Some(FkCount::PendingRestrict)
         }
-        if let FkCounterKind::Transaction(_) = counter {
-            // COMMIT reports a deferred violation without the key.
-            return emit_fk_violation(program, counter, None);
-        }
+        RefAct::NoAction | RefAct::Restrict => None,
+    };
+    if let Some(count) = pending_count {
+        program.emit_insn(Insn::FkCounter { count, counter });
+        return Ok(());
     }
+    if let FkCounterKind::Transaction(_) = counter {
+        // COMMIT reports a deferred violation without the key.
+        return emit_fk_violation(program, counter, &fk_ref.fk, None);
+    }
+    let info = referenced_parent_info(program, resolver, fk_ref, parent_key_regs, false)?;
+    emit_fk_violation(program, counter, &fk_ref.fk, Some(info))
+}
 
+/// The error of a removed parent key that a child row still references.
+/// `restrict` says whether a RESTRICT check found it.
+fn referenced_parent_info(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    fk_ref: &ResolvedFkRef,
+    parent_key_regs: Vec<usize>,
+    restrict: bool,
+) -> Result<ConstraintInfo> {
     let mut info = ConstraintInfo {
         kind: crate::ConstraintKind::ForeignKey,
         constraint_name: fk_ref.fk.constraint_name.clone(),
@@ -2515,30 +2943,11 @@ fn emit_fk_referenced_parent_violation(
         foreign_key: Some(Box::new(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
-            restrict: checked_before_actions,
+            restrict,
         })),
     };
     emit_typed_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
-
-    if checked_before_actions {
-        program.emit_insn(Insn::FkRestrict {
-            constraint_info: Box::new(info),
-        });
-        Ok(())
-    } else {
-        emit_fk_violation(program, FkCounterKind::Statement, Some(info))
-    }
-}
-
-/// Whether a foreign key with `action` is a RESTRICT key that is checked
-/// before the actions of the other keys when a statement removes a parent key
-/// that a child row references. This holds for a RESTRICT key of a dialect
-/// that checks RESTRICT before the actions. For another dialect the child row
-/// is counted, and the RESTRICT key is checked at its turn (see
-/// [restrict_is_checked_at_its_turn]).
-fn restrict_is_checked_before_actions(resolver: &Resolver, action: RefAct) -> bool {
-    resolver.fk_action_is_restrict(action)
-        && resolver.facts().foreign_keys.checks_restrict_before_actions
+    Ok(info)
 }
 
 /// The foreign keys that reference `table_name`, for a DELETE of its rows.
@@ -2565,11 +2974,28 @@ pub(super) fn has_post_update_fk_steps(
     resolver: &Resolver,
     affected_parent_fks: &[ResolvedFkRef],
 ) -> bool {
-    affected_parent_fks.iter().any(|fk| match fk.fk.on_update {
+    affected_parent_fks
+        .iter()
+        .any(|fk| has_step_after_change(resolver, fk.fk.on_update))
+}
+
+/// Whether a foreign key with `action` has an [FkStep]. With PRAGMA
+/// defer_foreign_keys, COMMIT checks the count of a RESTRICT key instead.
+fn has_step_after_change(resolver: &Resolver, action: RefAct) -> bool {
+    match action {
         RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
-        RefAct::Restrict => restrict_is_checked_at_its_turn(resolver),
+        RefAct::Restrict => resolver.fk_action_is_restrict(action),
         RefAct::NoAction => false,
-    })
+    }
+}
+
+/// Whether the steps of a row start with those of the keys with `action`. This
+/// holds for RESTRICT in PostgreSQL, which checks it before the steps that the
+/// actions of the same row cause. Those steps are not in the [FkStepQueue] of
+/// the statement, so RESTRICT goes before all actions of the row. It fails where
+/// PostgreSQL passes when the action of an older key changes the child row.
+fn is_first_step(resolver: &Resolver, action: RefAct) -> bool {
+    action == RefAct::Restrict && resolver.facts().foreign_keys.runs_actions_after_last_row
 }
 
 /// Fire FK actions and per-turn RESTRICT checks for UPDATE on a parent table.
@@ -2589,6 +3015,7 @@ pub(super) fn fire_fk_update_actions(
     connection: &Arc<Connection>,
     namespace: NamespaceRef,
     affected_parent_fks: &[ResolvedFkRef],
+    queue: &mut FkStepQueue,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let parent_bt = resolver
@@ -2600,13 +3027,12 @@ pub(super) fn fire_fk_update_actions(
     // The NEW image lives in the UPDATE's packed DML layout (non-virtual first, virtual after).
     let new_image_layout = ColumnLayout::from_btree(&parent_bt)?;
 
-    for fk_ref in affected_parent_fks {
-        match fk_ref.fk.on_update {
-            RefAct::NoAction => continue,
-            RefAct::Restrict if !restrict_is_checked_at_its_turn(resolver) => continue,
-            RefAct::Restrict | RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => {}
-        }
-
+    let mut fks: Vec<&ResolvedFkRef> = affected_parent_fks
+        .iter()
+        .filter(|fk| has_step_after_change(resolver, fk.fk.on_update))
+        .collect();
+    fks.sort_by_key(|fk| !is_first_step(resolver, fk.fk.on_update));
+    for fk_ref in fks {
         let parent_cols: &[String] = &fk_ref.parent_cols;
         let ncols = parent_cols.len();
 
@@ -2647,54 +3073,47 @@ pub(super) fn fire_fk_update_actions(
 
         program.preassign_label_to_next_insn(key_changed);
 
-        if fk_ref.fk.on_update == RefAct::Restrict {
-            // Like the RAISE(ABORT) of SQLite's RESTRICT trigger, fail at once
-            // if a child row still references the old key at the turn of this
-            // key, also when the key is deferred.
-            emit_scan_fk_children(
-                program,
-                fk_ref,
-                ChildRowsSearch::RestrictTrigger,
-                old_key_start,
-                None,
-                database_id,
-                resolver,
-                |p| emit_fk_restrict_halt(p, None),
-            )?;
-        } else {
-            // ON UPDATE CASCADE copies the parent's stored key into a child column
-            // of the same type, as PostgreSQL copies a value assigned to a column
-            // of its own type. A child column of another type converts the
-            // parent's value as an input value.
-            let new_key_is_stored = matches!(fk_ref.fk.on_update, RefAct::Cascade)
-                && child_key_takes_parent_stored_key(fk_ref);
-
-            let old_key_registers: Vec<usize> = (old_key_start..old_key_start + ncols).collect();
-            let new_key_registers: Vec<usize> = (new_key_start..new_key_start + ncols).collect();
-
-            let ctx = FkActionContext::new_for_update(
-                old_key_registers,
-                new_key_registers,
-                new_key_is_stored,
-            );
-
-            fire_fk_action(program, resolver, fk_ref, connection, &ctx, database_id)?;
-        }
+        // ON UPDATE CASCADE copies the parent's stored key into a child column
+        // of the same type, as PostgreSQL copies a value assigned to a column
+        // of its own type. A child column of another type converts the
+        // parent's value as an input value.
+        let new_key_is_stored = matches!(fk_ref.fk.on_update, RefAct::Cascade)
+            && child_key_takes_parent_stored_key(fk_ref);
+        let ctx = FkActionContext::new_for_update(
+            (old_key_start..old_key_start + ncols).collect(),
+            (new_key_start..new_key_start + ncols).collect(),
+            new_key_is_stored,
+        );
+        let has_child_reg = queue
+            .has_child_regs
+            .iter()
+            .find(|(fk, _)| Arc::ptr_eq(fk, &fk_ref.fk))
+            .map(|(_, reg)| *reg);
+        queue.run_or_add(
+            FkStep {
+                fk_ref: fk_ref.clone(),
+                ctx,
+                has_child_reg,
+            },
+            program,
+            resolver,
+            connection,
+            database_id,
+        )?;
 
         program.preassign_label_to_next_insn(skip_action);
     }
 
-    Ok(())
-}
-
-/// Whether a RESTRICT key fails the statement at its turn among the keys
-/// that apply to a deleted or updated parent row, after the actions of the
-/// keys that come before it. With PRAGMA defer_foreign_keys, COMMIT checks
-/// the count of the key instead, and a dialect can check RESTRICT before
-/// all actions (see [crate::dialect::ForeignKeyFacts::checks_restrict_before_actions]).
-fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
-    resolver.fk_action_is_restrict(RefAct::Restrict)
-        && !resolver.facts().foreign_keys.checks_restrict_before_actions
+    queue.add_child_checks(
+        program,
+        resolver,
+        &parent_bt,
+        new_values_start,
+        new_rowid_reg,
+        &new_image_layout,
+        Some((old_values_start, old_rowid_reg, old_image_layout)),
+        namespace,
+    )
 }
 
 /// Which comparison of SQLite a search of child rows copies. The two can
@@ -2704,9 +3123,9 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 pub(super) enum ChildRowsSearch {
     /// `parent_col = child_col` with the affinities of the two columns, as in
     /// SQLite's `fkScanChildren`. The count of violations uses it. The
-    /// RESTRICT check of a dialect that checks RESTRICT before the actions
-    /// uses it too, because PostgreSQL compares the key values with the
-    /// equality of their type, and the RESTRICT trigger is a SQLite rule.
+    /// RESTRICT check of PostgreSQL uses it too, because PostgreSQL compares
+    /// the key values with the equality of their type, and the RESTRICT
+    /// trigger is a SQLite rule.
     ScanChildren,
     /// `OLD.parent_col = child_col`, as in SQLite's RESTRICT trigger. The
     /// RESTRICT check at its turn uses it.
