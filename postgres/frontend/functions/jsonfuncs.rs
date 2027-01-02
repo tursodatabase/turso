@@ -2643,7 +2643,7 @@ pub(super) fn make_json_lex_context(json: &str, need_escapes: bool) -> JsonLexCo
 /// `error`, which the lexer `lex` found.
 // FIXME(pg-errcontext): PostgreSQL adds the CONTEXT line of
 // [report_json_context] to the two errors. An error here has no field for
-// a context. Such a field in `DialectError` replaces this.
+// a context. Such a field in `PgError` replaces this.
 pub(super) fn json_errsave_error(
     error: JsonParseErrorType,
     lex: &JsonLexContext<'_>,
@@ -2804,6 +2804,7 @@ pub(super) mod tests {
         Error, Expected, ARRAY_ELEMENTS, CHANGES, EACH, ELEMENTS, FIELDS, KEYS, LENGTHS, PATHS,
     };
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::array;
     use crate::functions::json::tests::{jsonb, t};
@@ -2817,19 +2818,17 @@ pub(super) mod tests {
 
     /// The SQLSTATE, the message, the DETAIL and the CONTEXT of the error
     /// of the JSON text `json`. `need_escapes` is set for `jsonb`.
-    fn parse_error_of(json: &str, need_escapes: bool) -> (&'static str, String, String, String) {
+    fn parse_error_of(json: &str, need_escapes: bool) -> (String, String, String, String) {
         let mut lex = make_json_lex_context(json, need_escapes);
         let error = pg_parse_json(&mut lex, &mut NoAction).unwrap_err();
         let context = report_json_context(&lex);
-        match json_errsave_error(error, &lex) {
-            LimboError::Dialect(error) => (
-                error.code,
-                error.message,
-                error.detail.unwrap_or_default(),
-                context,
-            ),
-            other => panic!("{other:?}"),
-        }
+        let error = PgError::expect(&json_errsave_error(error, &lex)).clone();
+        (
+            error.code.to_string(),
+            error.message,
+            error.detail.unwrap_or_default(),
+            context,
+        )
     }
 
     /// `select '..'::json` on the reference server gives each error:
@@ -2991,14 +2990,14 @@ pub(super) mod tests {
     type Outcome<T> = std::result::Result<T, (String, String, String, String)>;
 
     fn outcome_of<T>(result: Result<T>) -> Outcome<T> {
-        result.map_err(|error| match error {
-            LimboError::Dialect(error) => (
+        result.map_err(|error| {
+            let error = PgError::expect(&error).clone();
+            (
                 error.code.to_string(),
                 error.message,
                 error.detail.unwrap_or_default(),
                 error.hint.unwrap_or_default(),
-            ),
-            other => panic!("{other:?}"),
+            )
         })
     }
 

@@ -171,29 +171,30 @@ impl CatalogLookup for ConnectionSession<'_> {
     fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
         self.connection
             .with_schema(turso_core::MAIN_DB_ID, |schema| {
-                let table = crate::classes::class_catalog(schema)
-                    .and_then(|classes| classes.get_by_oid(i64::from(relid)))
-                    .and_then(|class| {
-                        let name = class.engine_name.as_deref()?;
-                        schema.get_btree_table(class.relnamespace, name)
-                    });
+                let class = crate::classes::class_catalog(schema)
+                    .and_then(|classes| classes.get_by_oid(i64::from(relid)));
+                if let Some(fields) = class.and_then(|class| class.composite_fields()) {
+                    return Ok(fields
+                        .iter()
+                        .map(crate::attributes::Attribute::lookup_attribute)
+                        .collect());
+                }
+                let table = class.and_then(|class| {
+                    let name = class.engine_name.as_deref()?;
+                    schema.get_btree_table(class.relnamespace, name)
+                });
                 let Some(table) = table else {
-                    // FIXME(pg-composite): relation_open opens a view and a composite type too.
-                    // The schema of the engine has the typed columns of a table only. A catalog
-                    // that holds the pg_attribute rows of each relation replaces this refusal.
+                    // FIXME(pg-composite): relation_open opens a view too. The schema of the
+                    // engine has the typed columns of a table only. A catalog that holds the
+                    // pg_attribute rows of each relation replaces this refusal.
                     return Err(ereport(
                         ERRCODE_INTERNAL_ERROR,
                         format!("could not open relation with OID {relid}"),
                     ));
                 };
                 Ok(crate::attributes::table_attributes(&table)?
-                    .into_iter()
-                    .map(|attribute| Attribute {
-                        attname: attribute.name,
-                        atttypid: attribute.ty.ty.id.0,
-                        attcollation: attribute.ty.collation.0,
-                        attisdropped: false,
-                    })
+                    .iter()
+                    .map(crate::attributes::Attribute::lookup_attribute)
                     .collect())
             })
     }
@@ -354,9 +355,10 @@ fn port_fits(row: &PgProc, port: &PortFn) -> bool {
     match port {
         PortFn::Set(_) => row.proretset,
         PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
-        PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
-            !row.proretset && !returns_record
-        }
+        // `record_in` is a scalar that returns a record. A record that comes from OUT arguments
+        // is a row.
+        PortFn::Scalar(_) => !row.proretset && (!returns_record || row.proargmodes.is_none()),
+        PortFn::Backend(_) | PortFn::Sequence(_) => !row.proretset && !returns_record,
     }
 }
 
@@ -1688,6 +1690,7 @@ impl DialectScalarFunc for RowConstructor {
                         attname: name.clone(),
                         atttypid: column.ty.id.0,
                         attcollation: column.collation.0,
+                        atttypmod: column.ty.modifier.0,
                         attisdropped: false,
                     })
                     .collect();
@@ -1945,6 +1948,7 @@ fn type_of_node(typer: &PgTyper, oid: Oid) -> crate::typing::TypeRow {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use std::cmp::Ordering;
 
     use super::*;
@@ -1992,9 +1996,7 @@ mod tests {
             ast::FunctionId(TIMESTAMP_CMP_TIMESTAMPTZ),
         )
         .unwrap_err();
-        let LimboError::Dialect(error) = error else {
-            panic!("{error:?} is not a dialect error");
-        };
+        let error = PgError::expect(&error);
         assert_eq!(error.code, "0A000");
     }
 }

@@ -110,7 +110,8 @@ impl StatementTyperState {
     }
 
     /// Converts `expr` to the type of the column `target`.
-    /// Port of `transformAssignedExpr` and `cookDefault`.
+    /// Port of `transformAssignedExpr`, `cookDefault` and the conversion of
+    /// `transformPLAssignStmt`, which uses [CoercionContext::Plpgsql].
     /// Example: `INSERT INTO t (i) VALUES (2.5)` stores 3 in an int4 column.
     pub(crate) fn coerce_to_column(
         &mut self,
@@ -125,25 +126,39 @@ impl StatementTyperState {
         let mut parse = self.parse_state(context);
         let type_id = parse.expr_type(expr)?;
         let (attrtype, attrtypmod) = (target.ty.ty.id.0, target.ty.ty.modifier.0);
+        let ccontext = match target.kind {
+            AssignKind::NewRow => CoercionContext::Plpgsql,
+            AssignKind::Insert
+            | AssignKind::Update
+            | AssignKind::Default
+            | AssignKind::Generated => CoercionContext::Assignment,
+        };
         let node = std::mem::take(expr);
         let coerced = parse.coerce_to_target_type(
             node,
             type_id,
             attrtype,
             attrtypmod,
-            CoercionContext::Assignment,
+            ccontext,
             CoercionForm::ImplicitCast,
         )?;
         let Some(coerced) = coerced else {
-            let what = match target.kind {
-                AssignKind::Insert | AssignKind::Update => "expression",
-                AssignKind::Default | AssignKind::Generated => "default expression",
+            let (stored_in, what) = match target.kind {
+                AssignKind::Insert | AssignKind::Update => {
+                    (format!("column \"{}\"", target.column), "expression")
+                }
+                AssignKind::Default | AssignKind::Generated => (
+                    format!("column \"{}\"", target.column),
+                    "default expression",
+                ),
+                // transformPLAssignStmt names the variable that the assignment sets, and a
+                // column of NEW is a field of the variable NEW.
+                AssignKind::NewRow => ("variable \"new\"".to_string(), "expression"),
             };
             return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
-                    "column \"{}\" is of type {} but {what} is of type {}",
-                    target.column,
+                    "{stored_in} is of type {} but {what} is of type {}",
                     format_type_be(&parse, attrtype)?,
                     format_type_be(&parse, type_id)?
                 ),

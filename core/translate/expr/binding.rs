@@ -46,10 +46,12 @@ pub struct BindScope<'a> {
     pub(in crate::translate) aliases: &'a [ResultSetColumn],
     /// A bare name is an alias before it is a column, as in ORDER BY.
     pub(in crate::translate) aliases_before_columns: bool,
-    /// True when an alias that is a whole term means the result column itself, as a column number
-    /// does, so a subquery in the column is not copied. Example: `ORDER BY m` in
-    /// `SELECT (SELECT max(y) FROM u) AS m FROM t ORDER BY m` in PostgreSQL.
-    pub(in crate::translate) alias_is_result_column: bool,
+    /// The name of the clause, such as `ORDER BY`, when the term is a name that can name a
+    /// result column as in [crate::dialect::ResultAliases::WholeTerm]. The name can then also
+    /// be the name of a column without an alias: `a` names `t.a`. The term means the result
+    /// column itself, as a column number does, so a subquery in the column is not copied.
+    /// Example: `ORDER BY m` in `SELECT (SELECT max(y) FROM u) AS m FROM t ORDER BY m`.
+    pub(in crate::translate) output_name_clause: Option<&'static str>,
     /// Joined tables of the query that the clause cannot name.
     pub(in crate::translate) hidden_tables: &'a [TableInternalId],
     /// Tables of the clause that are a row in registers, in no FROM clause:
@@ -3637,12 +3639,12 @@ fn bind_id(
     // The key borrows the name when the name is already in key form.
     let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
-    let alias = find_result_column_by_alias(
-        resolver.schema().ident_rules(),
-        scope.aliases,
-        &normalized_id,
-    );
-    if alias.is_none() || !scope.aliases_before_columns {
+    let mut named_result_column = None;
+    if scope.aliases_before_columns {
+        named_result_column =
+            find_result_column(scope, referenced_tables, &normalized_id, resolver)?;
+    }
+    if named_result_column.is_none() {
         let joined_tables = referenced_tables.joined_tables();
         // First check joined tables
         if let Some(resolved_column) = resolve_unqualified_column_except(
@@ -3689,11 +3691,16 @@ fn bind_id(
                 }
             }
         }
+
+        // Like SQLite, this query's own aliases come after its columns, unless
+        // the clause names aliases first, and before the enclosing queries.
+        if !scope.aliases_before_columns {
+            named_result_column =
+                find_result_column(scope, referenced_tables, &normalized_id, resolver)?;
+        }
     }
 
-    // Like SQLite, this query's own aliases come after its columns, unless
-    // the clause names aliases first, and before the enclosing queries.
-    if let Some(result_column) = alias {
+    if let Some(result_column) = named_result_column {
         // Like SQLite's lookupName. It reports both errors,
         // and the last one wins.
         if !scope.allows_windows && contains_over_clause(&result_column.expr) {
@@ -3708,7 +3715,7 @@ fn bind_id(
             crate::bail_parse_error!("misuse of aliased aggregate {}", normalized_id);
         }
         *expr = result_column.expr.clone();
-        if scope.alias_is_result_column {
+        if scope.output_name_clause.is_some() {
             if scope.clause == SubqueryOrigin::SelectGroupBy {
                 let query = scope.query.expect("a GROUP BY clause belongs to a query");
                 check_result_column_reads_no_aggregate(expr, query)?;
@@ -5260,6 +5267,33 @@ fn outer_result_column_value(
         expr: result_column.expr.clone(),
         source_columns,
     })
+}
+
+/// The result column of the query of `scope` that `name` names in the clause of `scope`.
+/// Fails when [BindScope::output_name_clause] is set and result columns with different
+/// expressions have the name.
+fn find_result_column<'a>(
+    scope: &BindScope<'a>,
+    tables: &TableReferences,
+    name: &str,
+    resolver: &Resolver<'_>,
+) -> Result<Option<&'a ResultSetColumn>> {
+    let rules = resolver.schema().ident_rules();
+    let Some(clause) = scope.output_name_clause else {
+        return Ok(find_result_column_by_alias(rules, scope.aliases, name));
+    };
+    let mut columns = scope.aliases.iter().filter(|column| {
+        column
+            .name(tables)
+            .is_some_and(|column_name| crate::schema::ident::same(rules, column_name, name))
+    });
+    let Some(first) = columns.next() else {
+        return Ok(None);
+    };
+    if columns.any(|other| !crate::util::exprs_are_equivalent(&first.expr, &other.expr)) {
+        crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
+    }
+    Ok(Some(first))
 }
 
 /// The first result column whose alias is `name`.

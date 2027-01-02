@@ -391,24 +391,90 @@ CREATE [ OR REPLACE ] FUNCTION name () RETURNS trigger
 
 Defines a trigger function in PL/pgSQL. When the function is created,
 tursopg compiles its body with the PL/pgSQL compiler of PostgreSQL. A body
-that does not compile gets `0A000`, because the compiler gives the message
-of its error, but not its SQLSTATE. PostgreSQL gives the error of its
-compiler, such as `42601` for a syntax error. With `check_function_bodies`
-off, PostgreSQL does not compile the body and accepts the function. tursopg
-needs the compiled body, so it compiles the body also then.
+that does not compile gets the error of the compiler, with the SQLSTATE and
+the HINT of PostgreSQL, such as `42601` for a syntax error. A body that has
+the word `DECLARE` and does not compile gets `0A000`: the compiler in tursopg
+has no catalog, so it can refuse a body that PostgreSQL compiles, such as one
+with a variable of a domain type. A body that nests too deeply for the parser
+of tursopg, such as 700 blocks in each other, also gets `0A000`. With
+`check_function_bodies` off, PostgreSQL does not compile the body and accepts
+the function. tursopg needs the compiled body, so it compiles the body also
+then, and a body that does not compile gets `0A000`.
 
-The body can only return `NEW`, `OLD` or `NULL`, and a trigger runs it (see
-`CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
+The body can assign to columns of `NEW` and return `NEW`, `OLD` or `NULL`,
+and a trigger runs it (see `CREATE TRIGGER`):
+
+```sql
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  NEW.email := lower(NEW.email);
+  RETURN NEW;
+END $$;
+```
+
+An assignment `NEW.column := value`, or `NEW.column = value`, sets a column
+of the row that the statement writes. The value can read `NEW.column` and
+`OLD.column`, and a later assignment and a later trigger read the new
+value. The value is converted to the type of the column as PL/pgSQL
+converts it: with an implicit or an assignment cast when one exists, and else
+through text, so `NEW.f := 1` stores `true` in a `boolean` column. Then the
+type modifier of the column applies. An assignment to a generated column has
+no effect on the row, as in PostgreSQL.
+
+PostgreSQL reports an error of an assignment when a row fires the trigger,
+such as `42703` for a field that `NEW` or `OLD` does not have. tursopg
+reports it when it prepares the statement that fires the trigger, also when
+the statement changes no row.
+
+A value finds a table without a schema by the search path, as a statement
+does. tursopg takes the search path when it prepares the statement that
+fires the trigger, and PostgreSQL takes it when the trigger fires. The
+value reads a table with the privileges of the role that fires the
+trigger, as in PostgreSQL: the role needs SELECT on the table and USAGE on
+its schema.
+
+A statement that fires the trigger fails with `0A000` when it is prepared
+for these assignments:
+
+- An assignment in a `DELETE` trigger. PostgreSQL gives `NEW` as a `NULL`
+  row there, and an assignment makes it a row.
+- A value that reads `OLD` in an `INSERT` trigger. PostgreSQL gives `OLD` as
+  a `NULL` row there.
+- A value that reads a stored generated column of `NEW`. PostgreSQL gives
+  `NULL` for it, because it computes the column after the `BEFORE`
+  triggers.
+- A value with a set-returning function, such as `generate_series(1, 3)`.
+  PostgreSQL gives `NULL` when the function returns no row, and fails with
+  `21000` when it returns more than one row.
+- A value with a subquery in a function that is `STABLE` or `IMMUTABLE`.
+  Such a function reads the tables as the statement found them, and does not
+  see the rows that the statement wrote before. In tursopg, the subquery
+  sees them.
+
+PostgreSQL refuses a call of a trigger function in SQL with
 `0A000` when the call runs, and refuses many uses of its result before that.
 tursopg refuses each call with `0A000` when it prepares the statement, also
 a call that does not run.
 
 These are errors with SQLSTATE `0A000`:
 
-- A function in `plpgsql` that does not return `trigger`, and
-  `RETURNS SETOF trigger`.
+- A function in `plpgsql` that does not return `trigger` or that has
+  parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
+  such a function.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+  statement other than an assignment, `RETURN NEW`, `RETURN OLD` and
+  `RETURN NULL`.
+- An assignment to `OLD`, to the whole row `NEW`, to an element of an
+  array, to a field of a field or to a variable, such as `TG_OP`.
+- A value of an assignment that reads a variable other than a field of
+  `NEW` or `OLD`, such as `TG_OP` or `FOUND`, that reads the whole row `NEW`
+  or `OLD`, a system column or a parameter, or that is a query with `FROM`
+  or another clause, such as `NEW.b := v FROM t`. Also a query in the value
+  that names a table or an alias `new` or `old` in any case, a qualifier
+  that differs from `new` or `old` only in case, such as `"NEW".a`, and a
+  query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose
+  result has a field of `NEW` or `OLD` without an alias.
 - A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`
   when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
@@ -510,11 +576,7 @@ trigger. A row that the statement skips is not changed and not counted,
 and the later triggers of the row do not run. An `UPDATE` that writes the
 old row counts it, and the later triggers read the old row in `NEW`.
 
-On a table with an integer primary key, a statement that fires a `BEFORE
-UPDATE` trigger whose function returns `OLD` fails with `0A000` when it is
-prepared. In tursopg, such a key is the rowid of the table, and a trigger
-cannot set it, so the row cannot keep its old key. `TRUNCATE` fires no
-trigger, as in PostgreSQL.
+`TRUNCATE` fires no trigger, as in PostgreSQL.
 
 A foreign key action, such as `ON DELETE CASCADE` or `ON UPDATE CASCADE`,
 fires the triggers of the child table. When such a trigger skips the child

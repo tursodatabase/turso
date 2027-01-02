@@ -1576,6 +1576,27 @@ fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
     }
 }
 
+/// A BEFORE INSERT trigger reads NULL in NEW for a key that the statement does not give, and
+/// the statement checks the key after the triggers. The expected text is PostgreSQL 18's.
+#[test]
+fn not_null_detail_shows_the_null_key_that_a_before_insert_trigger_read() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, b int)",
+        "CREATE FUNCTION copy_id() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.b := COALESCE(NEW.id, 0); RETURN NEW; END $$",
+        "CREATE TRIGGER t_copy BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_id()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "INSERT INTO t (b) VALUES (5)");
+    assert_eq!(e.sqlstate, "23502", "{e}");
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some("Failing row contains (null, 0).")
+    );
+}
+
 /// Values longer than 64 bytes are cut. Each expected text is PostgreSQL 18's.
 #[test]
 fn constraint_details_write_values_with_the_output_function_of_their_type() {
@@ -2028,7 +2049,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.set_query_timeout_override(Some(Some(std::time::Duration::from_nanos(1))));
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to statement timeout")
     );
 
@@ -2036,7 +2057,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.interrupt();
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to user request")
     );
 }
@@ -2056,7 +2077,7 @@ fn a_write_in_a_read_only_transaction_names_its_command() {
         conn.execute("BEGIN READ ONLY").unwrap();
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (
                 "25006",
                 format!("cannot execute {command} in a read-only transaction").as_str()
@@ -4070,8 +4091,38 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     ] {
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (sqlstate, message),
+            "{sql}"
+        );
+    }
+}
+
+/// A parse error keeps the HINT of PostgreSQL (PG 18.7).
+#[test]
+fn parse_errors_have_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    for (sql, sqlstate, hint) in [
+        (
+            r"SELECT U&'\zz'",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+        (
+            r"SELECT E'\u12'",
+            "22025",
+            r"Unicode escapes must be \uXXXX or \UXXXXXXXX.",
+        ),
+        (
+            r"CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM U&'\zz'; RETURN NEW; END $$",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+    ] {
+        let error = exec_err(&conn, sql);
+        assert_eq!(
+            (error.sqlstate.as_str(), error.hint.as_deref()),
+            (sqlstate, Some(hint)),
             "{sql}"
         );
     }

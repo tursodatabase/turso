@@ -1,8 +1,9 @@
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
-    ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
+    ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
 };
 use turso_pg_parser::errcodes::*;
+use turso_pg_parser::SqlState;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -62,21 +63,58 @@ impl From<LimboError> for Error {
     }
 }
 
+/// An error that this frontend raises itself, with the fields that PostgreSQL
+/// reports for it. The engine carries it as a [`LimboError::Dialect`].
+#[derive(Debug, Clone)]
+pub(crate) struct PgError {
+    pub(crate) code: SqlState,
+    pub(crate) message: String,
+    /// PostgreSQL's DETAIL: more about the error, such as the objects that
+    /// keep a DROP from dropping something.
+    pub(crate) detail: Option<String>,
+    /// PostgreSQL's HINT: what the user can do about the error.
+    pub(crate) hint: Option<String>,
+}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PgError {}
+
+impl DialectErrorType for PgError {}
+
+#[cfg(test)]
+impl PgError {
+    /// The error of this frontend that `error` carries. Panics if `error` is
+    /// an error of the engine.
+    #[track_caller]
+    pub(crate) fn expect(error: &LimboError) -> &Self {
+        match error {
+            LimboError::Dialect(error) => Self::decode(error),
+            other => panic!("an error of the engine: {other:?}"),
+        }
+    }
+}
+
 /// An engine error with the message `message`, which reports SQLSTATE
 /// `sqlstate` to the client, with the DETAIL `detail` if there is one. Use
 /// it for errors that the PostgreSQL frontend raises itself, also in the
 /// PostgreSQL functions that the engine runs.
 pub fn sqlstate_error(
-    sqlstate: &'static str,
+    sqlstate: SqlState,
     message: impl Into<String>,
     detail: Option<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: sqlstate,
         message: message.into(),
         detail,
         hint: None,
-    }))
+    }
+    .encode()
 }
 
 /// PostgreSQL's `feature_not_supported` error, reading "`what` is not
@@ -93,30 +131,32 @@ pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
 /// a way that tursopg supports.
 /// An error with PostgreSQL's DETAIL and HINT.
 pub(crate) fn dialect_error(
-    code: &'static str,
+    code: SqlState,
     message: String,
     detail: Option<String>,
     hint: Option<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code,
         message,
         detail,
         hint,
-    }))
+    }
+    .encode()
 }
 
 pub(crate) fn sqlstate_error_with_hint(
-    sqlstate: &'static str,
+    sqlstate: SqlState,
     message: impl Into<String>,
     hint: impl Into<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: sqlstate,
         message: message.into(),
         detail: None,
         hint: Some(hint.into()),
-    }))
+    }
+    .encode()
 }
 
 const DROP_CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
@@ -127,18 +167,19 @@ pub(crate) fn several_dropped_objects_have_dependents(error: LimboError) -> Limb
     let LimboError::DependentObjects(refusal) = error else {
         return error;
     };
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
         message: "cannot drop desired object(s) because other objects depend on them".into(),
         detail: Some(refusal.dependents.join("\n")),
         hint: Some(DROP_CASCADE_HINT.into()),
-    }))
+    }
+    .encode()
 }
 
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
 pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: ERRCODE_WRONG_OBJECT_TYPE,
         message: format!("\"{name}\" is not a {expected_kind}"),
         detail: None,
@@ -146,7 +187,8 @@ pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -
             "Use DROP {} to remove a {kind}.",
             kind.to_uppercase()
         )),
-    }))
+    }
+    .encode()
 }
 
 /// The engine error for SQL that `turso_pg_parser` refuses, which keeps the
@@ -157,12 +199,13 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
             sqlstate,
             message,
             hint,
-        } => LimboError::Dialect(Box::new(DialectError {
+        } => PgError {
             code: sqlstate,
             message,
             detail: None,
             hint,
-        })),
+        }
+        .encode(),
         // pg_query itself failed, for example on a protobuf. That is not a PostgreSQL error.
         error @ turso_pg_parser::ParseError::PgQuery(_) => {
             sqlstate_error(ERRCODE_INTERNAL_ERROR, error.to_string(), None)
@@ -183,7 +226,7 @@ pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
 
 #[derive(Debug, Clone)]
 pub struct ErrorReport {
-    pub sqlstate: &'static str,
+    pub sqlstate: SqlState,
     pub message: String,
     pub detail: Option<String>,
     pub hint: Option<String>,
@@ -252,6 +295,7 @@ impl From<&LimboError> for ErrorReport {
             report.message = "canceling statement due to user request".into();
         }
         if let LimboError::Dialect(error) = error {
+            let error = PgError::decode(error);
             report.detail.clone_from(&error.detail);
             report.hint.clone_from(&error.hint);
         }
@@ -446,7 +490,7 @@ fn format_value(value: &Value) -> String {
     }
 }
 
-pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
+pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
     match error {
         LimboError::ConstraintViolation(cv) => match cv.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => ERRCODE_UNIQUE_VIOLATION,
@@ -539,7 +583,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Raise(_, error) => raise_sqlstate(&error.to_string()),
         LimboError::RaiseIgnore => ERRCODE_ASSERT_FAILURE,
         LimboError::Corrupt(_) | LimboError::NotADB => ERRCODE_DATA_CORRUPTED,
-        LimboError::Dialect(error) => error.code,
+        LimboError::Dialect(error) => PgError::decode(error).code,
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -556,7 +600,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 }
 
 /// The SQLSTATE of a parse error that the engine raised.
-fn parse_error_sqlstate(msg: &str) -> &'static str {
+fn parse_error_sqlstate(msg: &str) -> SqlState {
     if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
@@ -590,7 +634,7 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
 // FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
 // dialect's error replaces this.
-fn sql_error_sqlstate(msg: &str) -> &'static str {
+fn sql_error_sqlstate(msg: &str) -> SqlState {
     if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
         || msg.contains("more than one row returned by a subquery used as an expression")
     {
@@ -607,7 +651,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
 // FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
 // replaces this.
-fn raise_sqlstate(msg: &str) -> &'static str {
+fn raise_sqlstate(msg: &str) -> SqlState {
     if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else {

@@ -24,6 +24,10 @@ impl Catalog for Builtins {
         None
     }
 
+    fn relation_is_composite_type(&self, _relid: Oid) -> bool {
+        false
+    }
+
     fn namespace_by_name(&self, name: &str) -> Option<Oid> {
         PG_NAMESPACE
             .iter()

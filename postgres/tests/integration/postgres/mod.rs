@@ -3,6 +3,7 @@ mod attrdefs;
 mod attributes;
 mod catalog;
 mod classes;
+mod composite_types;
 mod copy;
 mod correlated_exists;
 mod cross_schema_foreign_keys;

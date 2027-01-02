@@ -83,8 +83,7 @@ const MAX_INLINED_EXPRESSIONS: usize = 10_000;
 pub(super) struct DatabaseScopeContext {
     /// The namespace the object belongs to.
     pub(super) namespace: NamespaceRef,
-    /// "trigger" or "view" (for error messages).
-    pub kind: &'static str,
+    pub(super) kind: ScopeKind,
     /// The object's own name (for error messages).
     pub(super) object_name: String,
 }
@@ -92,6 +91,23 @@ pub(super) struct DatabaseScopeContext {
 impl DatabaseScopeContext {
     fn restricts_db_references(&self) -> bool {
         self.namespace.database_id != crate::TEMP_DB_ID
+    }
+}
+
+/// The kind of the object whose body a [DatabaseScopeContext] compiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScopeKind {
+    Trigger,
+    View,
+}
+
+impl ScopeKind {
+    /// The name of the kind in error messages.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Trigger => "trigger",
+            Self::View => "view",
+        }
     }
 }
 
@@ -187,11 +203,16 @@ impl<'a> CatalogContext<'a> {
     /// needs, or None when no role needs it. As in PostgreSQL, a definition
     /// that is stored, such as the body of a view, needs none: it was checked
     /// when it was created, and PostgreSQL keeps the objects it names rather
-    /// than their names.
+    /// than their names. The body of a trigger that looks up its tables as a
+    /// statement does needs the USAGE of the role, because PostgreSQL runs a
+    /// trigger function with the privileges of the role that fires it.
     pub(super) fn lookup_usage_role(&self) -> Option<RoleId> {
-        self.usage_role
-            .get()
-            .filter(|_| self.database_scope.borrow().is_none())
+        self.usage_role.get().filter(|_| {
+            self.database_scope
+                .borrow()
+                .as_ref()
+                .is_none_or(|scope| self.looks_up_as_statement(scope))
+        })
     }
 
     /// Fails with `permission denied for schema` when the statement looks an
@@ -265,7 +286,7 @@ impl<'a> CatalogContext<'a> {
     fn with_database_scope<T>(
         &self,
         namespace: NamespaceRef,
-        kind: &'static str,
+        kind: ScopeKind,
         object_name: String,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
@@ -292,7 +313,7 @@ impl<'a> CatalogContext<'a> {
         view_name: String,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.with_database_scope(namespace, "view", view_name, f)
+        self.with_database_scope(namespace, ScopeKind::View, view_name, f)
     }
 
     /// The view whose query is being planned, innermost first, or None
@@ -300,7 +321,7 @@ impl<'a> CatalogContext<'a> {
     pub(super) fn enclosing_view(&self) -> Option<(NamespaceRef, String)> {
         let scope = self.database_scope.borrow();
         let scope = scope.as_ref()?;
-        (scope.kind == "view").then(|| (scope.namespace, scope.object_name.clone()))
+        (scope.kind == ScopeKind::View).then(|| (scope.namespace, scope.object_name.clone()))
     }
 
     pub(super) fn resolve_function(
@@ -546,7 +567,11 @@ impl<'a> CatalogContext<'a> {
         // by fixSelectCb at attach.c:495), so a TEMP view resolves names the
         // same way a top-level query does, sqlite_schema included.
         if let Some(ctx) = self.database_scope.borrow().as_ref() {
-            if ctx.restricts_db_references() {
+            // FIXME(pg-search-path): When the body of a trigger looks up its
+            // tables as a statement does, it takes the search path that the
+            // statement that fires the trigger has when it is prepared.
+            // PostgreSQL takes the search path when the trigger fires.
+            if ctx.restricts_db_references() && !self.looks_up_as_statement(ctx) {
                 // The virtual tables of main are found from the namespaces of
                 // main only: an attached database's view or trigger sees its
                 // own database, as SQLite's fixer binds it there.
@@ -587,6 +612,18 @@ impl<'a> CatalogContext<'a> {
             }
             other => self.root_virtual_table(table_name).or(other),
         }
+    }
+
+    /// Whether the body of the trigger or the view of `scope` looks up its
+    /// tables as a statement of the session does (see
+    /// NameFacts::trigger_body_looks_up_tables_as_statement).
+    fn looks_up_as_statement(&self, scope: &DatabaseScopeContext) -> bool {
+        scope.kind == ScopeKind::Trigger
+            && self
+                .dialect
+                .facts()
+                .names
+                .trigger_body_looks_up_tables_as_statement
     }
 
     /// The root namespace of the main database when it has a virtual table
@@ -772,7 +809,9 @@ impl<'a> CatalogContext<'a> {
                     .unwrap_or("main");
                 return Err(LimboError::ParseError(format!(
                     "{} {} cannot reference objects in database {}",
-                    ctx.kind, ctx.object_name, db_name
+                    ctx.kind.name(),
+                    ctx.object_name,
+                    db_name
                 )));
             }
         }

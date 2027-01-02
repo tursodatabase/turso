@@ -87,6 +87,15 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   plugin. The value is in `pg_query.proto` and in `protobuf.rs` too. To write
   `protobuf.rs` again from `pg_query.proto`, build `turso_pg_parser` with
   `protoc` installed and `REGENERATE_PROTOBUF=1`.
+- `libpg_query/pg_query.h`: `PgQueryError` has the fields `sqlerrcode` and
+  `hint`, the SQLSTATE and the HINT of the error. Each function of
+  libpg_query that makes a `PgQueryError` sets them: from the `ErrorData` of
+  PostgreSQL, or to `ERRCODE_INTERNAL_ERROR` and `NULL` for an error of
+  libpg_query itself. Each function that frees a `PgQueryError` frees the
+  hint too. The errors `Error::Parse` and `Error::Scan` of `error.rs` have
+  the SQLSTATE and the HINT, and `error_parts` in `error.rs` reads them.
+  Thus tursopg reports the SQLSTATE and the HINT of PostgreSQL for SQL that
+  the parser refuses.
 
 ## How to update the Rust files
 
@@ -105,6 +114,8 @@ copy, add the lint to the list on the module.
    sources that libpg_query needs into `src/postgres/`.
 4. Copy `src/`, `pg_query.h`, `pg_query_scan_tokens.h` and
    `protobuf/pg_query.proto` from the clone into `libpg_query/`.
+5. Add the fields `sqlerrcode` and `hint` of `PgQueryError` again, as the
+   list above tells.
 
 libpg_query does step 3 on macOS. On Linux, step 3 needs these changes:
 

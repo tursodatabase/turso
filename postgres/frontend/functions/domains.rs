@@ -103,7 +103,6 @@ pub(super) fn domain_check_input(
 #[cfg(test)]
 mod tests {
     use crate::typing::{Builtins, Catalog, TypeRow};
-    use turso_core::LimboError;
 
     use super::*;
     use crate::functions::call::Site;
@@ -111,6 +110,7 @@ mod tests {
     use crate::functions::oid_function_call;
     use crate::functions::session::{FixedCatalog, FixedSession};
     use crate::functions::tests::row_of;
+    use crate::functions::tests::Raised;
 
     /// A domain over int4 as CREATE DOMAIN makes it.
     fn domain(oid: Oid, name: &str, typnotnull: bool) -> TypeRow {
@@ -152,11 +152,8 @@ mod tests {
         oid_function_call(row_of("domain_in").oid, &Site::DIRECT, &session(), &args)
     }
 
-    fn error(result: Result<Value>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn error(result: Result<Value>) -> Raised {
+        result.unwrap_err().into()
     }
 
     // select '5'::nn, null::d; select array_in('{1,NULL}', 'nn'::regtype, -1);

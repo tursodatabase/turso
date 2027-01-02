@@ -30,16 +30,17 @@ mod cases;
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::{Oid, PgAggregate, PgProc, PG_AGGREGATE, PG_PROC};
 
 use super::{
     get_numeric, int64_div_fast_to_numeric, numeric_in_internal, numeric_out_internal,
     numeric_out_sci,
 };
+use crate::error::PgError;
 use crate::functions::arrayutils::tests::{refused_typmod_arrays, typmod_array};
 use crate::functions::hashfn::hash_bytes;
-use crate::functions::tests::{call, call_set, row_of};
+use crate::functions::tests::{call, call_set, row_of, Raised};
 use crate::functions::{datum, implementation, Call, FixedSession, Internal, Site};
 
 const BOOLOID: Oid = 16;
@@ -141,10 +142,7 @@ fn numerictypmodin_packs_the_precision_and_the_scale() {
     // Each number is the text of an integer, as `int4in` reads it.
     assert_eq!(typmod("7,0x2"), 458758);
 
-    let error_of = |array: Value| match typmodin(array).unwrap_err() {
-        LimboError::Dialect(error) => (error.code, error.message),
-        other => panic!("{other:?}"),
-    };
+    let error_of = |array: Value| Raised::from(typmodin(array).unwrap_err());
     let error = |text: &str| error_of(typmod_array(text));
     let precision = |precision: i32| {
         (
@@ -349,14 +347,14 @@ fn evaluate(symbol: &str, args: &str) -> String {
             format!("LONG {} {}", text.len(), hash_bytes(text.as_bytes()) as i32)
         }
         Ok(text) => text,
-        Err(LimboError::Dialect(error)) => {
+        Err(error) => {
+            let error = PgError::expect(&error);
             let mut text = format!("ERROR {} {}", error.code, error.message);
             if let Some(detail) = &error.detail {
                 write!(text, "\nDETAIL {detail}").unwrap();
             }
             text
         }
-        Err(other) => panic!("{other:?}"),
     }
 }
 

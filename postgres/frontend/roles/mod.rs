@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use turso_core::ast::{self, RoleOptions};
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema};
+use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
     CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
@@ -36,9 +36,9 @@ use turso_pg_parser::errcodes::{
 };
 
 use crate::auth_members::{emit_memberships_delete, Membership, Memberships};
-use crate::catalog::{pg_role_by_name, relation_name, PgRole};
+use crate::catalog::{class_name, pg_role_by_name, PgRole};
 use crate::catalog_writer::CatalogWriter;
-use crate::classes::class_catalog;
+use crate::classes::{class_catalog, ClassKind};
 use crate::depends::reported_lines;
 use crate::error::sqlstate_error;
 use crate::namespace::acl::schemas_naming_role;
@@ -497,11 +497,11 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
     // created in. Relations and policies take their oids from one counter.
     let mut dependents: Vec<(i64, String)> = Vec::new();
     for class in catalog.classes() {
-        if class.relkind == RelationKind::Index {
+        if class.relkind == ClassKind::Index {
             continue;
         }
-        let name = relation_name(connection, schema, class.relnamespace, &class.relname);
-        let kind = class.relkind.name();
+        let kind = class.relkind.name_for_role();
+        let name = class_name(connection, schema, class);
         if class.relowner == role {
             dependents.push((class.oid, format!("owner of {kind} {name}")));
         } else if class

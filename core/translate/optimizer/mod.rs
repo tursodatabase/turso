@@ -15,7 +15,9 @@ use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
-use crate::translate::plan::{default_join_order, BitSet, ColumnMask, MultiIndexBranchAccess};
+use crate::translate::plan::{
+    default_join_order, update_changes_key, BitSet, ColumnMask, MultiIndexBranchAccess,
+};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
@@ -24,9 +26,7 @@ use crate::{
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     namespace::NamespaceId,
     numeric::Numeric,
-    schema::{
-        BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table, ROWID_SENTINEL,
-    },
+    schema::{BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table},
     stats::STATS_TABLE,
     translate::{
         expr::{
@@ -2005,15 +2005,13 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
-            set_clause.column_index != ROWID_SENTINEL
-                && btree_table.columns()[set_clause.column_index].is_rowid_alias()
-        });
-        let direct_rowid_update = plan
-            .set_clauses
-            .iter()
-            .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        let updates_rowid = rowid_alias_used || direct_rowid_update;
+        let updates_rowid = update_changes_key(
+            btree_table.columns(),
+            plan.set_clauses
+                .iter()
+                .map(|set_clause| set_clause.column_index),
+            &plan.columns_modified_by_triggers,
+        );
 
         // REPLACE deletes the conflicting rows from the table and from all of its
         // indexes, also from the index that the scan iterates. The REPLACE can come

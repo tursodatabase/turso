@@ -52,8 +52,9 @@ impl TyperState {
     ) -> Result<Option<HashFunctions>> {
         let hashjoinable = match operator.0 {
             ARRAY_EQ_OP | RECORD_EQ_OP => {
-                // FIXME(pg-composite): the type cache cannot read a composite type's fields, so it
-                // refuses to hash it and the join compares each pair. Needs pg_attribute.
+                // FIXME(pg-composite): the type cache cannot read the fields of a composite type
+                // of a user, so it refuses to hash it and the join compares each pair. The fields
+                // are in `CatalogLookup::relation_attributes`, which `TypeLookup` lacks.
                 if self.holds_composite(left.0)? {
                     return Ok(None);
                 }
@@ -152,8 +153,9 @@ impl TyperState {
         key: TypeId,
         key_is_right: bool,
     ) -> Result<Option<KeyMember>> {
-        // FIXME(pg-composite): the type cache cannot read a composite type's fields, so no
-        // index has such a key and the statement scans. Needs pg_attribute.
+        // FIXME(pg-composite): the type cache cannot read the fields of a composite type of a
+        // user, so no index has such a key and the statement scans. The fields are in
+        // `CatalogLookup::relation_attributes`, which `TypeLookup` lacks.
         if self.holds_composite(key.0)? {
             return Ok(None);
         }
@@ -268,7 +270,8 @@ impl TyperState {
 
     /// Whether `type_id` is a composite type, a domain over one, or an array of these.
     // FIXME(pg-composite): the type cache reads only the built-in rows of pg_attribute, so it
-    // refuses a user's row type. A lookup of pg_attribute in TypeLookup replaces this test.
+    // refuses a user's row type. The fields of a composite type of a user are in
+    // `CatalogLookup::relation_attributes`, and a lookup of them in TypeLookup replaces this test.
     fn holds_composite(&self, type_id: Oid) -> Result<bool> {
         let elem_type = get_base_element_type(self, type_id)?;
         if oid_is_valid(elem_type) {

@@ -1596,6 +1596,19 @@ impl UpdateSetClause {
     }
 }
 
+/// Whether an UPDATE, or the DO UPDATE of an UPSERT, changes the key of its rows: it sets the
+/// rowid ([ROWID_SENTINEL]) or the rowid alias column in `set_columns`, or a BEFORE trigger can
+/// set the rowid alias column (`columns_modified_by_triggers`). `columns` are the columns of the
+/// table.
+pub(super) fn update_changes_key(
+    columns: &[Column],
+    set_columns: impl IntoIterator<Item = usize>,
+    columns_modified_by_triggers: &ColumnMask,
+) -> bool {
+    let is_key = |index: usize| index == ROWID_SENTINEL || columns[index].is_rowid_alias();
+    set_columns.into_iter().any(is_key) || columns_modified_by_triggers.iter().any(is_key)
+}
+
 /// The SELECT plan that is used for either a) an UPDATE whose SET values must be computed before
 /// the first write, as in UPDATE...FROM, or b) a normal UPDATE where the write set must be prematerialized;
 /// see [crate::translate::plan::DmlSafety].
