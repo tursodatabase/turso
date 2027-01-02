@@ -2145,3 +2145,56 @@ fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
         }
     }
 }
+
+/// An index entry returns the bytes of the version a snapshot can see, even when a
+/// newer version has other bytes that compare equal under the column collation.
+#[test]
+fn test_index_nocase_update_keeps_old_text_for_older_snapshot() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    let reader = db.connect();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE)")
+        .unwrap();
+    writer.execute("CREATE INDEX ts ON t(s)").unwrap();
+    writer.execute("INSERT INTO t VALUES (1, 'XyZ')").unwrap();
+
+    let query = "SELECT s FROM t INDEXED BY ts";
+    reader.execute("BEGIN").unwrap();
+    assert_eq!(get_rows(&reader, query)[0][0].to_string(), "XyZ");
+
+    writer
+        .execute("UPDATE t SET s = 'xYz' WHERE id = 1")
+        .unwrap();
+
+    assert_eq!(get_rows(&reader, query)[0][0].to_string(), "XyZ");
+    assert_eq!(get_rows(&writer, query)[0][0].to_string(), "xYz");
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(get_rows(&reader, query)[0][0].to_string(), "xYz");
+}
+
+/// A rolled back insert must not decide the bytes of a later equal key.
+#[test]
+fn test_index_integer_after_rolled_back_real_returns_integer_for_older_snapshot() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    let reader = db.connect();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    writer.execute("CREATE INDEX tv ON t(v)").unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer.execute("INSERT INTO t VALUES (1, 1.0)").unwrap();
+    writer.execute("ROLLBACK").unwrap();
+    writer.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+
+    let query = "SELECT typeof(v) FROM t INDEXED BY tv";
+    reader.execute("BEGIN").unwrap();
+    assert_eq!(get_rows(&reader, query)[0][0].to_string(), "integer");
+
+    writer.execute("UPDATE t SET v = 1.0 WHERE id = 1").unwrap();
+
+    assert_eq!(get_rows(&reader, query)[0][0].to_string(), "integer");
+    assert_eq!(get_rows(&writer, query)[0][0].to_string(), "real");
+    reader.execute("COMMIT").unwrap();
+}
