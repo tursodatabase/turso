@@ -2185,6 +2185,24 @@ fn mvcc_reset_after_vacuum_clears_checkpointed_empty_version_buckets() {
     }
 }
 
+/// The VACUUM image does not have a DELETE that is not checkpointed. If the reset dropped its
+/// version, the deleted row would come back.
+#[test]
+#[should_panic(expected = "MVCC VACUUM reset requires a checkpointed log")]
+fn mvcc_reset_after_vacuum_rejects_uncheckpointed_delete() {
+    let db = MvccTestDb::new();
+    db.conn
+        .execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let schema = reparse_physical_schema(&db.conn);
+    db.conn.execute("DELETE FROM t WHERE x = 1").unwrap();
+
+    db.mvcc_store
+        .reset_after_vacuum_for_testing(DatabaseHeader::default(), schema.as_ref());
+}
+
 /// Each statement opens its index cursors with a new IndexInfo. The keys of an index share
 /// one IndexInfo, so that the index does not keep a copy for each statement that wrote to it.
 #[test]
@@ -7434,6 +7452,22 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
         db.get_mv_store().is_none(),
         "abandonment guard must uninstall the un-bootstrapped store",
     );
+
+    // The file says MVCC, but the database works in WAL mode until the switch runs again.
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(get_rows(&conn, "SELECT id FROM t").len(), 2);
 }
 
 /// `step_build_log_record` chunks the commit's write_set into batches of

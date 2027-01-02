@@ -550,12 +550,15 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
 
 impl MvccTestDb {
     pub fn new() -> Self {
+        Self::new_with_opts(DatabaseOpts::new())
+    }
+
+    fn new_with_opts(opts: DatabaseOpts) -> Self {
         let io = Arc::new(MemoryIO::new());
         let db = Database::open(
             io,
             ":memory:",
-            crate::OpenOptions::new(Arc::new(DialectThatCannotParse))
-                .db_opts(DatabaseOpts::new().with_mvcc(true)),
+            crate::OpenOptions::new(Arc::new(DialectThatCannotParse)).db_opts(opts.with_mvcc(true)),
         )
         .unwrap();
         let conn = db
@@ -572,58 +575,70 @@ impl MvccTestDb {
 
 #[test]
 fn mvcc_active_read_tx_blocks_vacuum_gate() {
-    let db = MvccTestDb::new();
-    let pager = db.conn.pager.load().clone();
-    let tx_id = db.mvcc_store.begin_tx(pager).unwrap();
+    for passive in [false, true] {
+        let db = MvccTestDb::new_with_opts(
+            DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(passive),
+        );
+        let pager = db.conn.pager.load().clone();
+        let tx_id = db.mvcc_store.begin_tx(pager).unwrap();
 
-    assert!(matches!(
-        db.mvcc_store.try_begin_vacuum_gate(),
-        Err(LimboError::Busy)
-    ));
+        assert!(matches!(
+            db.mvcc_store.try_begin_vacuum_gate(),
+            Err(LimboError::Busy)
+        ));
 
-    db.mvcc_store.remove_tx(tx_id);
-    db.mvcc_store.try_begin_vacuum_gate().unwrap();
-    db.mvcc_store.release_vacuum_gate();
+        db.mvcc_store.remove_tx(tx_id);
+        db.mvcc_store.try_begin_vacuum_gate().unwrap();
+        db.mvcc_store.release_vacuum_gate();
+    }
 }
 
 #[test]
 fn mvcc_active_write_tx_blocks_vacuum_gate() {
-    let db = MvccTestDb::new();
-    let pager = db.conn.pager.load().clone();
-    let tx_id = db
-        .mvcc_store
-        .begin_exclusive_tx(pager.clone(), None, &db.conn, None)
-        .unwrap();
+    for passive in [false, true] {
+        let db = MvccTestDb::new_with_opts(
+            DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(passive),
+        );
+        let pager = db.conn.pager.load().clone();
+        let tx_id = db
+            .mvcc_store
+            .begin_exclusive_tx(pager.clone(), None, &db.conn, None)
+            .unwrap();
 
-    assert!(matches!(
-        db.mvcc_store.try_begin_vacuum_gate(),
-        Err(LimboError::Busy)
-    ));
+        assert!(matches!(
+            db.mvcc_store.try_begin_vacuum_gate(),
+            Err(LimboError::Busy)
+        ));
 
-    db.mvcc_store
-        .rollback_tx(tx_id, pager, &db.conn, crate::MAIN_DB_ID);
-    db.mvcc_store.try_begin_vacuum_gate().unwrap();
-    db.mvcc_store.release_vacuum_gate();
+        db.mvcc_store
+            .rollback_tx(tx_id, pager, &db.conn, crate::MAIN_DB_ID);
+        db.mvcc_store.try_begin_vacuum_gate().unwrap();
+        db.mvcc_store.release_vacuum_gate();
+    }
 }
 
 #[test]
 fn mvcc_vacuum_gate_blocks_new_read_and_write_tx() {
-    let db = MvccTestDb::new();
-    let pager = db.conn.pager.load().clone();
+    for passive in [false, true] {
+        let db = MvccTestDb::new_with_opts(
+            DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(passive),
+        );
+        let pager = db.conn.pager.load().clone();
 
-    db.mvcc_store.try_begin_vacuum_gate().unwrap();
+        db.mvcc_store.try_begin_vacuum_gate().unwrap();
 
-    assert!(matches!(
-        db.mvcc_store.begin_tx(pager.clone()),
-        Err(LimboError::Busy)
-    ));
-    assert!(matches!(
-        db.mvcc_store
-            .begin_exclusive_tx(pager, None, &db.conn, None),
-        Err(LimboError::Busy)
-    ));
+        assert!(matches!(
+            db.mvcc_store.begin_tx(pager.clone()),
+            Err(LimboError::Busy)
+        ));
+        assert!(matches!(
+            db.mvcc_store
+                .begin_exclusive_tx(pager, None, &db.conn, None),
+            Err(LimboError::Busy)
+        ));
 
-    db.mvcc_store.release_vacuum_gate();
+        db.mvcc_store.release_vacuum_gate();
+    }
 }
 
 #[test]

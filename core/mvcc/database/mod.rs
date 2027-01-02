@@ -28,7 +28,7 @@ use crate::storage::btree::CursorValidState;
 use crate::storage::pager::SavepointResult;
 use crate::storage::sqlite3_ondisk::{read_varint, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
-use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
+use crate::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU8};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
@@ -4721,6 +4721,17 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
+/// The operation that holds [`MvStore::checkpoint_gate`].
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum CheckpointGate {
+    Free,
+    /// A passive checkpoint. Transactions can begin.
+    Checkpoint,
+    /// VACUUM, or the switch from MVCC to WAL. No transaction can begin.
+    Vacuum,
+}
+
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -4802,7 +4813,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// write-out phase, cleared on completion/error. Commits racing `should_checkpoint()`
     /// contend on it; only one wins. Needed because the lock no longer guards the start
     /// of the checkpoint (it's acquired after the pager-write phase, not before).
-    checkpoint_in_progress: AtomicBool,
+    /// VACUUM also claims it, because it must not overlap a checkpoint. Holds a
+    /// [`CheckpointGate`].
+    checkpoint_gate: AtomicU8,
     pub checkpoint_dirty_table_keys: SkipMap<RowID, AtomicU64, BasicComparator, A>,
     pub checkpoint_dirty_index_keys: SkipMap<RowID, AtomicU64, BasicComparator, A>,
     checkpoint_full_scan_generation: AtomicU64,
@@ -4992,7 +5005,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
             checkpoint_publish_in_progress: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
-            checkpoint_in_progress: AtomicBool::new(false),
+            checkpoint_gate: AtomicU8::new(CheckpointGate::Free as u8),
             checkpoint_full_scan_generation: AtomicU64::new(1),
             checkpoint_full_scan_min_snapshot_ts: AtomicU64::new(0),
             durable_txid_max: AtomicU64::new(0),
@@ -5216,26 +5229,69 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         stale.len()
     }
 
-    /// Acquire MVCC's stop-the-world gate for VACUUM.
+    /// Acquire MVCC's stop-the-world gate for VACUUM, or for the end of the switch from MVCC
+    /// to WAL.
     ///
-    /// This is the same lock used by MVCC checkpointing. All MVCC transactions
-    /// hold it in read mode for their whole lifetime, so acquiring it in write
-    /// mode proves there are no active MVCC transactions and prevents new ones
-    /// from starting until VACUUM releases it.
+    /// While the caller holds the gate, no MVCC transaction is active, none can
+    /// start, and no checkpoint runs. Returns `Busy` if a transaction or a
+    /// checkpoint is active.
+    ///
+    /// The gate takes the same lock as MVCC checkpointing. Transactions hold
+    /// that lock in read mode for their whole lifetime, but not with the
+    /// passive checkpoint. For them, the gate reads `txs` and claims
+    /// `checkpoint_gate` under the clock lock, where each transaction begins.
     pub(crate) fn try_begin_vacuum_gate(&self) -> Result<()> {
         if !self.blocking_checkpoint_lock.write() {
             return Err(LimboError::Busy);
         }
+        let mut has_active_tx = false;
+        let mut claimed = false;
+        self.clock.get_timestamp(|_| {
+            has_active_tx = !self.txs.is_empty();
+            // A passive checkpoint does not hold the lock while it collects rows. It keeps the
+            // table ids it read before, and VACUUM changes them.
+            claimed = !has_active_tx && self.try_claim_checkpoint_gate(CheckpointGate::Vacuum);
+        });
         turso_assert!(
-            self.txs.is_empty(),
+            !has_active_tx || self.uses_passive_checkpoint(),
             "MVCC vacuum gate acquired while transactions are still active"
         );
+        if !claimed {
+            self.blocking_checkpoint_lock.unlock();
+            return Err(LimboError::Busy);
+        }
         Ok(())
     }
 
     /// Release the MVCC stop-the-world gate acquired by `try_begin_vacuum_gate`.
     pub(crate) fn release_vacuum_gate(&self) {
+        self.release_checkpoint_gate();
         self.blocking_checkpoint_lock.unlock();
+    }
+
+    /// Claims `checkpoint_gate` for `owner`. Returns false if another operation holds it.
+    fn try_claim_checkpoint_gate(&self, owner: CheckpointGate) -> bool {
+        self.checkpoint_gate
+            .compare_exchange(
+                CheckpointGate::Free as u8,
+                owner as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Releases `checkpoint_gate`. Only the operation that claimed it may call this.
+    fn release_checkpoint_gate(&self) {
+        self.checkpoint_gate
+            .store(CheckpointGate::Free as u8, Ordering::Release);
+    }
+
+    /// Whether VACUUM or the switch from MVCC to WAL holds the gate. A begin calls this under
+    /// the clock lock before it adds its transaction to `txs`, because the gate is claimed
+    /// under the same lock.
+    fn is_vacuum_running(&self) -> bool {
+        self.checkpoint_gate.load(Ordering::Acquire) == CheckpointGate::Vacuum as u8
     }
 
     /// Runs [`Self::reset_after_vacuum`] while holding the vacuum gate, as
@@ -5270,33 +5326,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.txs.is_empty(),
             "MVCC VACUUM reset requires no active transactions"
         );
-        // see the test `test_mvcc_plain_vacuum_active_write_tx_returns_busy`
-        self.drop_unused_row_versions();
-        let has_table_versions = self
-            .rows
-            .iter()
-            .any(|entry| !entry.value().read().is_empty());
+        // VACUUM copied the B-trees, so it would lose a commit that is only in the log. Do not
+        // check the row versions instead: some stay after every commit is checkpointed. Examples
+        // are versions that GC kept for a reader, a row that one transaction inserted and
+        // deleted, and the deletes of a sequence compaction, which the next checkpoint repeats.
         turso_assert!(
-            !has_table_versions,
-            "MVCC VACUUM reset requires checkpointed table versions to be cleared"
+            !self.has_uncheckpointed_log(),
+            "MVCC VACUUM reset requires a checkpointed log"
         );
-        let has_index_versions = self.index_rows.iter().any(|index_entry| {
-            index_entry
-                .value()
-                .iter()
-                .any(|entry| !entry.value().read().is_empty())
-        });
-        turso_assert!(
-            !has_index_versions,
-            "MVCC VACUUM reset requires checkpointed index versions to be cleared"
-        );
-        turso_assert!(
-            self.finalized_tx_states.is_empty(),
-            "MVCC VACUUM reset requires finalized transaction cache to be cleared"
-        );
-        // Drop empty buckets left by checkpoint GC: their table_ids reference
-        // pre-VACUUM root pages and can alias new objects after root-page
-        // reuse, corrupting `index_rows` lookups and SkipMap ordering.
+        self.live_version_count_approx.store(0, Ordering::Relaxed);
+        // Only row versions refer to finalized transactions.
+        self.finalized_tx_states.clear();
+        // The table_ids of these versions reference pre-VACUUM root pages and can
+        // alias new objects after root-page reuse, corrupting `index_rows` lookups
+        // and SkipMap ordering.
         self.rows.clear();
         self.index_rows.clear();
         self.checkpoint_dirty_table_keys.clear();
@@ -6708,7 +6751,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             pager.mvcc_refresh_if_db_changed();
             let read_mark = WalPos::from_pair(pager.wal_pos());
             let mut schema_stale = false;
+            let mut vacuum_running = false;
             let begin_ts = self.clock.get_timestamp(|ts| {
+                if self.is_vacuum_running() {
+                    vacuum_running = true;
+                    return;
+                }
                 let schema_generation = self.schema_generation();
                 if expected_schema_generation.is_some_and(|exp| exp != schema_generation) {
                     schema_stale = true;
@@ -6722,8 +6770,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
                 });
             });
-            if schema_stale {
+            if schema_stale || vacuum_running {
                 unlock_checkpoint_guard();
+                if vacuum_running {
+                    return Err(LimboError::Busy);
+                }
                 return Err(LimboError::SchemaUpdated);
             }
             if acquires_checkpoint_guard {
@@ -6934,7 +6985,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let read_mark = WalPos::from_pair(pager.wal_pos());
         let mut schema_stale = false;
         let mut schema_change_unpublished = false;
+        let mut vacuum_running = false;
         let begin_ts = self.clock.get_timestamp(|ts| {
+            if self.is_vacuum_running() {
+                vacuum_running = true;
+                return;
+            }
             // Capture header (cookie) + schema_generation INSIDE the clock so they are
             // consistent with the root map at insert time: a passive publish runs under this
             // same clock, so it cannot interleave between this capture and the insert.
@@ -6961,11 +7017,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
             });
         });
-        if schema_stale || schema_change_unpublished {
+        if schema_stale || schema_change_unpublished || vacuum_running {
             if !passive {
                 self.blocking_checkpoint_lock.unlock();
             }
-            if schema_change_unpublished {
+            if schema_change_unpublished || vacuum_running {
                 return Err(LimboError::Busy);
             }
             return Err(LimboError::SchemaUpdated);

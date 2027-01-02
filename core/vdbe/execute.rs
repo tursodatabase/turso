@@ -53,7 +53,7 @@ use crate::vdbe::insn::{
     AlterColumnData, ConstraintInfo, FkCounterKind, HaltError, HaltOutcome, InsertFlags, Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
-use crate::vdbe::vacuum::VacuumInPlaceOpContext;
+use crate::vdbe::vacuum::{MvccVacuumGuard, VacuumInPlaceOpContext};
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
     record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
@@ -18059,6 +18059,9 @@ pub enum OpJournalModeSubState {
     Start,
     /// Checkpointing WAL/MVCC before mode change
     Checkpoint,
+    /// Close the MV store that the switch to WAL discards, so that no transaction, checkpoint
+    /// or VACUUM uses it after the checkpoint.
+    CloseMvStore,
     /// Fsync the logical log that the MVCC checkpoint truncated. A database in WAL mode does
     /// not open while its logical log has frames, so the truncation must be durable before
     /// the header says WAL.
@@ -18073,6 +18076,25 @@ pub enum OpJournalModeSubState {
     BootstrapMvStore,
 }
 
+#[cfg(any(test, injected_yields))]
+#[derive(Debug, Clone, Copy)]
+pub enum JournalModeYieldPoint {
+    BeforeCloseMvStore,
+    BeforeUpdateHeader,
+}
+
+#[cfg(any(test, injected_yields))]
+impl crate::mvcc::yield_hooks::YieldPointMarker for JournalModeYieldPoint {
+    const POINT_COUNT: u8 = 2;
+
+    fn ordinal(self) -> u8 {
+        match self {
+            JournalModeYieldPoint::BeforeCloseMvStore => 0,
+            JournalModeYieldPoint::BeforeUpdateHeader => 1,
+        }
+    }
+}
+
 /// Holds the state for the journal mode change operation
 #[derive(Default)]
 pub struct OpJournalModeState {
@@ -18083,10 +18105,16 @@ pub struct OpJournalModeState {
     new_mode: Option<journal_mode::JournalMode>,
     /// Checkpoint state machine for MVCC mode
     checkpoint_sm: Option<StateMachine<Box<MvccCheckpointStateMachine>>>,
+    /// Keeps the MV store closed while the switch from MVCC to WAL finishes. If the statement
+    /// fails or is abandoned before it changes page 1, the drop opens the store again. After
+    /// that, the drop removes the store from the database.
+    mvcc_gate: Option<MvccVacuumGuard>,
     /// Bootstrap state machine when switching into MVCC mode
     bootstrap_state: BootstrapState,
     /// Page reference for writing header
     page_ref: Option<PageRef>,
+    /// Set from the change of page 1 in the page cache until `Finalize`.
+    changed_page1: Option<ChangedPage1Guard>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
     /// successful bootstrap. If the statement is reset/dropped while parked at a
@@ -18095,7 +18123,11 @@ pub struct OpJournalModeState {
 }
 
 impl OpJournalModeState {
-    pub(super) fn cleanup_checkpoint(&mut self) -> Result<()> {
+    /// Undoes a change of page 1 that did not finish, and the MVCC checkpoint. The rollback of the
+    /// statement needs this first: it asserts that a statement without a write transaction left
+    /// no dirty page.
+    pub(super) fn cleanup(&mut self) -> Result<()> {
+        self.changed_page1 = None;
         let Some(mut checkpoint_sm) = self.checkpoint_sm.take() else {
             return Ok(());
         };
@@ -18104,6 +18136,18 @@ impl OpJournalModeState {
             .cleanup_after_external_io_error(LimboError::InternalError(
                 "mvcc: abandoned journal-mode checkpoint".to_string(),
             ))
+    }
+}
+
+/// Clears the page cache when it is dropped. If the write of page 1 fails or is abandoned, the
+/// cache must not keep a journal mode that the file does not have.
+struct ChangedPage1Guard {
+    pager: Arc<Pager>,
+}
+
+impl Drop for ChangedPage1Guard {
+    fn drop(&mut self) {
+        self.pager.clear_page_cache(true);
     }
 }
 
@@ -18204,7 +18248,16 @@ fn op_journal_mode_inner(
                     .to_version()
                     .map_err(|val| LimboError::Corrupt(format!("Invalid read_version: {val}")))?;
 
-                let prev_mode = journal_mode::JournalMode::from(prev_mode_version);
+                let header_mode = journal_mode::JournalMode::from(prev_mode_version);
+                // A switch that failed or was abandoned can leave a file that says MVCC and a
+                // database without an MV store. Its commits go to the WAL, so its mode is WAL.
+                let prev_mode = if matches!(header_mode, journal_mode::JournalMode::Mvcc)
+                    && connection.mv_store_for_db(*db).is_none()
+                {
+                    journal_mode::JournalMode::Wal
+                } else {
+                    header_mode
+                };
                 state.active_op_state.journal_mode().prev_mode = Some(prev_mode);
 
                 // If no new mode specified, just return current mode
@@ -18227,8 +18280,8 @@ fn op_journal_mode_inner(
                     }
                 };
 
-                // If same mode, just return
-                if prev_mode == new_mode {
+                // If same mode, just return. If the file has another mode, write its header.
+                if prev_mode == new_mode && header_mode == new_mode {
                     let ret: &'static str = new_mode.into();
                     state.registers.set_text(*dest, Text::new(ret))?;
                     state.pc += 1;
@@ -18337,9 +18390,14 @@ fn op_journal_mode_inner(
                     return_if_io!(state, ckpt_sm.step(&()));
                     state.active_op_state.journal_mode().checkpoint_sm = None;
                     state.active_op_state.journal_mode().sub_state =
-                        OpJournalModeSubState::SyncLogicalLog;
+                        OpJournalModeSubState::CloseMvStore;
                 } else {
-                    // WAL checkpoint
+                    // WAL checkpoint. If it fails or is abandoned, the drop of the guard releases its
+                    // WAL locks.
+                    if state.explicit_checkpoint_guard.is_none() {
+                        state.explicit_checkpoint_guard =
+                            Some(connection.begin_explicit_checkpoint(pager.clone(), true)?);
+                    }
                     let checkpoint_result = pager.checkpoint(
                         CheckpointMode::Truncate {
                             upper_bound_inclusive: None,
@@ -18348,9 +18406,42 @@ fn op_journal_mode_inner(
                         false, // Don't clear cache yet, we'll do it in Finalize
                     );
                     return_if_io!(state, checkpoint_result);
+                    state.explicit_checkpoint_guard = None;
                     state.active_op_state.journal_mode().sub_state =
                         OpJournalModeSubState::UpdateHeader;
                 }
+            }
+
+            OpJournalModeSubState::CloseMvStore => {
+                #[cfg(any(test, injected_yields))]
+                if let Some(IOResult::IO(io)) =
+                    crate::mvcc::yield_hooks::maybe_inject_io_yield::<(), _>(
+                        connection.yield_injector().as_ref(),
+                        0,
+                        *db as u64,
+                        JournalModeYieldPoint::BeforeCloseMvStore,
+                    )
+                {
+                    return Ok(state.suspend_on_io(io));
+                }
+                // The checkpoint released its locks. Another connection could commit to a store
+                // that this switch drops, or run VACUUM, which moves the root pages that the
+                // write of page 1 below would restore.
+                let Some(mv_store) = connection.mv_store_for_db(*db) else {
+                    return Err(LimboError::Busy.into());
+                };
+                let gate = MvccVacuumGuard::acquire(connection.clone(), mv_store.clone())?;
+                // A commit that came before the gate is in the logical log, or in the WAL if a
+                // checkpoint moved it there. The switch would lose it.
+                let wal = pager.wal.as_ref().expect("an MVCC database has a WAL");
+                if mv_store.has_uncheckpointed_log() || wal.get_max_frame_in_wal() != 0 {
+                    return Err(LimboError::Busy.into());
+                }
+                // A VACUUM that came before the gate wrote a new page 1.
+                pager.mvcc_refresh_if_db_changed();
+                state.active_op_state.journal_mode().mvcc_gate = Some(gate);
+                state.active_op_state.journal_mode().sub_state =
+                    OpJournalModeSubState::SyncLogicalLog;
             }
 
             OpJournalModeSubState::SyncLogicalLog => {
@@ -18365,6 +18456,17 @@ fn op_journal_mode_inner(
             }
 
             OpJournalModeSubState::UpdateHeader => {
+                #[cfg(any(test, injected_yields))]
+                if let Some(IOResult::IO(io)) =
+                    crate::mvcc::yield_hooks::maybe_inject_io_yield::<(), _>(
+                        connection.yield_injector().as_ref(),
+                        0,
+                        *db as u64,
+                        JournalModeYieldPoint::BeforeUpdateHeader,
+                    )
+                {
+                    return Ok(state.suspend_on_io(io));
+                }
                 if pager.encryption_cipher() != CipherMode::None {
                     return_if_io!(state, pager.maybe_allocate_page1());
                 }
@@ -18385,7 +18487,17 @@ fn op_journal_mode_inner(
                     crate::storage::pager::HeaderRefMut::from_pager(pager)
                 );
 
+                // From here on, the file can say WAL, also if the write of page 1 fails or the
+                // statement is abandoned. A commit to the logical log would then be lost, but a
+                // commit to the WAL is safe with each of the two header versions.
+                if let Some(gate) = state.active_op_state.journal_mode().mvcc_gate.as_mut() {
+                    gate.discard_store();
+                }
+
                 // Update the header version
+                state.active_op_state.journal_mode().changed_page1 = Some(ChangedPage1Guard {
+                    pager: pager.clone(),
+                });
                 {
                     let header = header_ref.borrow_mut();
                     header.read_version = raw_version;
@@ -18419,7 +18531,7 @@ fn op_journal_mode_inner(
                     .expect("new_mode should be set");
 
                 // Clear page cache
-                pager.clear_page_cache(true);
+                drop(state.active_op_state.journal_mode().changed_page1.take());
 
                 // Setup new mode
                 if matches!(new_mode, journal_mode::JournalMode::Mvcc) {
@@ -18448,9 +18560,7 @@ fn op_journal_mode_inner(
                     continue;
                 }
 
-                if matches!(new_mode, journal_mode::JournalMode::Wal) {
-                    connection.db.mv_store.store(None);
-                }
+                // In the switch from MVCC to WAL, the drop of `mvcc_gate` removes the MV store.
 
                 // Return result
                 let ret: &'static str = new_mode.into();

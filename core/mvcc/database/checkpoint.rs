@@ -5,8 +5,8 @@ use crate::alloc::{
 use crate::dialect::catalog::StateRows;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    CheckpointGate, DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
+    RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::index_layouts::IndexLayouts;
@@ -245,6 +245,7 @@ pub enum CheckpointYieldPoint {
     BeforePagerCommit,
     BeforePublishWindow,
     BeforeCollectTableRows,
+    BeforePrepareCheckpoint,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -393,7 +394,7 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     snapshot_ts: u64,
     build_local_schema_sm: Option<StateMachine<BuildLocalSchemaViewStateMachine<Clock, A>>>,
     build_local_schema_began_read_tx: bool,
-    owns_checkpoint_in_progress: bool,
+    owns_checkpoint_gate: bool,
     /// Roots allocated this checkpoint; published with `visible_from = durable_txid_max_new`.
     staged_roots: Vec<MVTableId>,
     /// Positive roots materialized this pass whose schema version was already ended
@@ -821,43 +822,43 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 .current_root_page(&table_id)
                 .map(|rp| rp as i64)
         };
-        Ok(self
-            .connection
-            .with_schema(self.database_id, |schema| {
-                crate::without_allocation_faults!(
-                    // Checkpoint has already written table/index rows by the time sequence
-                    // compaction setup runs. An injected fault here can abort before the
-                    // checkpoint reaches its normal pager cleanup/retry path.
-                    // TODO: make sequence compaction setup resumable before re-enabling
-                    // fault injection for this collection.
-                    schema
-                        .all_sequences()
-                        .filter(|(_, seq)| !seq.cycle)
-                        .filter_map(|(namespace, seq)| {
-                            let backing_name =
-                                crate::translate::sequence::sequence_backing_table_name(
-                                    &mangle_name(namespace, &seq.name),
-                                );
-                            let bt = schema.get_btree_table(NamespaceId::ROOT, &backing_name)?;
-                            let backing_root = resolve_root(bt.root_page)?;
-                            // Resolve the MVCC table_id once per sequence so the
-                            // per-row purge in `ScanDelete` doesn't re-scan
-                            // `table_id_to_rootpage` on every deletion. Uses the
-                            // schema-side root (pre-resolve) because
-                            // `get_table_id_from_root_page` already understands
-                            // the negative uncheckpointed-sentinel encoding.
-                            let table_id = self.mvstore.get_table_id_from_root_page(bt.root_page);
-                            Some(SeqCompaction {
-                                backing_root,
-                                backing_num_cols: bt.columns().len(),
-                                table_id,
-                                increment_positive: seq.increment_by >= 0,
-                            })
-                        })
-                        .try_collect()
-                )
-            })
-            .expect(ALLOC_ERR_MSG))
+        // Use the shared schema, not the connection's cache, which can have the root pages from
+        // before a VACUUM. Another table can own them now, and its rows would be deleted. A
+        // commit publishes its schema before `snapshot_ts` can include it, so the shared schema
+        // does not have a sequence that this checkpoint destroyed.
+        let schema = self.connection.clone_shared_schema(self.database_id);
+        Ok(crate::without_allocation_faults!(
+            // Checkpoint has already written table/index rows by the time sequence
+            // compaction setup runs. An injected fault here can abort before the
+            // checkpoint reaches its normal pager cleanup/retry path.
+            // TODO: make sequence compaction setup resumable before re-enabling
+            // fault injection for this collection.
+            schema
+                .all_sequences()
+                .filter(|(_, seq)| !seq.cycle)
+                .filter_map(|(namespace, seq)| {
+                    let backing_name = crate::translate::sequence::sequence_backing_table_name(
+                        &mangle_name(namespace, &seq.name),
+                    );
+                    let bt = schema.get_btree_table(NamespaceId::ROOT, &backing_name)?;
+                    let backing_root = resolve_root(bt.root_page)?;
+                    // Resolve the MVCC table_id once per sequence so the
+                    // per-row purge in `ScanDelete` doesn't re-scan
+                    // `table_id_to_rootpage` on every deletion. Uses the
+                    // schema-side root (pre-resolve) because
+                    // `get_table_id_from_root_page` already understands
+                    // the negative uncheckpointed-sentinel encoding.
+                    let table_id = self.mvstore.get_table_id_from_root_page(bt.root_page);
+                    Some(SeqCompaction {
+                        backing_root,
+                        backing_num_cols: bt.columns().len(),
+                        table_id,
+                        increment_positive: seq.increment_by >= 0,
+                    })
+                })
+                .try_collect()
+        )
+        .expect(ALLOC_ERR_MSG))
     }
 
     fn refresh_checkpoint_bounds(&mut self) {
@@ -867,10 +868,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn refresh_schema_metadata(&mut self) {
+        // Use the shared schema, not the per-connection cache, which may be stale: the
+        // checkpoint writes into the pager of this database, so the schema must match it.
         let schema = self.connection.clone_shared_schema(self.database_id);
         self.index_roots = index_roots_by_id(schema.as_ref(), |root| {
             Some(self.mvstore.get_table_id_from_root_page(root))
         });
+        self.refresh_mvcc_meta_table(&schema);
+        self.index_schema = schema;
+    }
+
+    fn refresh_mvcc_meta_table(&mut self, schema: &Schema) {
         self.mvcc_meta_table = schema
             .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
             .map(|table| {
@@ -885,7 +893,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             });
         self.durable_mvcc_metadata =
             !self.database.is_in_memory_db() && self.mvcc_meta_table.is_some();
-        self.index_schema = schema;
     }
 
     pub fn new(
@@ -912,32 +919,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let checkpoint_lock = mvstore.blocking_checkpoint_lock.clone();
         let database = connection.get_source_database(database_id);
-        // Use the shared DB schema (not the per-connection cache, which may be
-        // stale) for the database whose pager we're checkpointing. Unlike WAL
-        // mode, MVCC checkpoint writes from the mv store back to the pager —
-        // so the schema must match the pager being checkpointed.
-        let schema = connection.clone_shared_schema(database_id);
-        let index_roots = if mvstore.uses_passive_checkpoint() {
-            HashMap::default()
-        } else {
-            index_roots_by_id(schema.as_ref(), |root| {
-                Some(mvstore.get_table_id_from_root_page(root))
-            })
-        };
-
-        let mvcc_meta_table = schema
-            .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
-            .map(|table| {
-                turso_assert!(
-                    table.root_page != 0,
-                    "mvcc meta table root_page must be non-zero"
-                );
-                (
-                    mvstore.get_table_id_from_root_page(table.root_page),
-                    table.columns().len(),
-                )
-            });
-        let durable_mvcc_metadata = !database.is_in_memory_db() && mvcc_meta_table.is_some();
+        let index_schema = connection.clone_shared_schema(database_id);
         let durable_tx_max = mvstore.durable_txid_max.load(Ordering::SeqCst);
         let durable_txid_max_old = NonZeroU64::new(durable_tx_max);
         #[cfg(any(test, injected_yields))]
@@ -967,14 +949,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             destroyed_tables: HashSet::default(),
             destroyed_indexes: HashSet::default(),
             index_write_set: crate::alloc::vec![],
-            index_roots,
-            index_schema: schema,
+            // Set when the checkpoint starts, from the schema at that time: VACUUM can
+            // change the table id of each table before the first step.
+            index_roots: HashMap::default(),
+            index_schema,
             checkpoint_result: None,
             update_transaction_state,
             sync_mode,
             mode,
-            mvcc_meta_table,
-            durable_mvcc_metadata,
+            // Set when the checkpoint starts, as `index_roots` is.
+            mvcc_meta_table: None,
+            durable_mvcc_metadata: false,
             staged_checkpoint_header: None,
             header_staged_for_commit: false,
             pager_commit_done: false,
@@ -997,7 +982,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             snapshot_ts: u64::MAX,
             build_local_schema_sm: None,
             build_local_schema_began_read_tx: false,
-            owns_checkpoint_in_progress: false,
+            owns_checkpoint_gate: false,
             staged_roots: crate::alloc::vec![],
             ended_created_roots: HashSet::default(),
             freed_root_pages: HashSet::default(),
@@ -1050,11 +1035,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             self.checkpoint_lock.unlock();
             self.lock_states.blocking_checkpoint_lock_held = false;
         }
-        if self.owns_checkpoint_in_progress {
-            self.mvstore
-                .checkpoint_in_progress
-                .store(false, Ordering::Release);
-            self.owns_checkpoint_in_progress = false;
+        if self.owns_checkpoint_gate {
+            self.mvstore.release_checkpoint_gate();
+            self.owns_checkpoint_gate = false;
         }
     }
 
@@ -2480,6 +2463,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn step_inner(&mut self, _context: &()) -> Result<TransitionResult<CheckpointResult>> {
         match &self.state {
             CheckpointState::PrepareCheckpoint => {
+                inject_transition_yield!(self, CheckpointYieldPoint::BeforePrepareCheckpoint);
                 let passive = self.mvstore.uses_passive_checkpoint();
                 if passive {
                     // The passive checkpoint acquires the blocking lock only after
@@ -2487,11 +2471,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // blocking (flag-off) path takes the lock up front and gets that
                     // invariant — plus Busy-on-contention — from the lock itself, so it
                     // does not use this gate.
-                    if self
+                    if !self
                         .mvstore
-                        .checkpoint_in_progress
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
+                        .try_claim_checkpoint_gate(CheckpointGate::Checkpoint)
                     {
                         // Another checkpoint is already running. Only the commit
                         // auto-checkpoint (PASSIVE, `update_transaction_state` false) does
@@ -2508,15 +2490,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         self.state = CheckpointState::Finalize;
                         return Ok(TransitionResult::Done(CheckpointResult::default()));
                     }
-                    self.owns_checkpoint_in_progress = true;
+                    self.owns_checkpoint_gate = true;
                 }
 
                 if passive {
                     self.snapshot_ts = self.mvstore.checkpoint_snapshot_ts();
                     self.full_scan_generation = self.mvstore.checkpoint_full_scan_generation();
                     // Checkpoint state machines can be created before they are run.
-                    // Resample after serializing so already-durable index deletes are not replayed.
+                    // Resample after serializing so already-durable index deletes are not replayed,
+                    // and so the metadata row goes into the meta table after a VACUUM moved it.
                     self.refresh_checkpoint_bounds();
+                    let schema = self.connection.clone_shared_schema(self.database_id);
+                    self.refresh_mvcc_meta_table(&schema);
                     self.state = CheckpointState::BuildLocalSchemaView;
                 } else {
                     self.state = CheckpointState::AcquireLock;
