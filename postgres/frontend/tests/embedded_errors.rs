@@ -1576,6 +1576,27 @@ fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
     }
 }
 
+/// A BEFORE INSERT trigger reads NULL in NEW for a key that the statement does not give, and
+/// the statement checks the key after the triggers. The expected text is PostgreSQL 18's.
+#[test]
+fn not_null_detail_shows_the_null_key_that_a_before_insert_trigger_read() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, b int)",
+        "CREATE FUNCTION copy_id() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.b := COALESCE(NEW.id, 0); RETURN NEW; END $$",
+        "CREATE TRIGGER t_copy BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_id()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "INSERT INTO t (b) VALUES (5)");
+    assert_eq!(e.sqlstate, "23502", "{e}");
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some("Failing row contains (null, 0).")
+    );
+}
+
 /// Values longer than 64 bytes are cut. Each expected text is PostgreSQL 18's.
 #[test]
 fn constraint_details_write_values_with_the_output_function_of_their_type() {
