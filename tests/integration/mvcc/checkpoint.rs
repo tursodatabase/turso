@@ -3091,6 +3091,8 @@ fn reader_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
 
+    let reader = db.connect();
+
     let checkpoint_injector =
         FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
     writer.set_yield_injector(Some(checkpoint_injector.clone()));
@@ -3105,7 +3107,6 @@ fn reader_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         "insert",
     );
 
-    let reader = db.connect();
     let read_mark_probe = FixedYieldInjector::new([TransactionYieldPoint::BeforeMvccBegin.point()]);
     reader.set_yield_injector(Some(read_mark_probe.clone()));
     let mut read = reader.prepare("SELECT v FROM t WHERE id = 1").unwrap();
@@ -3158,6 +3159,8 @@ fn integrity_check_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
 
+    let reader = db.connect();
+
     let checkpoint_injector =
         FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
     writer.set_yield_injector(Some(checkpoint_injector.clone()));
@@ -3170,7 +3173,6 @@ fn integrity_check_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         "drop-table checkpoint",
     );
 
-    let reader = db.connect();
     let read_mark_probe = FixedYieldInjector::new([TransactionYieldPoint::BeforeMvccBegin.point()]);
     reader.set_yield_injector(Some(read_mark_probe.clone()));
     let mut integrity_check = reader.prepare("PRAGMA integrity_check").unwrap();
@@ -3317,6 +3319,8 @@ fn savepoint_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
 
+    let reader = db.connect();
+
     let checkpoint_injector =
         FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
     writer.set_yield_injector(Some(checkpoint_injector.clone()));
@@ -3331,7 +3335,6 @@ fn savepoint_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         "insert",
     );
 
-    let reader = db.connect();
     let read_mark_probe = FixedYieldInjector::new([TransactionYieldPoint::BeforeMvccBegin.point()]);
     reader.set_yield_injector(Some(read_mark_probe.clone()));
     let mut savepoint = reader.prepare("SAVEPOINT s").unwrap();
@@ -6234,6 +6237,11 @@ fn attached_reader_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .unwrap();
     aux_mv_store.set_checkpoint_threshold(0);
 
+    let reader = db.connect();
+    reader
+        .execute(format!("ATTACH '{aux_path_str}' AS aux"))
+        .unwrap();
+
     let checkpoint_io = writer
         .get_pager_from_database_index(&aux_db_id)
         .unwrap()
@@ -6252,10 +6260,6 @@ fn attached_reader_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         "attached insert",
     );
 
-    let reader = db.connect();
-    reader
-        .execute(format!("ATTACH '{aux_path_str}' AS aux"))
-        .unwrap();
     let reader_aux_db_id = reader.get_database_id_by_name("aux").unwrap();
     let reader_aux_pager = reader
         .get_pager_from_database_index(&reader_aux_db_id)
