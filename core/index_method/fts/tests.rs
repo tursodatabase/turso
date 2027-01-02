@@ -125,6 +125,65 @@ fn indexed_text_is_not_duplicated_in_tantivy_document_store() {
     }
 }
 
+#[cfg(feature = "json")]
+#[test]
+fn add_json_value_decodes_jsonb_and_rejects_raw_blobs() {
+    let mut builder = Schema::builder();
+    let field = builder.add_json_field("properties", JsonObjectOptions::default());
+    let _schema = builder.build();
+    let cache = crate::json::JsonCacheCell::new();
+
+    let jsonb_object = crate::json::jsonb(
+        &Value::build_text(r#"{"person":"PERSON-1","budget":100}"#),
+        &cache,
+    )
+    .unwrap();
+    let mut doc = TantivyDocument::default();
+    add_json_value(
+        &mut doc,
+        field,
+        "properties",
+        &Register::Value(jsonb_object),
+    )
+    .unwrap();
+    assert_eq!(doc.len(), 1);
+
+    let jsonb_null = crate::json::jsonb(&Value::build_text("null"), &cache).unwrap();
+    let mut null_doc = TantivyDocument::default();
+    add_json_value(
+        &mut null_doc,
+        field,
+        "properties",
+        &Register::Value(jsonb_null),
+    )
+    .unwrap();
+    assert_eq!(null_doc.len(), 0);
+
+    let jsonb_array = crate::json::jsonb(&Value::build_text("[1,2]"), &cache).unwrap();
+    let err = add_json_value(
+        &mut TantivyDocument::default(),
+        field,
+        "properties",
+        &Register::Value(jsonb_array),
+    )
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("invalid JSON object in FTS column 'properties'"));
+
+    let raw_blob = crate::types::value_blob_from_slice(b"{}").unwrap();
+    let err = add_json_value(
+        &mut TantivyDocument::default(),
+        field,
+        "properties",
+        &Register::Value(Value::Blob(raw_blob)),
+    )
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("requires JSON text, JSONB blob, or NULL"));
+}
+
 fn estimate_cost(pattern_idx: i64, limit: Option<Expr>) -> IndexMethodCostEstimate {
     let attachment = FtsIndexAttachment::with_patterns(
         IndexMethodConfiguration {
