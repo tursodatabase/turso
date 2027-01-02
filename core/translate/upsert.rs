@@ -63,7 +63,7 @@ use crate::{
             OuterQueryReference, SubqueryOrigin, TableReferences,
         },
         subquery::{
-            bind_returning, emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
+            bind_returning, emit_subquery_between_writes, plan_clause_subqueries, BoundReturning,
         },
     },
     util::{exprs_are_equivalent_as_written, normalize_ident},
@@ -1669,7 +1669,7 @@ fn emit_do_update_subqueries(
 ) -> crate::Result<()> {
     for subquery in subqueries.iter_mut().filter(|s| s.origin == origin) {
         let plan = subquery.consume_plan(EvalAt::Loop(0));
-        emit_non_from_clause_subquery(
+        emit_subquery_between_writes(
             program,
             resolver,
             *plan,

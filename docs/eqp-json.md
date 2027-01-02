@@ -79,6 +79,7 @@ the exact display string. `op` adds the structured fields, discriminated by
 | `order_by` / `group_by`              | sorting stage                           | `method` (`sorter`/`temp_btree`)                                                                                                                     |
 | `compound` / `compound_arm`          | compound select and its arms            | `op` (`union_all`/`union`/`intersect`/`except`/`left_most`), `temp_btree`                                                                            |
 | `list_subquery` / `scalar_subquery`  | `IN (SELECT ...)` / scalar subquery     | `subquery_id`, `correlated`                                                                                                                          |
+| `in_search`                          | `IN (SELECT ...)` that searches a table | `table`, `alias?`, `index?` or `integer_primary_key`                                                                                                 |
 | `recursive_setup` / `recursive_step` | recursive CTE phases                    |                                                                                                                                                      |
 | `constant_row`                       | query with no FROM clause               |                                                                                                                                                      |
 

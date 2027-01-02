@@ -1,9 +1,9 @@
 //! SELECT statements that scan a table of 5,000 rows.
 //!
-//! Seven benchmarks test a condition for each row: a comparison in CASE, iif() or FILTER, an IN
-//! list on a column without an index, or LIKE with text that is not ASCII. One benchmark reads
-//! four columns of each row in MVCC mode. No other benchmark that CodSpeed runs measures these
-//! statements.
+//! Ten benchmarks test a condition for each row: a comparison in CASE, iif() or FILTER, an IN
+//! list or an IN subquery for a column without an index, or LIKE with text that is not ASCII. One
+//! benchmark reads four columns of each row in MVCC mode. No other benchmark that CodSpeed runs
+//! measures these statements.
 //!
 //! Each measurement executes one prepared statement on a database on `MemoryIO`. The setup is not
 //! measured.
@@ -66,6 +66,13 @@ fn in_list(bencher: Bencher, len: i64) {
     bench_scan(bencher, "WAL", &sql);
 }
 
+/// The 1,000 values are in an index, they are the rowids of a table, or they have no index.
+#[turso_macros::divan_bench_single_call(args = ["indexed", "id", "not_indexed"])]
+fn in_subquery(bencher: Bencher, column: &str) {
+    let sql = format!("SELECT count(*) FROM t WHERE b IN (SELECT {column} FROM s)");
+    bench_scan(bencher, "WAL", &sql);
+}
+
 #[turso_macros::divan_bench_single_call]
 fn like_text_that_is_not_ascii(bencher: Bencher) {
     bench_scan(
@@ -84,7 +91,8 @@ fn four_columns_mvcc(bencher: Bencher) {
     );
 }
 
-/// Measures `sql` on a new database in `journal_mode` with 5,000 rows in `t`.
+/// Measures `sql` on a new database in `journal_mode` with 5,000 rows in `t` and
+/// 1,000 rows in `s`.
 fn bench_scan(bencher: Bencher, journal_mode: &str, sql: &str) {
     let journal_mode = format!("PRAGMA journal_mode = {journal_mode}");
     let setup = [
@@ -92,6 +100,9 @@ fn bench_scan(bencher: Bencher, journal_mode: &str, sql: &str) {
         "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT)",
         "INSERT INTO t SELECT value, value % 100, (value * 7919) % 10007, 'wörld ñandú ' || value \
          FROM generate_series(1, 5000)",
+        "CREATE TABLE s(id INTEGER PRIMARY KEY, indexed INTEGER, not_indexed INTEGER)",
+        "CREATE INDEX s_indexed ON s(indexed)",
+        "INSERT INTO s SELECT value * 10, value * 10, value * 10 FROM generate_series(1, 1000)",
     ];
     let mut statement = prepare_on_new_database(setup, sql);
     bencher.bench_local(|| {

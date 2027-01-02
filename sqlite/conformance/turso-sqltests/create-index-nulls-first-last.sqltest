@@ -913,3 +913,28 @@ test max-of-all-null-column-on-nulls-last-index {
 }
 expect {
 }
+
+# `x IN (SELECT a FROM t)` searches the index for x, and also for a NULL.
+@setup single_data
+test in-subquery-searches-a-nulls-last-index {
+    CREATE INDEX idx ON t(a NULLS LAST);
+    SELECT 2 IN (SELECT a FROM t), 9 IN (SELECT a FROM t), 9 NOT IN (SELECT a FROM t), 0 NOT IN (SELECT a FROM t);
+    DELETE FROM t WHERE a IS NULL;
+    SELECT 2 IN (SELECT a FROM t), 9 IN (SELECT a FROM t), 9 NOT IN (SELECT a FROM t), 0 NOT IN (SELECT a FROM t);
+}
+expect {
+    1|||
+    1|0|1|1
+}
+
+@setup single_data
+test in-subquery-searches-a-desc-nulls-first-index {
+    CREATE INDEX idx ON t(a DESC NULLS FIRST, id);
+    SELECT 2 IN (SELECT a FROM t), 9 IN (SELECT a FROM t), 9 NOT IN (SELECT a FROM t), 0 NOT IN (SELECT a FROM t);
+    DELETE FROM t WHERE a IS NULL;
+    SELECT 2 IN (SELECT a FROM t), 9 IN (SELECT a FROM t), 9 NOT IN (SELECT a FROM t), 0 NOT IN (SELECT a FROM t);
+}
+expect {
+    1|||
+    1|0|1|1
+}

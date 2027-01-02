@@ -2379,6 +2379,14 @@ impl TableReferences {
         &self.joined_tables
     }
 
+    /// Whether the query scans one of its tables. Then it usually reads more rows than a query that
+    /// only searches.
+    pub(super) fn scans_a_table(&self) -> bool {
+        self.joined_tables
+            .iter()
+            .any(|table| matches!(table.op, Operation::Scan(_) | Operation::HashJoin(_)))
+    }
+
     /// Returns a mutable reference to the [JoinedTable]s in the query plan.
     pub(crate) const fn joined_tables_mut(&mut self) -> &mut Vec<JoinedTable> {
         &mut self.joined_tables
@@ -3556,6 +3564,34 @@ impl Operation {
             Operation::HashJoin(_) => None,
             // Multi-index scan uses multiple indexes; return None as there's no single index
             Operation::MultiIndexScan(_) => None,
+        }
+    }
+
+    /// Whether the operation searches the table one time for each row of the `IN` subquery with
+    /// this cursor.
+    pub(super) fn loops_over_in_rows(&self, in_cursor_id: CursorID) -> bool {
+        let is_source = |source: &InSeekSource| match source {
+            InSeekSource::Subquery { cursor_id } => *cursor_id == in_cursor_id,
+            InSeekSource::LiteralList { .. } => false,
+        };
+        let has_source = |seek_def: &SeekDef| {
+            seek_def
+                .in_key_component()
+                .is_some_and(|(_, source)| is_source(source))
+        };
+        match self {
+            Operation::Search(Search::InSeek { source, .. }) => is_source(source),
+            Operation::Search(Search::Seek { seek_def, .. }) => has_source(seek_def),
+            Operation::MultiIndexScan(scan) => {
+                scan.branches.iter().any(|branch| match &branch.access {
+                    MultiIndexBranchAccess::InSeek { source } => is_source(source),
+                    MultiIndexBranchAccess::Seek { seek_def } => has_source(seek_def),
+                })
+            }
+            Operation::Search(Search::RowidEq { .. })
+            | Operation::Scan(_)
+            | Operation::IndexMethodQuery(_)
+            | Operation::HashJoin(_) => false,
         }
     }
 

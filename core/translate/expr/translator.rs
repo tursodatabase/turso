@@ -388,215 +388,30 @@ fn translate_subquery_result_expr(
             (*cursor_id, tests),
             target_register,
         ),
-        SubqueryType::In {
-            cursor_id,
-            affinity_str,
-            tests,
-            scan: false,
-        } => {
-            // jump here when we can definitely skip the row (result = 0/false)
-            let label_skip_row = program.allocate_label();
-            // jump here when we can definitely include the row (result = 1/true)
-            let label_include_row = program.allocate_label();
-            // jump here when the result should be NULL (unknown)
-            let label_null_result = program.allocate_label();
-            // jump here when we need to make extra null-related checks
-            let label_null_rewind = program.allocate_label();
-            program.emit_insn(Insn::Integer {
-                value: 0,
-                dest: target_register,
-            });
-            // For NOT IN: empty ephemeral or no all-NULL row means TRUE (include)
-            // For IN: empty ephemeral or no all-NULL row means FALSE (skip)
-            let label_on_no_null = if *not_in {
-                label_include_row
-            } else {
-                label_skip_row
-            };
-
-            if !tests.is_empty() {
-                // A typed dialect does not compute the left side when the subquery has no row.
-                // Example: `1 / a IN (SELECT 1 WHERE false)` is false when `a` is 0.
-                program.emit_insn(Insn::Rewind {
-                    cursor_id: *cursor_id,
-                    pc_if_empty: label_on_no_null,
-                });
-            }
-            let lhs_columns = in_operand_columns(lhs.as_ref().unwrap())?;
-            let lhs_column_count = lhs_columns.len();
-            let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
-            for (i, lhs_column) in lhs_columns.iter().enumerate() {
-                translate_expr(
-                    program,
-                    referenced_tables,
-                    lhs_column,
-                    lhs_column_regs_start + i,
-                    resolver,
-                )?;
-            }
-            // The NULL checks come after every column is loaded, because the
-            // scan at label_null_rewind compares all of them.
-            for i in 0..lhs_column_count {
-                // If LHS is NULL, we need to check if ephemeral is empty first.
-                // - If empty: IN returns FALSE, NOT IN returns TRUE
-                // - If not empty: result is NULL (unknown)
-                // Jump to label_null_rewind which does Rewind and handles empty case.
-                //
-                // Always emit this check even for NOT NULL columns because NullRow
-                // (used in ungrouped aggregates when no rows match) overrides all
-                // column values to NULL regardless of the NOT NULL constraint.
-                program.emit_insn(Insn::IsNull {
-                    reg: lhs_column_regs_start + i,
-                    target_pc: label_null_rewind,
-                });
-            }
-
-            // Only emit Affinity instruction if there's meaningful affinity to apply
-            // (i.e., not all BLOB/NONE affinity)
-            if affinity_str
-                .chars()
-                .map(Affinity::from_char)
-                .any(|a| a != Affinity::Blob)
-            {
-                if let Ok(count) = std::num::NonZeroUsize::try_from(lhs_column_count) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: lhs_column_regs_start,
-                        count,
-                        affinities: CompactString::from(affinity_str.as_str()),
-                    });
-                }
-            }
-
-            if *not_in {
-                // NOT IN: skip row if value is found
-                program.emit_insn(Insn::Found {
-                    cursor_id: *cursor_id,
-                    target_pc: label_skip_row,
-                    record_reg: lhs_column_regs_start,
-                    num_regs: lhs_column_count,
-                });
-            } else {
-                // IN: if value found, include row; otherwise check for NULLs
-                program.emit_insn(Insn::NotFound {
-                    cursor_id: *cursor_id,
-                    target_pc: label_null_rewind,
-                    record_reg: lhs_column_regs_start,
-                    num_regs: lhs_column_count,
-                });
-                program.emit_insn(Insn::Goto {
-                    target_pc: label_include_row,
-                });
-            }
-
-            if lhs_column_count == 1 {
-                program.preassign_label_to_next_insn(label_null_rewind);
-                program.emit_insn(Insn::Rewind {
-                    cursor_id: *cursor_id,
-                    pc_if_empty: label_on_no_null,
-                });
-                program.emit_insn(Insn::IsNull {
-                    reg: lhs_column_regs_start,
-                    target_pc: label_null_result,
-                });
-                let first_value_reg = program.alloc_register();
-                program.emit_insn(Insn::Column {
-                    cursor_id: *cursor_id,
-                    column: 0,
-                    dest: first_value_reg,
-                    default: None,
-                });
-                program.emit_insn(Insn::IsNull {
-                    reg: first_value_reg,
-                    target_pc: label_null_result,
-                });
-                program.emit_insn(Insn::Goto {
-                    target_pc: label_on_no_null,
-                });
-            } else {
-                // Null checking loop: scan ephemeral for any all-NULL tuples.
-                // If found, result is NULL (unknown). If not found, result depends on IN vs NOT IN.
-                let label_null_checks_loop_start = program.allocate_label();
-                let label_null_checks_next = program.allocate_label();
-                program.preassign_label_to_next_insn(label_null_rewind);
-                program.emit_insn(Insn::Rewind {
-                    cursor_id: *cursor_id,
-                    pc_if_empty: label_on_no_null,
-                });
-                program.preassign_label_to_next_insn(label_null_checks_loop_start);
-                let column_check_reg = program.alloc_register();
-                for (i, affinity) in affinity_str.chars().map(Affinity::from_char).enumerate() {
-                    program.emit_insn(Insn::Column {
-                        cursor_id: *cursor_id,
-                        column: i,
-                        dest: column_check_reg,
-                        default: None,
-                    });
-                    // Ne with NULL operand does NOT jump (comparison is NULL/unknown).
-                    // Like SQLite, this compares with the collation of the left side alone.
-                    // A typed IN compares with the collation of the ephemeral index column. The
-                    // probe uses the same collation, so both find the same values equal.
-                    let collation = if tests.is_empty() {
-                        ExprContext::new(referenced_tables, resolver)
-                            .expr_collation(lhs_columns[i])?
-                    } else {
-                        let Some(crate::CursorType::BTreeIndex(index)) =
-                            program.get_cursor_type(*cursor_id)
-                        else {
-                            unreachable!("an IN subquery reads an ephemeral index");
-                        };
-                        index.columns[i].collation.clone()
-                    };
-                    program.emit_insn(Insn::Ne {
-                        lhs: lhs_column_regs_start + i,
-                        rhs: column_check_reg,
-                        target_pc: label_null_checks_next,
-                        flags: CmpInsFlags::default().with_affinity(affinity),
-                        collation,
-                    });
-                }
-                // All Ne comparisons fell through -> this row has all NULLs -> result is NULL
-                program.emit_insn(Insn::Goto {
-                    target_pc: label_null_result,
-                });
-                program.preassign_label_to_next_insn(label_null_checks_next);
-                program.emit_insn(Insn::Next {
-                    cursor_id: *cursor_id,
-                    pc_if_next: label_null_checks_loop_start,
-                    fullscan: false,
-                    is_index: false,
-                });
-                // Loop exhausted without finding all-NULL row
-                program.emit_insn(Insn::Goto {
-                    target_pc: label_on_no_null,
-                });
-            }
-            // Final result handling:
-            // label_include_row: result = 1 (TRUE)
-            // label_skip_row: result = 0 (FALSE)
-            // label_null_result: result = NULL (unknown)
-            let label_done = program.allocate_label();
-            program.preassign_label_to_next_insn(label_include_row);
-            program.emit_insn(Insn::Integer {
-                value: 1,
-                dest: target_register,
-            });
-            program.emit_insn(Insn::Goto {
-                target_pc: label_done,
-            });
-            program.preassign_label_to_next_insn(label_skip_row);
-            program.emit_insn(Insn::Integer {
-                value: 0,
-                dest: target_register,
-            });
-            program.emit_insn(Insn::Goto {
-                target_pc: label_done,
-            });
-            program.preassign_label_to_next_insn(label_null_result);
-            program.emit_insn(Insn::Null {
-                dest: target_register,
-                dest_end: None,
-            });
-            program.preassign_label_to_next_insn(label_done);
+        SubqueryType::In { scan: false, .. } => {
+            let [is_true, is_false, is_null, done] =
+                std::array::from_fn(|_| program.allocate_label());
+            translate_in_subquery(
+                program,
+                referenced_tables,
+                expr,
+                ConditionMetadata {
+                    jump_if_condition_is_true: false,
+                    jump_target_when_true: is_true,
+                    jump_target_when_false: is_false,
+                    jump_target_when_null: is_null,
+                },
+                resolver,
+            )?;
+            program.preassign_label_to_next_insn(is_true);
+            program.emit_int(1, target_register);
+            program.emit_insn(Insn::Goto { target_pc: done });
+            program.preassign_label_to_next_insn(is_false);
+            program.emit_int(0, target_register);
+            program.emit_insn(Insn::Goto { target_pc: done });
+            program.preassign_label_to_next_insn(is_null);
+            program.emit_null(target_register, None);
+            program.preassign_label_to_next_insn(done);
             Ok(target_register)
         }
         SubqueryType::RowValue {
@@ -2333,6 +2148,7 @@ fn translate_in_list_expr(
     )?;
 
     // condition true: set result to 1
+    program.preassign_label_to_next_insn(dest_if_true);
     program.emit_insn(Insn::Integer {
         value: 1,
         dest: tmp,

@@ -59,6 +59,7 @@ pub(crate) use body::LoopBodyEmitter;
 pub(super) use close::emit_null_rows;
 pub(crate) use close::CloseLoop;
 use close::{emit_autoindex, AutoIndexResult};
+pub(super) use in_seek::emit_in_values_index;
 use in_seek::{
     emit_in_seek_end, emit_in_seek_key, emit_in_seek_start, emit_in_values_loop_start,
     open_in_seek_source_cursor,

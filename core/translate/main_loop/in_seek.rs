@@ -139,92 +139,122 @@ pub(super) fn open_in_seek_source_cursor(
 ) -> Result<CursorID> {
     match source {
         InSeekSource::LiteralList { values, affinity } => {
-            let label_once_end = if values.iter().all(|value| value.is_constant(resolver)) {
-                let label_once_end = program.allocate_label();
-                program.emit_insn(Insn::Once {
-                    target_pc_when_reentered: label_once_end,
-                });
-                Some(label_once_end)
-            } else {
-                None
-            };
             let collation = index
                 .as_ref()
                 .and_then(|idx| idx.columns.get(key_pos))
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
-            let ephemeral_index = Arc::new(Index {
-                name: Ident::internal(String::new()),
-                table_name: String::new(),
-                root_page: 0,
-                columns: crate::alloc::try_vec![IndexColumn {
-                    name: String::new(),
-                    order: SortOrder::Asc,
-                    nulls_order: None,
-                    pos_in_table: 0,
-                    collation,
-                    explicit_collation: None,
-                    default: None,
-                    expr: None,
-                }]?,
-                unique: true,
-                ephemeral: true,
-                has_rowid: false,
-                where_clause: None,
-                prefilter: None,
-                index_method: None,
-                on_conflict: None,
-                constraint: None,
-                bound: None,
-            });
-            let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
-            program.emit_insn(Insn::OpenEphemeral {
-                cursor_id: eph_cursor,
-                is_table: false,
-            });
-            let val_reg = program.alloc_register();
-            let record_reg = program.alloc_register();
-            let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
-            // Each value takes at least three instructions: the value, MakeRecord
-            // and IdxInsert.
-            program.reserve_insns(values.len() * 3);
-            for value in values.iter() {
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(table_references),
-                    value,
-                    val_reg,
-                    resolver,
-                    NoConstantOptReason::InListEphemeral,
-                )?;
-                if index.is_some_and(|index| key_pos < index.columns.len()) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: val_reg,
-                        count: std::num::NonZeroUsize::MIN,
-                        affinities: affinity_str.clone(),
-                    });
-                }
-                program.emit_insn(Insn::MakeRecord {
-                    start_reg: to_u32(val_reg),
-                    count: 1,
-                    dest_reg: to_u32(record_reg),
-                    index_name: None,
-                    affinity_str: index.is_none().then(|| affinity_str.clone()),
-                });
-                program.emit_insn(Insn::IdxInsert {
-                    cursor_id: eph_cursor,
-                    record_reg,
-                    unpacked_start: Some(val_reg),
-                    unpacked_count: Some(1),
-                    flags: IdxInsertFlags::new().no_op_duplicate(),
-                });
-            }
-            if let Some(label_once_end) = label_once_end {
-                program.preassign_label_to_next_insn(label_once_end);
-            }
-            Ok(eph_cursor)
+            emit_in_values_index(
+                program,
+                Some(table_references),
+                values.iter(),
+                *affinity,
+                collation,
+                false,
+                resolver,
+            )
         }
         InSeekSource::Subquery { cursor_id } => Ok(*cursor_id),
     }
+}
+
+/// Writes the values of an IN list with `affinity` to a temporary index, and returns its cursor. The
+/// index has equal values one time. If all values are constant, the program writes them one time.
+///
+/// `is_tested` tells if the IN searches its left side in the index. Then all values must be constant,
+/// and this function also adds them to the Bloom filter of the test.
+pub(in crate::translate) fn emit_in_values_index<'e>(
+    program: &mut ProgramBuilder,
+    table_references: Option<&TableReferences>,
+    values: impl ExactSizeIterator<Item = &'e crate::ast::Expr> + Clone,
+    affinity: Affinity,
+    collation: CollationSeq,
+    is_tested: bool,
+    resolver: &Resolver<'_>,
+) -> Result<CursorID> {
+    let label_once_end = if values.clone().all(|value| value.is_constant(resolver)) {
+        let label_once_end = program.allocate_label();
+        program.emit_insn(Insn::Once {
+            target_pc_when_reentered: label_once_end,
+        });
+        Some(label_once_end)
+    } else {
+        turso_assert!(!is_tested, "a test needs the same values for each row");
+        None
+    };
+    let index = Arc::new(Index {
+        name: Ident::internal(String::new()),
+        table_name: String::new(),
+        root_page: 0,
+        columns: crate::alloc::try_vec![IndexColumn {
+            name: String::new(),
+            order: SortOrder::Asc,
+            nulls_order: None,
+            pos_in_table: 0,
+            collation,
+            explicit_collation: None,
+            default: None,
+            expr: None,
+        }]?,
+        unique: true,
+        ephemeral: true,
+        has_rowid: false,
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint: None,
+        bound: None,
+    });
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index));
+    if is_tested {
+        program.mark_in_rows_constant(cursor_id)?;
+    }
+    program.emit_insn(Insn::OpenEphemeral {
+        cursor_id,
+        is_table: false,
+    });
+    let has_filter = program.in_rows_have_bloom_filter(cursor_id);
+    let value_reg = program.alloc_register();
+    let record_reg = program.alloc_register();
+    let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
+    // Each value takes at least three instructions: the value, MakeRecord
+    // and IdxInsert.
+    program.reserve_insns(values.len() * (3 + usize::from(has_filter)));
+    for value in values {
+        translate_expr_no_constant_opt(
+            program,
+            table_references,
+            value,
+            value_reg,
+            resolver,
+            NoConstantOptReason::InListEphemeral,
+        )?;
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(value_reg),
+            count: 1,
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: Some(affinity_str.clone()),
+        });
+        program.emit_insn(Insn::IdxInsert {
+            cursor_id,
+            record_reg,
+            unpacked_start: Some(value_reg),
+            unpacked_count: Some(1),
+            flags: IdxInsertFlags::new().no_op_duplicate(),
+        });
+        if has_filter {
+            program.emit_insn(Insn::FilterAdd {
+                cursor_id,
+                key_reg: value_reg,
+                num_keys: 1,
+            });
+        }
+    }
+    if let Some(label_once_end) = label_once_end {
+        program.preassign_label_to_next_insn(label_once_end);
+    }
+    Ok(cursor_id)
 }
 
 /// Emit the end of the two-level loop for an `IN` search.

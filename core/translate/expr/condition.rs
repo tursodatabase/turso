@@ -1,4 +1,6 @@
 use super::*;
+use crate::translate::main_loop::emit_in_values_index;
+use compact_str::CompactString;
 
 /// Core implementation of IN expression logic that can be used in both conditional and expression contexts.
 /// This follows SQLite's approach where a single core function handles all InList cases.
@@ -15,10 +17,8 @@ use super::*;
 /// means that it cannot be determined if the LHS is contained in the RHS due
 /// to the presence of NULL values.
 ///
-/// Currently, we do a simple full-scan, yet it's not ideal when there are many rows
-/// on RHS. (Check sqlite's in-operator.md)
-///
-/// Algorithm:
+/// A long list of constants is written to a temporary index, see [in_list_uses_index]. For other
+/// lists, the algorithm is:
 /// 1. Set the null-flag to false
 /// 2. For each row in the RHS:
 ///     - Compare LHS and RHS
@@ -51,6 +51,16 @@ pub(super) fn translate_in_list(
     // dest if null should be in ConditionMetadata
     resolver: &Resolver,
 ) -> Result<()> {
+    if in_list_uses_index(program, referenced_tables, lhs, rhs, resolver) {
+        return translate_in_list_with_index(
+            program,
+            referenced_tables,
+            lhs,
+            rhs,
+            condition_metadata,
+            resolver,
+        );
+    }
     let lhs_arity = expr_vector_size(lhs)?;
     let lhs_reg = program.alloc_registers(lhs_arity);
     translate_row_value(
@@ -261,6 +271,385 @@ pub(super) fn translate_in_list(
     }
     // todo: deallocate check_null_reg
 
+    Ok(())
+}
+
+/// Whether the test `lhs IN (rhs)` searches a temporary index with the values of the list.
+fn in_list_uses_index(
+    program: &ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    rhs: &[Box<ast::Expr>],
+    resolver: &Resolver,
+) -> bool {
+    let Some(tables) = referenced_tables else {
+        return false;
+    };
+    // SQLite makes an index for three values or more. Here, the comparisons are faster for a short
+    // list, and for a few rows. A scan usually tests many rows. Then the index is not slower for 30
+    // values, also if each row matches. A search usually finds fewer rows. For 100 values, the index
+    // is faster if the program tests about 60 rows.
+    let min_values = if tables.scans_a_table() { 30 } else { 100 };
+    rhs.len() >= min_values
+        && !tables
+            .joined_tables()
+            .iter()
+            .all(|table| table.op.affects_max_1_row())
+        // The code of a schema condition runs for each row that a statement inserts. This is often
+        // one row.
+        && !program.constants_in_place()
+        && expr_vector_size(lhs).is_ok_and(|size| size == 1)
+        && rhs.iter().all(|value| value.is_constant(resolver))
+}
+
+/// Translates `lhs IN (rhs)` for a long list of constants. As in SQLite, the first test writes the
+/// list to a temporary index, and then each test is a search.
+fn translate_in_list_with_index(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    rhs: &[Box<ast::Expr>],
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let context = ExprContext::new(referenced_tables, resolver);
+    let affinity = match in_expr_affinity(lhs, &context) {
+        // As in SQLite, because REAL rounds a large integer of the list.
+        Affinity::Real => Affinity::Numeric,
+        affinity => affinity,
+    };
+    let cursor_id = emit_in_values_index(
+        program,
+        referenced_tables,
+        rhs.iter().map(|value| value.as_ref()),
+        affinity,
+        in_list_collation(lhs, rhs, &context)?,
+        true,
+        resolver,
+    )?;
+    emit_in_test(
+        program,
+        referenced_tables,
+        lhs,
+        false,
+        &InRows {
+            cursor_id,
+            affinities: affinity.aff_mask().encode_utf8(&mut [0; 4]),
+            tests: &[],
+            can_have_null: rhs.iter().any(|value| value.can_be_null()),
+        },
+        condition_metadata,
+        resolver,
+    )
+}
+
+/// The values on the right side of an IN, in a B-tree that the test searches.
+struct InRows<'e> {
+    /// The cursor of an index that starts with the values, or of a table that has them as its rowid.
+    cursor_id: CursorID,
+    /// The affinity of the comparison with each column.
+    affinities: &'e str,
+    /// The comparison of the typer with each column. Empty without a typer.
+    tests: &'e [ast::InSubqueryColumnTest],
+    /// Whether one of the values can be NULL.
+    can_have_null: bool,
+}
+
+/// Translates `lhs IN (SELECT ...)` or `lhs NOT IN (SELECT ...)` as jumps. The rows of the subquery
+/// are in an index, or they are the rowids of a table.
+#[inline(never)]
+pub(super) fn translate_in_subquery(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let ast::Expr::SubqueryResult {
+        lhs: Some(lhs),
+        not_in,
+        query_type:
+            SubqueryType::In {
+                cursor_id,
+                affinity_str,
+                tests,
+                scan: false,
+            },
+        subquery_id: _subquery_id,
+    } = expr
+    else {
+        unreachable!("the caller has an IN subquery that a search can test");
+    };
+    let rows = InRows {
+        cursor_id: *cursor_id,
+        affinities: affinity_str,
+        tests,
+        can_have_null: program.btree_table_from_cursor(*cursor_id).is_none(),
+    };
+    emit_in_test(
+        program,
+        referenced_tables,
+        lhs,
+        *not_in,
+        &rows,
+        condition_metadata,
+        resolver,
+    )
+}
+
+/// Tests as jumps if `lhs` is IN `rows`, or NOT IN `rows`.
+///
+/// As in SQLite's sqlite3ExprCodeIN(), the test is one search. The program looks for a NULL only if
+/// NULL and "not found" have different jump targets. In `WHERE a IN (SELECT ...)`, they have the same
+/// target.
+///
+/// The test does not use Rewind, because Rewind also clears the Bloom filter of the cursor.
+fn emit_in_test(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    not_in: bool,
+    rows: &InRows,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let cursor_id = rows.cursor_id;
+    let ConditionMetadata {
+        jump_if_condition_is_true,
+        jump_target_when_true: is_true,
+        jump_target_when_false: is_false,
+        jump_target_when_null: is_null,
+    } = condition_metadata;
+    let (found, not_found) = if not_in {
+        (is_false, is_true)
+    } else {
+        (is_true, is_false)
+    };
+
+    if !rows.tests.is_empty() {
+        // A typed dialect does not compute the left side when the subquery has no row.
+        // Example: `1 / a IN (SELECT 1 WHERE false)` is false when `a` is 0.
+        program.emit_insn(Insn::Last {
+            cursor_id,
+            pc_if_empty: not_found,
+        });
+    }
+    let lhs_columns = in_operand_columns(lhs)?;
+    let num_regs = lhs_columns.len();
+    let lhs_reg = program.alloc_registers(num_regs);
+    for (i, column) in lhs_columns.iter().enumerate() {
+        translate_expr(program, referenced_tables, column, lhs_reg + i, resolver)?;
+    }
+
+    // Where the program continues if no row is equal to the left side.
+    let is_missing = if is_null != not_found && (rows.can_have_null || num_regs > 1) {
+        program.allocate_label()
+    } else {
+        not_found
+    };
+    // These NULL tests are necessary for a NOT NULL column too, because NullRow makes each column
+    // of a table NULL.
+    if is_null != not_found && num_regs == 1 {
+        let search = program.allocate_label();
+        program.emit_insn(Insn::NotNull {
+            reg: lhs_reg,
+            target_pc: search,
+        });
+        // `NULL IN (SELECT ...)` is false when the subquery has no row.
+        program.emit_insn(Insn::Last {
+            cursor_id,
+            pc_if_empty: not_found,
+        });
+        program.emit_insn(Insn::Goto { target_pc: is_null });
+        program.preassign_label_to_next_insn(search);
+    } else {
+        for reg in lhs_reg..lhs_reg + num_regs {
+            program.emit_insn(Insn::IsNull {
+                reg,
+                target_pc: is_missing,
+            });
+        }
+    }
+
+    // After the search, a test that is true continues with the next instruction.
+    if program.btree_table_from_cursor(cursor_id).is_some() {
+        // SeekRowid also converts the left side for the comparison.
+        let no_rowid = if not_in {
+            program.allocate_label()
+        } else {
+            not_found
+        };
+        program.emit_insn(Insn::SeekRowid {
+            cursor_id,
+            src_reg: lhs_reg,
+            target_pc: no_rowid,
+        });
+        if not_in {
+            program.emit_insn(Insn::Goto { target_pc: found });
+            program.preassign_label_to_next_insn(no_rowid);
+        }
+    } else {
+        let converts_lhs = !rows
+            .affinities
+            .chars()
+            .zip(&lhs_columns)
+            .all(|(affinity, column)| {
+                Affinity::from_char(affinity).expr_needs_no_affinity_change(column)
+            });
+        if converts_lhs {
+            program.emit_insn(Insn::Affinity {
+                start_reg: lhs_reg,
+                count: std::num::NonZeroUsize::new(num_regs)
+                    .expect("the left side of an IN has a column"),
+                affinities: CompactString::from(rows.affinities),
+            });
+        }
+        if program.in_rows_have_bloom_filter(cursor_id) {
+            program.emit_insn(Insn::Filter {
+                cursor_id,
+                target_pc: is_missing,
+                key_reg: lhs_reg,
+                num_keys: num_regs,
+            });
+        }
+        if not_in || is_missing != not_found {
+            program.emit_insn(Insn::Found {
+                cursor_id,
+                target_pc: found,
+                record_reg: lhs_reg,
+                num_regs,
+            });
+        } else {
+            program.emit_insn(Insn::NotFound {
+                cursor_id,
+                target_pc: not_found,
+                record_reg: lhs_reg,
+                num_regs,
+            });
+        }
+        if is_missing != not_found {
+            program.preassign_label_to_next_insn(is_missing);
+            if num_regs == 1 {
+                emit_jump_if_in_row_is_null(program, cursor_id, is_null);
+            } else {
+                emit_jump_if_in_row_can_be_equal(
+                    program,
+                    referenced_tables,
+                    &lhs_columns,
+                    lhs_reg,
+                    rows,
+                    is_null,
+                    resolver,
+                )?;
+            }
+            if !not_in {
+                program.emit_insn(Insn::Goto {
+                    target_pc: not_found,
+                });
+                return Ok(());
+            }
+        }
+    }
+    if jump_if_condition_is_true {
+        program.emit_insn(Insn::Goto { target_pc: is_true });
+    }
+    Ok(())
+}
+
+/// Jumps to `is_null` if one of the values of an IN is NULL. The values have one column.
+fn emit_jump_if_in_row_is_null(
+    program: &mut ProgramBuilder,
+    cursor_id: CursorID,
+    is_null: BranchOffset,
+) {
+    let null_reg = program.alloc_register();
+    if !program.in_rows_are_constant(cursor_id) {
+        program.emit_null(null_reg, None);
+        program.emit_insn(Insn::Found {
+            cursor_id,
+            target_pc: is_null,
+            record_reg: null_reg,
+            num_regs: 1,
+        });
+        return;
+    }
+    // As in SQLite's sqlite3SetHasNullFlag(), the program looks for a NULL one time. The register
+    // stays NULL if there is one.
+    let is_known = program.allocate_label();
+    program.emit_insn(Insn::Once {
+        target_pc_when_reentered: is_known,
+    });
+    program.emit_null(null_reg, None);
+    program.emit_insn(Insn::Found {
+        cursor_id,
+        target_pc: is_known,
+        record_reg: null_reg,
+        num_regs: 1,
+    });
+    program.emit_int(0, null_reg);
+    program.preassign_label_to_next_insn(is_known);
+    program.emit_insn(Insn::IsNull {
+        reg: null_reg,
+        target_pc: is_null,
+    });
+}
+
+/// Jumps to `is_null` if one of `rows` is equal to the left side in each column that is not NULL on
+/// one of the sides. The rows have more than one column.
+fn emit_jump_if_in_row_can_be_equal(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs_columns: &[&ast::Expr],
+    lhs_reg: usize,
+    rows: &InRows,
+    is_null: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    let cursor_id = rows.cursor_id;
+    let [compare_row, next_row, no_more_rows] = std::array::from_fn(|_| program.allocate_label());
+    program.emit_insn(Insn::Last {
+        cursor_id,
+        pc_if_empty: no_more_rows,
+    });
+    program.preassign_label_to_next_insn(compare_row);
+    let column_reg = program.alloc_register();
+    for (i, (affinity, lhs)) in rows.affinities.chars().zip(lhs_columns).enumerate() {
+        program.emit_insn(Insn::Column {
+            cursor_id,
+            column: i,
+            dest: column_reg,
+            default: None,
+        });
+        // Like SQLite, this compares with the collation of the left side alone.
+        // A typed IN compares with the collation of the index column. The search uses the same
+        // collation, so both find the same values equal.
+        let collation = if rows.tests.is_empty() {
+            ExprContext::new(referenced_tables, resolver).expr_collation(lhs)?
+        } else {
+            let Some(crate::CursorType::BTreeIndex(index)) = program.get_cursor_type(cursor_id)
+            else {
+                unreachable!("a typed IN subquery writes its rows to an index");
+            };
+            index.columns[i].collation.clone()
+        };
+        // Ne does not jump if one of the values is NULL.
+        program.emit_insn(Insn::Ne {
+            lhs: lhs_reg + i,
+            rhs: column_reg,
+            target_pc: next_row,
+            flags: CmpInsFlags::default().with_affinity(Affinity::from_char(affinity)),
+            collation,
+        });
+    }
+    program.emit_insn(Insn::Goto { target_pc: is_null });
+    program.preassign_label_to_next_insn(next_row);
+    program.emit_insn(Insn::Prev {
+        cursor_id,
+        pc_if_prev: compare_row,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(no_more_rows);
     Ok(())
 }
 
@@ -801,7 +1190,14 @@ fn translate_leaf_condition_expr<'e>(
             SubqueryType::Exists { result_reg } => {
                 emit_cond_jump(program, condition_metadata, *result_reg);
             }
-            SubqueryType::In { .. } => {
+            SubqueryType::In { scan: false, .. } => translate_in_subquery(
+                program,
+                Some(referenced_tables),
+                expr,
+                condition_metadata,
+                resolver,
+            )?,
+            SubqueryType::In { scan: true, .. } => {
                 let result_reg = program.alloc_register();
                 translate_expr(program, Some(referenced_tables), expr, result_reg, resolver)?;
                 emit_cond_jump(program, condition_metadata, result_reg);

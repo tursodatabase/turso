@@ -28,7 +28,7 @@ use crate::{
             DeletePlan, EvalAt, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Operation,
             ResultSetColumn, Search, TableReferences,
         },
-        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
+        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_subquery_between_writes},
         trigger_exec::{fire_triggers, FiringEvent, FiringRow, FiringStatement},
     },
     vdbe::{
@@ -985,7 +985,7 @@ fn emit_delete_row_common(
                 let rerun_for_target_scan =
                     subquery.reads_table(table_reference.namespace, table_reference.table.name());
                 let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-                emit_non_from_clause_subquery(
+                emit_subquery_between_writes(
                     program,
                     &t_ctx.resolver,
                     *subquery_plan,

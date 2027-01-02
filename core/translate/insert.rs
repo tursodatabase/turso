@@ -44,10 +44,12 @@ use crate::{
         },
         planner::{names_row_id, ROWID_STRS},
         select::{bind_query, compile_query, BoundQuery},
-        stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
+        stmt_journal::{
+            any_effective_replace, any_index_or_ipk_has_replace, set_insert_stmt_journal_flags,
+        },
         subquery::{
             bind_returning, emit_non_from_clause_subqueries_for_eval_at,
-            emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
+            emit_subquery_between_writes, plan_clause_subqueries, BoundReturning,
         },
         trigger_exec::{
             fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
@@ -755,13 +757,14 @@ pub(super) fn compile_insert(
         )?);
     }
 
+    let has_upsert_do_update = upsert_actions
+        .iter()
+        .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }));
     if resolver
         .facts()
         .writes
         .upsert_rejects_row_written_by_same_statement
-        && upsert_actions
-            .iter()
-            .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
+        && has_upsert_do_update
     {
         let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(btree_table.clone()));
         program.emit_insn(Insn::OpenEphemeral {
@@ -775,17 +778,32 @@ pub(super) fn compile_insert(
         init_autoincrement(program, &mut ctx, resolver)?;
     }
 
-    let table_row_start_reg = init_source_emission(
-        program,
-        &table,
-        connection,
-        &mut ctx,
-        resolver,
-        source,
-        &columns,
-        &table_references,
-        namespace,
-    )?;
+    // The SELECT of an INSERT runs between the writes of its rows, except if it reads the target table
+    // (see [init_source_emission]). The writes can also change other tables: DO UPDATE has triggers and
+    // foreign key actions, REPLACE has foreign key actions, and change data capture has its own table.
+    let changes_other_tables = has_upsert_do_update
+        || ctx.cdc_table.is_some()
+        || has_fks
+            && any_effective_replace(
+                on_conflict.is_some(),
+                ctx.on_conflict,
+                btree_table.rowid_alias_conflict_clause,
+                ctx.idx_cursors.iter().map(|(index, _)| index.on_conflict),
+            );
+    let table_row_start_reg =
+        program.with_runs_again_after_write(changes_other_tables, |program| {
+            init_source_emission(
+                program,
+                &table,
+                connection,
+                &mut ctx,
+                resolver,
+                source,
+                &columns,
+                &table_references,
+                namespace,
+            )
+        })?;
     let has_upsert = !upsert_actions.is_empty();
 
     // Set up the program to return result columns if RETURNING is specified
@@ -1281,9 +1299,6 @@ pub(super) fn compile_insert(
         });
         let has_unique = !constraints.constraints_to_check.is_empty();
         let has_triggers = has_before_triggers || has_after_triggers;
-        let has_upsert_do_update = upsert_actions
-            .iter()
-            .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }));
         let has_returning = !result_columns.is_empty();
         set_insert_stmt_journal_flags(
             program,
@@ -1425,7 +1440,7 @@ fn emit_returning_subqueries(
             let rerun_for_target_scan =
                 subquery.reads_table(target_table.namespace, target_table.table.name());
             let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-            emit_non_from_clause_subquery(
+            emit_subquery_between_writes(
                 program,
                 resolver,
                 *subquery_plan,

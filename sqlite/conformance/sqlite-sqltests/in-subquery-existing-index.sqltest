@@ -1,0 +1,537 @@
+@database :memory:
+
+# `x IN (SELECT column FROM table)` searches an index of the table, or the rowids of the table, if
+# they have all rows of the subquery. The result is the same as with a copy of the rows.
+#
+# Most queries here have the condition `id > 0`. In MVCC mode, a query that scans a table copies the
+# rows of the subquery. With this condition, the query searches the table.
+
+setup tables {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, x TEXT, z);
+    INSERT INTO t VALUES
+        (1, 1, '1', 1.0),
+        (2, 2, 'b', '2'),
+        (3, 3, 'C', 3),
+        (4, NULL, NULL, NULL),
+        (5, 8, 'c ', x'31');
+    CREATE TABLE s(id INTEGER PRIMARY KEY, i INTEGER, x TEXT, z, n INTEGER NOT NULL);
+    INSERT INTO s VALUES
+        (1, 3, 'b', 1, 1),
+        (2, 1, 'c', '2', 1),
+        (3, 1, '1', x'31', 3),
+        (7, 9, 'B', 3.0, 8);
+}
+
+setup index-i {
+    CREATE INDEX s_i ON s(i);
+}
+
+setup index-i-desc {
+    CREATE INDEX s_i ON s(i DESC, x);
+}
+
+setup index-x {
+    CREATE INDEX s_x ON s(x);
+}
+
+setup null-in-s {
+    INSERT INTO s VALUES (10, NULL, NULL, NULL, 10), (11, NULL, NULL, NULL, 11);
+}
+
+@setup tables
+@setup index-i
+test in-searches-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE id > 0 AND i IN (SELECT i FROM s);
+}
+expect pattern {
+    ^(?s:.*)USING INDEX s_i FOR IN-OPERATOR(?s:.*)$
+}
+
+@setup tables
+@setup index-i
+test in-index-values {
+    SELECT id, i IN (SELECT i FROM s), i NOT IN (SELECT i FROM s) FROM t WHERE id > 0 ORDER BY id;
+    SELECT 'in', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s) ORDER BY id;
+    SELECT 'not in', id FROM t WHERE id > 0 AND i NOT IN (SELECT i FROM s) ORDER BY id;
+}
+expect {
+    1|1|0
+    2|0|1
+    3|1|0
+    4||
+    5|0|1
+    in|1
+    in|3
+    not in|2
+    not in|5
+}
+
+@setup tables
+@setup null-in-s
+@setup index-i
+test in-index-with-null {
+    SELECT id, i IN (SELECT i FROM s), i NOT IN (SELECT i FROM s) FROM t WHERE id > 0 ORDER BY id;
+    SELECT 'in', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s) ORDER BY id;
+    SELECT 'not in', id FROM t WHERE id > 0 AND i NOT IN (SELECT i FROM s) ORDER BY id;
+}
+expect {
+    1|1|0
+    2||
+    3|1|0
+    4||
+    5||
+    in|1
+    in|3
+}
+
+# In a descending index, a NULL is the last entry.
+@setup tables
+@setup null-in-s
+@setup index-i-desc
+@skip-if sqlite "bug in SQLite 3.50: NOT IN does not find a NULL at the end of a descending index; fixed by 3.55"
+test in-descending-index-with-null {
+    SELECT id, i IN (SELECT i FROM s), i NOT IN (SELECT i FROM s) FROM t WHERE id > 0 ORDER BY id;
+    SELECT 'not in', id FROM t WHERE id > 0 AND i NOT IN (SELECT i FROM s) ORDER BY id;
+}
+expect {
+    1|1|0
+    2||
+    3|1|0
+    4||
+    5||
+}
+
+@setup tables
+@setup index-i-desc
+test in-descending-index-without-null {
+    SELECT id, i IN (SELECT i FROM s), i NOT IN (SELECT i FROM s) FROM t WHERE id > 0 ORDER BY id;
+}
+expect {
+    1|1|0
+    2|0|1
+    3|1|0
+    4||
+    5|0|1
+}
+
+# NULL is not in a table without rows, and also not "unknown".
+@setup tables
+@setup index-i
+test in-index-of-empty-table {
+    DELETE FROM s;
+    SELECT id, i IN (SELECT i FROM s), i NOT IN (SELECT i FROM s), i NOT IN (SELECT id FROM s) FROM t WHERE id > 0 ORDER BY id;
+}
+expect {
+    1|0|1|1
+    2|0|1|1
+    3|0|1|1
+    4|0|1|1
+    5|0|1|1
+}
+
+@setup tables
+test in-searches-the-rowid {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE i NOT IN (SELECT id FROM s);
+}
+expect pattern {
+    ^(?s:.*)USING ROWID SEARCH ON TABLE s FOR IN-OPERATOR(?s:.*)$
+}
+
+@setup tables
+test in-rowid-values {
+    SELECT id, i IN (SELECT id FROM s), i NOT IN (SELECT rowid FROM s), x IN (SELECT id FROM s), z IN (SELECT id FROM s) FROM t ORDER BY id;
+    SELECT 'in', id FROM t WHERE i IN (SELECT id FROM s) ORDER BY id;
+    SELECT 'not in', id FROM t WHERE i NOT IN (SELECT id FROM s) ORDER BY id;
+}
+expect {
+    1|1|0|1|1
+    2|1|0|0|1
+    3|1|0|0|1
+    4||||
+    5|0|1|0|0
+    in|1
+    in|2
+    in|3
+    not in|5
+}
+
+test in-rowid-other-types {
+    CREATE TABLE r(id INTEGER PRIMARY KEY);
+    INSERT INTO r VALUES (-9223372036854775808), (5), (9007199254740993), (9223372036854775807);
+    CREATE TABLE v(n INTEGER PRIMARY KEY, x);
+    INSERT INTO v(x) VALUES (5), (5.0), (5.5), ('5'), (' 5.0 '), ('5x'), (x'35'), (9007199254740992.0),
+        (9223372036854775807.0), (1e300);
+    SELECT n, x IN (SELECT id FROM r) FROM v;
+}
+expect {
+    1|1
+    2|1
+    3|0
+    4|1
+    5|1
+    6|0
+    7|0
+    8|0
+    9|0
+    10|0
+}
+
+# The new database has no pages, so the root page of the schema table does not exist.
+test in-rowid-of-the-schema-table-of-an-empty-database {
+    SELECT 100 IN (SELECT rowid FROM sqlite_schema), 100 NOT IN (SELECT rowid FROM sqlite_schema);
+    SELECT 100 IN (SELECT rowid FROM sqlite_temp_schema), 100 NOT IN (SELECT rowid FROM sqlite_temp_schema);
+}
+expect {
+    0|1
+    0|1
+}
+
+# The comparison converts the texts of `s` to numbers. The index has the texts.
+@setup tables
+@setup index-x
+test in-index-with-other-affinity {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE i IN (SELECT x FROM s);
+}
+expect pattern {
+    ^(?s:.*)LIST SUBQUERY(?s:.*)$
+}
+
+@setup tables
+@setup index-x
+@setup index-i
+test in-index-with-other-affinity-values {
+    SELECT 'number in texts', id FROM t WHERE id > 0 AND i IN (SELECT x FROM s) ORDER BY id;
+    SELECT 'text in numbers', id FROM t WHERE id > 0 AND x IN (SELECT i FROM s) ORDER BY id;
+    SELECT 'no affinity in texts', id FROM t WHERE id > 0 AND z IN (SELECT x FROM s) ORDER BY id;
+    SELECT 'no affinity in numbers', id FROM t WHERE id > 0 AND z IN (SELECT i FROM s) ORDER BY id;
+}
+expect {
+    number in texts|1
+    text in numbers|1
+    no affinity in numbers|1
+    no affinity in numbers|3
+}
+
+@setup tables
+@setup index-x
+test in-index-with-other-collation {
+    SELECT 'binary', id FROM t WHERE id > 0 AND x IN (SELECT x FROM s) ORDER BY id;
+    SELECT 'nocase', id FROM t WHERE id > 0 AND x COLLATE NOCASE IN (SELECT x FROM s) ORDER BY id;
+    CREATE INDEX s_x_nocase ON s(x COLLATE NOCASE);
+    CREATE INDEX s_x_rtrim ON s(x COLLATE RTRIM);
+    SELECT 'binary', id FROM t WHERE id > 0 AND x IN (SELECT x FROM s) ORDER BY id;
+    SELECT 'nocase', id FROM t WHERE id > 0 AND x COLLATE NOCASE IN (SELECT x FROM s) ORDER BY id;
+    SELECT 'rtrim', id FROM t WHERE id > 0 AND x COLLATE RTRIM IN (SELECT x FROM s) ORDER BY id;
+}
+expect {
+    binary|1
+    binary|2
+    nocase|1
+    nocase|2
+    nocase|3
+    binary|1
+    binary|2
+    nocase|1
+    nocase|2
+    nocase|3
+    rtrim|1
+    rtrim|2
+    rtrim|5
+}
+
+# A partial index and an index on an expression do not have the rows of the subquery.
+@setup tables
+test in-index-without-all-rows {
+    CREATE INDEX s_partial ON s(i) WHERE i > 1;
+    CREATE INDEX s_expr ON s(i + 1);
+    CREATE INDEX s_second ON s(x, i);
+    SELECT id FROM t WHERE id > 0 AND i IN (SELECT i FROM s) ORDER BY id;
+}
+expect {
+    1
+    3
+}
+
+# These subqueries do not return the rows of the index.
+@setup tables
+@setup index-i
+test in-index-and-other-clauses {
+    SELECT 'where', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s WHERE i > 1) ORDER BY id;
+    SELECT 'limit', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s ORDER BY i LIMIT 2) ORDER BY id;
+    SELECT 'offset', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s ORDER BY i LIMIT -1 OFFSET 2) ORDER BY id;
+    SELECT 'max', id FROM t WHERE id > 0 AND i IN (SELECT max(i) - 6 FROM s) ORDER BY id;
+    SELECT 'group', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s GROUP BY i HAVING count(*) > 1) ORDER BY id;
+    SELECT 'union', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s UNION ALL SELECT id FROM s) ORDER BY id;
+    SELECT 'expression', id FROM t WHERE id > 0 AND i IN (SELECT i + 1 FROM s) ORDER BY id;
+    SELECT 'join', id FROM t WHERE id > 0 AND i IN (SELECT s.i FROM s JOIN t ON t.id = s.id) ORDER BY id;
+    SELECT 'correlated', id FROM t WHERE id > 0 AND i IN (SELECT i FROM s WHERE s.id = t.id) ORDER BY id;
+    SELECT 'distinct', id FROM t WHERE id > 0 AND i IN (SELECT DISTINCT i FROM s ORDER BY x) ORDER BY id;
+}
+expect {
+    where|3
+    limit|1
+    offset|3
+    max|3
+    group|1
+    union|1
+    union|2
+    union|3
+    expression|2
+    join|1
+    join|3
+    distinct|1
+    distinct|3
+}
+
+# DISTINCT compares with the collation of the column, so it removes 'a' or 'A'. The test compares with
+# BINARY, so it finds only the other one. SQLite 3.55 ignores DISTINCT here.
+test in-index-and-distinct-with-other-collation {
+    CREATE TABLE d(b TEXT COLLATE NOCASE);
+    CREATE INDEX d_b ON d(b COLLATE BINARY);
+    INSERT INTO d VALUES ('a'), ('A');
+    SELECT ('a' COLLATE BINARY IN (SELECT DISTINCT b FROM d)) + ('A' COLLATE BINARY IN (SELECT DISTINCT b FROM d));
+    SELECT ('a' COLLATE BINARY IN (SELECT b FROM d)) + ('A' COLLATE BINARY IN (SELECT b FROM d));
+}
+expect {
+    1
+    2
+}
+
+@setup tables
+@setup null-in-s
+test in-index-row-values {
+    CREATE INDEX s_ix ON s(i, x);
+    SELECT id, (i, x) IN (SELECT i, x FROM s), (i, x) NOT IN (SELECT i, x FROM s) FROM t WHERE id > 0 ORDER BY id;
+    DELETE FROM s WHERE i IS NULL;
+    SELECT id, (i, x) IN (SELECT i, x FROM s), (i, x) NOT IN (SELECT i, x FROM s) FROM t WHERE id > 0 ORDER BY id;
+    SELECT 'where', id FROM t WHERE id > 0 AND (i, x) IN (SELECT i, x FROM s);
+}
+expect {
+    1|1|0
+    2||
+    3||
+    4||
+    5||
+    1|1|0
+    2|0|1
+    3|0|1
+    4||
+    5|0|1
+    where|1
+}
+
+# The index has the columns in another order than the subquery.
+@setup tables
+@skip-if sqlite "bug in SQLite 3.50: the search does not find (x, i) in an index on (i, x); fixed by 3.55"
+test in-index-with-other-order-of-columns {
+    CREATE INDEX s_ix ON s(i, x);
+    SELECT id, (x, i) IN (SELECT x, i FROM s), (x, i) NOT IN (SELECT x, i FROM s) FROM t ORDER BY id;
+}
+expect {
+    1|1|0
+    2|0|1
+    3|0|1
+    4||
+    5|0|1
+}
+
+# The rows of `s` have the value 1 two times. The search of `t` must read each row of `t` one time.
+@setup tables
+@setup index-i
+test in-index-with-duplicates-as-outer-loop {
+    CREATE INDEX t_i ON t(i);
+    SELECT id FROM t WHERE i IN (SELECT i FROM s) ORDER BY id;
+    SELECT count(*) FROM t WHERE i IN (SELECT i FROM s) AND x > '0';
+}
+expect {
+    1
+    3
+    2
+}
+
+@setup tables
+@setup index-i
+test in-index-of-the-table-that-a-delete-writes {
+    DELETE FROM s WHERE i NOT IN (SELECT i FROM s WHERE id = 1);
+    SELECT id, i FROM s ORDER BY id;
+    DELETE FROM s WHERE id > 0 AND i IN (SELECT i FROM s);
+    SELECT count(*) FROM s;
+}
+expect {
+    1|3
+    0
+}
+
+@setup tables
+@setup index-i
+test in-index-of-the-table-that-an-update-writes {
+    UPDATE s SET i = i + 1 WHERE id > 0 AND i IN (SELECT i FROM s);
+    SELECT id, i FROM s ORDER BY id;
+    UPDATE s SET i = 2 WHERE id > 0 AND i - 1 NOT IN (SELECT i FROM s);
+    SELECT id, i FROM s ORDER BY id;
+}
+expect {
+    1|4
+    2|2
+    3|2
+    7|10
+    1|2
+    2|2
+    3|2
+    7|2
+}
+
+# The INSERT reads all rows of `s` before it writes the first row to `t`.
+@setup tables
+@setup index-i
+test in-index-of-the-table-that-an-insert-writes {
+    CREATE INDEX t_z ON t(z);
+    DELETE FROM t;
+    INSERT INTO t(z) SELECT i FROM s WHERE id > 0 AND i NOT IN (SELECT z FROM t) ORDER BY i;
+    SELECT z FROM t ORDER BY id;
+    INSERT INTO s(i, n) SELECT i + 1, 1 FROM s WHERE id > 0 AND i IN (SELECT i FROM s) ORDER BY i;
+    SELECT i, count(*) FROM s GROUP BY i;
+    INSERT INTO s(i, n) VALUES (100, 1), (100 IN (SELECT i FROM s), 1);
+    SELECT i, count(*) FROM s WHERE i = 0 OR i = 100 GROUP BY i;
+}
+expect {
+    1
+    1
+    3
+    9
+    1|2
+    2|2
+    3|1
+    4|1
+    9|1
+    10|1
+    0|1
+    100|1
+}
+
+# Each row fires the trigger, and the trigger changes the rows of the subquery.
+@setup tables
+@setup index-i
+test in-index-that-a-trigger-changes {
+    CREATE TABLE log(what, id);
+    CREATE TRIGGER t_delete AFTER DELETE ON t WHEN old.i NOT IN (SELECT i FROM s) BEGIN
+        INSERT INTO log VALUES ('when', old.id);
+        INSERT INTO log SELECT 'body', old.id WHERE old.i NOT IN (SELECT i FROM s);
+        INSERT INTO s(i, n) VALUES (8, 1);
+    END;
+    INSERT INTO t(id, i) VALUES (6, 7), (7, 8);
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    when|2
+    body|2
+    when|6
+    body|6
+}
+
+# A subquery of RETURNING that reads the table of the statement runs again after each write. The IN in
+# it uses the rows of its first run.
+@setup tables
+@setup index-i
+test in-index-in-a-subquery-of-returning {
+    UPDATE s SET i = i + 10 RETURNING id, (SELECT 1 IN (SELECT i FROM s)), EXISTS (SELECT 1 WHERE 1 IN (SELECT i FROM s));
+    INSERT INTO s(id, i, n) VALUES (20, 5, 1), (21, 6, 1) RETURNING id, (SELECT 6 IN (SELECT i FROM s)), 0 IN (SELECT 6 IN (SELECT i FROM s));
+    INSERT INTO s(id, i, n) VALUES (20, 0, 1), (21, 0, 1) ON CONFLICT (id) DO UPDATE SET i = i + 10 RETURNING id, (SELECT 6 IN (SELECT i FROM s));
+    DELETE FROM s WHERE id < 20 RETURNING id, (SELECT 19 IN (SELECT i FROM s));
+}
+expect {
+    1|1|1
+    2|1|1
+    3|1|1
+    7|1|1
+    20|0|1
+    21|0|1
+    20|1
+    21|1
+    1|1
+    2|1
+    3|1
+    7|1
+}
+
+# Each row that the INSERT writes to `p` deletes a row of `c`, before the SELECT reads its next row.
+setup parent-and-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, v);
+    INSERT INTO p VALUES (1, 'old'), (2, 'old'), (3, 'old');
+    CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id) ON DELETE CASCADE);
+    CREATE INDEX c_p ON c(p);
+    INSERT INTO c(p) VALUES (1), (2), (3);
+}
+
+@setup tables
+@setup parent-and-child
+test in-searches-the-index-for-an-insert {
+    EXPLAIN QUERY PLAN INSERT INTO p SELECT id, 'new' FROM t WHERE id > 0 AND id NOT IN (SELECT p FROM c);
+}
+expect pattern {
+    ^(?s:.*)USING INDEX c_p FOR IN-OPERATOR(?s:.*)$
+}
+
+@setup tables
+@setup parent-and-child
+test in-index-that-a-foreign-key-action-changes {
+    INSERT OR REPLACE INTO p SELECT id, 'new' FROM t WHERE id > 0 AND 4 - id IN (SELECT p FROM c) RETURNING id;
+    SELECT * FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+    2
+    3
+    1|new
+    2|new
+    3|new
+    0
+}
+
+@setup tables
+@setup parent-and-child
+test in-index-that-a-trigger-of-an-upsert-changes {
+    CREATE TRIGGER p_update AFTER UPDATE ON p BEGIN DELETE FROM c WHERE p = old.id; END;
+    INSERT INTO p SELECT id, 'new' FROM t WHERE id > 0 AND 4 - id IN (SELECT p FROM c) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id;
+    SELECT * FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+    2
+    3
+    1|new
+    2|new
+    3|new
+    0
+}
+
+@setup tables
+@setup index-i
+test in-index-in-joins-and-aggregates {
+    SELECT a.id, b.id FROM t a LEFT JOIN t b ON b.id = a.id + 1 AND b.i IN (SELECT i FROM s) WHERE a.id > 0 ORDER BY a.id;
+    SELECT b.i IN (SELECT i FROM s), b.i NOT IN (SELECT id FROM s), count(*) FROM t a LEFT JOIN t b ON b.id = a.id + 1 WHERE a.id > 0 GROUP BY 1, 2;
+    SELECT max(i) IN (SELECT i FROM s), count(*) FILTER (WHERE i IN (SELECT i FROM s)) FROM t WHERE id > 0;
+    SELECT i IN (SELECT i FROM s), count(*) FROM t WHERE id > 100;
+    SELECT s.i, (SELECT count(*) FROM t WHERE t.id > 0 AND t.i <= s.i AND t.i IN (SELECT i FROM s)) FROM s ORDER BY s.id;
+}
+expect {
+    1|
+    2|3
+    3|
+    4|
+    5|
+    ||2
+    0|0|1
+    0|1|1
+    1|0|1
+    0|2
+    |0
+    3|2
+    1|1
+    1|1
+    9|2
+}
