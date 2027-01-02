@@ -332,3 +332,17 @@ expect {
     1|0|0|SCAN a
     2|0|0|SEARCH b USING INDEX b_i (i=?)
 }
+
+# The comparison of the two columns fails, as with ON. PostgreSQL has no error for the merged
+# column itself (buildMergedJoinVar).
+test using-columns-with-different-collations {
+    CREATE TABLE c1 (k text COLLATE "C");
+    CREATE TABLE c2 (k text COLLATE "POSIX");
+    INSERT INTO c1 VALUES ('a');
+    INSERT INTO c2 VALUES ('a');
+    SELECT * FROM c1 JOIN c2 USING (k);
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
