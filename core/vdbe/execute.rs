@@ -15681,6 +15681,7 @@ pub(super) fn op_cast(
 /// `ON db.t` as its SQL wrote it, which the new SQL has to keep.
 fn regenerate_trigger_sql(
     trigger: &crate::schema::Trigger,
+    when_clause: Option<&ast::Expr>,
     commands: &[ast::TriggerCmd],
     table_qualifier: Option<Name>,
 ) -> String {
@@ -15704,7 +15705,7 @@ fn regenerate_trigger_sql(
         &trigger.event,
         &tbl_name,
         trigger.for_each_row,
-        trigger.when_clause.as_ref(),
+        when_clause,
         commands,
     )
 }
@@ -15735,19 +15736,26 @@ fn rewrite_trigger_for_table_rename(
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
     // A copy of the schema can share the data of the trigger. Thus the
-    // rename changes a copy of the commands, and the trigger gets new data.
-    let mut commands = SqliteTriggerData::of(trigger).commands.clone();
+    // rename changes a copy of the condition and the commands, and the trigger
+    // gets new data.
+    let data = SqliteTriggerData::of(trigger);
+    let mut when_clause = data.when_clause.clone();
+    let mut commands = data.commands.clone();
     rewrite_trigger_table_refs(
         conn.ident_rules(),
-        trigger.when_clause.as_mut(),
+        when_clause.as_mut(),
         &mut commands,
         normalized_from,
         normalized_to,
         unqualified_names_table,
         table_qualifiers,
     );
-    let sql = regenerate_trigger_sql(trigger, &commands, table_qualifier);
-    trigger.catalog_data = Arc::new(SqliteTriggerData { sql, commands });
+    let sql = regenerate_trigger_sql(trigger, when_clause.as_ref(), &commands, table_qualifier);
+    trigger.catalog_data = Arc::new(SqliteTriggerData {
+        sql,
+        when_clause,
+        commands,
+    });
 }
 
 pub(super) fn op_rename_table(
@@ -16718,11 +16726,11 @@ fn replace_trigger_sql(
         .expect("rewritten trigger should be in schema");
     let trigger = Arc::make_mut(trigger);
     trigger.event = event;
-    trigger.when_clause = when_clause.map(|expr| *expr);
     // The trigger gets new data, because a copy of the schema can share the
     // old data.
     trigger.catalog_data = Arc::new(SqliteTriggerData {
         sql: sql.to_string(),
+        when_clause: when_clause.map(|expr| *expr),
         commands,
     });
     Ok(())

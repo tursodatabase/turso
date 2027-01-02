@@ -233,6 +233,9 @@ pub enum AssignKind {
     Default,
     /// The expression of a generated column.
     Generated,
+    /// A value that the body of a trigger assigns to a column of the NEW row, such as the
+    /// value of `NEW.b := 1` in PL/pgSQL.
+    NewRow,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.
@@ -495,7 +498,9 @@ pub enum Typed {
         ty: DialectType,
         collation: CollationId,
         /// The number that the typer gave this use of a parameter that has no type yet. None when
-        /// the parameter has a type.
+        /// the parameter has a type. A stored expression does not have it, because each parameter
+        /// in it has a type.
+        #[cfg_attr(feature = "serde", serde(skip))]
         untyped_use: Option<NonZeroU32>,
     },
     /// A value that core already computed and keeps in `register`.

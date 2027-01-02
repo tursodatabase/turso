@@ -1,7 +1,7 @@
 // This module contains code for emitting bytecode instructions for SQL query execution.
 // It handles translating high-level SQL operations into low-level bytecode that can be executed by the virtual machine.
 use super::{
-    catalog::{CatalogContext, DatabaseScopeContext},
+    catalog::{CatalogContext, DatabaseScopeContext, ScopeKind},
     collate::{CollationSeq, TextCollation},
     compound_select::emit_program_for_compound_select,
     emitter::{
@@ -680,7 +680,7 @@ impl<'a> Resolver<'a> {
         let fork = self.fork();
         *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
             namespace,
-            kind: "trigger",
+            kind: ScopeKind::Trigger,
             object_name: trigger_name,
         });
         fork

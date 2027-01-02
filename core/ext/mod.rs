@@ -306,7 +306,7 @@ impl Database {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: std::ptr::null(),
             dialect: self.dialect(),
-            innocuous_modules: true,
+            innocuous_modules: false,
         }));
         #[allow(unused)]
         let mut ext_api = ExtensionApi {
@@ -361,7 +361,10 @@ impl Database {
         self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
         if self.dialect().facts().schema.registers_engine_table_modules {
+            // `generate_series` only computes numbers, so a trigger can read it.
+            unsafe { (*ctx).innocuous_modules = true };
             crate::series::register_extension(&mut ext_api);
+            unsafe { (*ctx).innocuous_modules = false };
         }
         #[cfg(feature = "fs")]
         {

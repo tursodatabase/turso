@@ -678,7 +678,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
         ] {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (
                     "42P01",
                     "relation \"pg_catalog.__turso_internal_authid\" does not exist"
@@ -704,7 +704,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
         ] {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (
                     "42P01",
                     format!("relation \"{relation}\" does not exist").as_str()

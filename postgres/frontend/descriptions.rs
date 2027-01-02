@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use turso_core::namespace::{NamespaceId, NamespaceRef};
-use turso_core::schema::{RelationKind, Schema};
+use turso_core::schema::Schema;
 use turso_core::{
     CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
     MAIN_DB_ID,
@@ -45,6 +45,7 @@ const PG_EXTENSION_OID: i64 =
 use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::CatalogWriter;
+use crate::classes::ClassKind;
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::check_schema_usage;
@@ -169,7 +170,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             name,
         } => {
             let class = find_relation(conn, &schema, schema_name.as_deref(), name)?;
-            if class.relkind != *kind {
+            if class.relkind != ClassKind::from(*kind) {
                 return Err(sqlstate_error(
                     ERRCODE_WRONG_OBJECT_TYPE,
                     format!("\"{name}\" is not {}", kind.with_article()),
@@ -190,7 +191,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
         } => {
             let class = find_relation(conn, &schema, schema_name.as_deref(), table)?;
             let stored_table = match class.relkind {
-                RelationKind::Table => schema.get_btree_table(class.relnamespace, table),
+                ClassKind::Table => schema.get_btree_table(class.relnamespace, table),
                 _ => None,
             };
             let Some(stored_table) = stored_table else {
@@ -275,7 +276,7 @@ pub(crate) fn check_table_owner(
 ) -> Result<()> {
     let schema = conn.current_schema();
     match lookup_relation(conn, &schema, schema_name, name)? {
-        Some(NamedRelation::Class(class)) if class.relkind == RelationKind::Table => {
+        Some(NamedRelation::Class(class)) if class.relkind == ClassKind::Table => {
             check_owner(conn, &schema, class, "table")
         }
         Some(_) => Ok(()),
@@ -292,7 +293,7 @@ fn find_relation<'a>(
     name: &str,
 ) -> Result<&'a RelationClass> {
     match lookup_relation(conn, schema, schema_name, name)? {
-        Some(NamedRelation::Class(class)) if is_constraint_index(class) => {
+        Some(NamedRelation::Class(class)) if class.is_constraint_index() => {
             Err(not_supported("COMMENT ON the index of a constraint"))
         }
         Some(NamedRelation::Class(class)) => Ok(class),
@@ -366,12 +367,6 @@ pub(crate) fn undefined_relation(schema_name: Option<&str>, name: &str) -> Limbo
         format!("relation \"{name}\" does not exist"),
         None,
     )
-}
-
-/// Whether `class` is the index of a PRIMARY KEY or UNIQUE constraint. The
-/// engine's schema has every other relation under its PostgreSQL name.
-fn is_constraint_index(class: &RelationClass) -> bool {
-    class.engine_name.as_ref() != Some(&class.relname)
 }
 
 /// Fails unless the current role has the privileges of the owner of

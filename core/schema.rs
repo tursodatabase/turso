@@ -61,7 +61,6 @@ pub struct Trigger {
     pub time: crate::ast::TriggerTime,
     pub event: crate::ast::TriggerEvent,
     pub(crate) for_each_row: bool,
-    pub(crate) when_clause: Option<crate::ast::Expr>,
     pub(crate) temporary: bool,
     /// For temp triggers that target a table in a specific database.
     /// - `None` — the trigger was created without a db qualifier and
@@ -104,7 +103,6 @@ impl Trigger {
         time: Option<crate::ast::TriggerTime>,
         event: crate::ast::TriggerEvent,
         for_each_row: bool,
-        when_clause: Option<crate::ast::Expr>,
         temporary: bool,
         target_database_id: Option<usize>,
         catalog_data: Arc<dyn std::any::Any + Send + Sync>,
@@ -115,17 +113,16 @@ impl Trigger {
             time: time.unwrap_or(crate::ast::TriggerTime::Before),
             event,
             for_each_row,
-            when_clause,
             temporary,
             target_database_id,
             catalog_data,
         }
     }
 
-    /// A trigger of FOR EACH ROW without WHEN, on the table `table_name` of a
-    /// database that is not temp, which the catalog of a dialect stores.
-    /// `catalog_data` is what the catalog keeps for it. The dialect gives it
-    /// to core in [crate::dialect::Dialect::table_triggers].
+    /// A trigger of FOR EACH ROW, on the table `table_name` of a database that
+    /// is not temp, which the catalog of a dialect stores. `catalog_data` is
+    /// what the catalog keeps for it. The dialect gives it to core in
+    /// [crate::dialect::Dialect::table_triggers].
     pub fn of_catalog(
         name: String,
         table_name: String,
@@ -139,7 +136,6 @@ impl Trigger {
             Some(time),
             event,
             true,
-            None,
             false,
             None,
             catalog_data,
@@ -3842,11 +3838,11 @@ impl Schema {
                 time,
                 event,
                 for_each_row,
-                when_clause.map(|e| *e),
                 temporary,
                 target_database_id,
                 Arc::new(SqliteTriggerData {
                     sql: sql.to_string(),
+                    when_clause: when_clause.map(|e| *e),
                     commands,
                 }),
             ),

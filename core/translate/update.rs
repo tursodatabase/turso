@@ -15,7 +15,7 @@ use crate::translate::expr::{
     bind_names_and_subqueries, for_each_outer_read, BindScope, QueryBindContext,
 };
 use crate::translate::expression_index::expression_index_column_usage;
-use crate::translate::plan::{ColumnMask, Operation, SubqueryState};
+use crate::translate::plan::{update_changes_key, ColumnMask, Operation, SubqueryState};
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
@@ -1322,10 +1322,12 @@ fn collect_indexes_to_update(
         .first()
         .expect("UPDATE must have a target table reference");
     let target_table_internal_id = target_table_ref.internal_id;
-    let rowid_alias_used = set_clauses.iter().any(|set| {
-        set.column_index == ROWID_SENTINEL || columns[set.column_index].is_rowid_alias()
-    });
-    let updated_cols: Option<ColumnMask> = (!rowid_alias_used)
+    let changes_key = update_changes_key(
+        columns,
+        set_clauses.iter().map(|set| set.column_index),
+        columns_modified_by_triggers,
+    );
+    let updated_cols: Option<ColumnMask> = (!changes_key)
         .then(|| -> crate::Result<ColumnMask> {
             let mut updated: ColumnMask = set_clauses
                 .iter()
@@ -1344,7 +1346,7 @@ fn collect_indexes_to_update(
     let mut columns_to_mark_used = Vec::new();
 
     for idx in indexes {
-        let mut must_update = rowid_alias_used;
+        let mut must_update = changes_key;
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for (pos, col) in idx.columns.iter().enumerate() {
