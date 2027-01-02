@@ -1942,6 +1942,77 @@ fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
     }
 }
 
+/// A dialect that computes the generated columns of a new row only after the BEFORE triggers, as
+/// PostgreSQL does.
+struct DialectThatComputesGeneratedColumnsAfterTriggers;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for DialectThatComputesGeneratedColumnsAfterTriggers {
+    fn name(&self) -> &'static str {
+        "generated-after-triggers-test"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            writes: WriteFacts {
+                computes_generated_columns_before_triggers: false,
+                ..SQLITE_FACTS.writes
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
+    }
+}
+
+/// When the dialect computes the generated columns only after the BEFORE triggers, NEW holds
+/// NULL for them in the triggers of INSERT, UPDATE and ON CONFLICT DO UPDATE, also for a row
+/// after the first. The row gets the values that the statement computes after the triggers,
+/// also for a constant.
+#[test]
+fn before_triggers_read_null_generated_columns_when_the_dialect_computes_them_after() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(DialectThatComputesGeneratedColumnsAfterTriggers))
+        .build();
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, g AS (b * 10) STORED, c AS (7) STORED, v AS (b + 1))",
+        "CREATE TABLE log (event TEXT, g, c, v)",
+        "CREATE TRIGGER ti BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('insert', NEW.g, NEW.c, NEW.v); END",
+        "CREATE TRIGGER tu BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES ('update', NEW.g, NEW.c, NEW.v); END",
+        "INSERT INTO t (a, b) VALUES (1, 1), (2, 2)",
+        "UPDATE t SET b = b + 1",
+        "INSERT INTO t (a, b) VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 7",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let texts = |rows: &[&'static str]| {
+        rows.iter()
+            .map(|row| Value::build_text(*row))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT event || ' ' || quote(g) || ' ' || quote(c) || ' ' || quote(v) FROM log ORDER BY rowid",
+        ),
+        texts(&[
+            "insert NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+            "update NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+        ])
+    );
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT a || ' ' || b || ' ' || g || ' ' || c || ' ' || v FROM t ORDER BY a",
+        ),
+        texts(&["1 7 70 7 8", "2 3 30 7 4"])
+    );
+}
+
 /// A typed test dialect whose rules differ from SQLite's, so a test sees when the engine
 /// falls back to a SQLite rule. Each code fails the test when it gets a value that is not
 /// in its type's stored form.
@@ -4434,6 +4505,7 @@ mod typing {
                             affinity_str,
                             tests: _tests,
                             scan,
+                            row_test,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -4474,6 +4546,7 @@ mod typing {
                                 value,
                             }],
                             scan,
+                            row_test,
                         },
                     };
                 }
@@ -4522,6 +4595,9 @@ mod typing {
             let name = name.as_str().to_lowercase();
             let filter = filter_over.filter_clause.is_some();
             let over = filter_over.over_clause.is_some();
+            let nested = matches!(&*call, Expr::FunctionCall { args, .. } if args.iter().any(|arg| {
+                matches!(&**arg, Expr::Typed(node) if matches!(**node, Typed::Aggregate { .. }))
+            }));
             let types: Vec<TypeId> = match &*call {
                 Expr::FunctionCall { args, .. } => {
                     args.iter().map(|arg| self.type_of(arg, context)).collect()
@@ -4542,6 +4618,15 @@ mod typing {
                 if over { " over" } else { "" },
                 if within_group { " within_group" } else { "" },
             ));
+            let aggregate = matches!(
+                name.as_str(),
+                "count" | "sum" | "list" | "joined" | "nocode_agg"
+            );
+            if nested && aggregate && !over {
+                return Err(type_error(
+                    "aggregate function calls cannot be nested".to_string(),
+                ));
+            }
             // A call with OVER is a window call, even for an aggregate function.
             let chosen = |function, kind, result| CallResolution {
                 target: CallTarget::Function(function),
@@ -4573,6 +4658,16 @@ mod typing {
                 }
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
+                    // The values of a DISTINCT call come in the order of the type.
+                    if let Expr::FunctionCall { args, order_by, .. } = &mut *call {
+                        if distinct && !ordered {
+                            order_by.push(ast::SortedColumn {
+                                expr: args[0].clone(),
+                                order: None,
+                                nulls: Some(ast::NullsOrder::Last),
+                            });
+                        }
+                    }
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
                 }
                 ("joined", [TEXT | UNKNOWN]) if within_group => {
@@ -4658,17 +4753,25 @@ mod typing {
             Ok(chosen(function.id, CallKind::Scalar, function.result))
         }
 
-        fn window_frame(
+        fn check_window_frame(
             &mut self,
-            frame: &mut turso_core::ast::FrameClause,
+            frame: &turso_core::ast::FrameClause,
             order_by: &[&Expr],
-            context: &dyn ColumnTypes,
+            _context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            Ok(())
+        }
+
+        fn window_frame_offset(
+            &mut self,
+            offset: &mut Expr,
+            _mode: turso_core::ast::FrameMode,
+            _order_by: &[&Expr],
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
             // An offset with no type, such as `?`, is an integer.
-            for offset in frame.offsets_mut() {
-                self.settle(offset, INT, context);
-            }
+            self.settle(offset, INT, context);
             Ok(())
         }
 
@@ -6177,7 +6280,7 @@ fn typer_chooses_window_calls() {
         None,
     );
     // Core binds the WINDOW clause first, and only once, also when a call builds on it. The typer
-    // gives the offset its type.
+    // checks the frame, then gives the offset its type.
     check(
         "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
         &[
@@ -6187,8 +6290,8 @@ fn typer_chooses_window_calls() {
             "finish SortOrGroup",
             "type_node Column",
             "call sum(integer) over",
-            "type_node Literal",
             "window_frame Rows 1",
+            "type_node Literal",
             "finish Result",
             "finish Result",
             "finish_result_list Query 1",
@@ -10673,6 +10776,119 @@ fn typed_trigger_body_names_a_column_that_reads_new() {
         .unwrap();
     conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
+}
+
+/// The SQLite dialect, whose triggers run a body that the operations of the builder for errors
+/// write, in place of their commands. The PostgreSQL frontend writes these operations only with
+/// a typer, so SQL does not reach them without one. The body of the trigger `after_end` appends
+/// a statement after the end of its code.
+struct BodyOperationsDialect;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for BodyOperationsDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        if trigger.name == "after_end" {
+            builder.append_skip_row();
+            return builder.append_statement(statement("INSERT INTO log VALUES ('never')"));
+        }
+        builder.append_statement(statement("INSERT INTO log VALUES ('before the error')"))?;
+        builder.append_error(
+            BodyTestTemplate,
+            vec![sqlite_expression("NEW.a"), sqlite_expression("NEW.b")],
+        )
+    }
+}
+
+/// The error that a trigger body of [BodyOperationsDialect] raises, with the texts of its values.
+#[derive(Debug, Clone, PartialEq)]
+struct BodyTestError(Vec<Option<String>>);
+
+impl std::fmt::Display for BodyTestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for BodyTestError {}
+
+impl DialectErrorType for BodyTestError {}
+
+#[derive(Debug)]
+struct BodyTestTemplate;
+
+impl turso_core::DialectErrorTemplate for BodyTestTemplate {
+    fn fill(&self, values: &[turso_core::Register]) -> turso_core::DialectError {
+        let text = |value: &turso_core::Register| match value.get_value() {
+            Value::Null => None,
+            value => Some(value.to_string()),
+        };
+        BodyTestError(values.iter().map(text).collect()).into()
+    }
+}
+
+/// The statement `sql`, as the SQLite parser reads it.
+fn statement(sql: &str) -> Box<Stmt> {
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Some(Cmd::Stmt(statement)) = parser.next_cmd().unwrap() else {
+        panic!("{sql} is a statement");
+    };
+    Box::new(statement)
+}
+
+/// A database in [BodyOperationsDialect] with the tables `t(a, b)` and `log(line)`, and the
+/// BEFORE INSERT trigger `trigger` on `t`.
+fn body_operations_db(path: &str, trigger: &str) -> Arc<Connection> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, path, Arc::new(BodyOperationsDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a, b)").unwrap();
+    conn.execute("CREATE TABLE log (line)").unwrap();
+    conn.execute(format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON t BEGIN SELECT 1; END"
+    ))
+    .unwrap();
+    conn
+}
+
+/// Without a typer, an error of a trigger body shows each value as it is stored. A statement
+/// that fails with the error keeps none of its changes, also in a transaction that goes on after
+/// it.
+#[test]
+fn untyped_errors_of_a_trigger_body() {
+    let conn = body_operations_db("untyped-errors.db", "errors");
+    let error = |sql: &str| match conn.execute(sql) {
+        Err(LimboError::Dialect(error)) => BodyTestError::decode(&error).clone(),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let filled =
+        |a: Option<&str>, b: &str| BodyTestError(vec![a.map(str::to_string), Some(b.to_string())]);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO log VALUES ('kept')").unwrap();
+    assert_eq!(
+        error("INSERT INTO t VALUES (0, 'z')"),
+        filled(Some("0"), "z")
+    );
+    assert_eq!(error("INSERT INTO t VALUES (NULL, 'z')"), filled(None, "z"));
+    conn.execute("COMMIT").unwrap();
+    assert!(first_column(&conn, "SELECT a FROM t").is_empty());
+    assert_eq!(
+        first_column(&conn, "SELECT line FROM log"),
+        [Value::build_text("kept")]
+    );
+}
+
+#[test]
+#[should_panic(expected = "after the end of the code of its body")]
+fn an_operation_after_the_end_of_a_trigger_body_panics() {
+    let conn = body_operations_db("after-end.db", "after_end");
+    let _ = conn.execute("INSERT INTO t VALUES (1, 'x')");
 }
 
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]

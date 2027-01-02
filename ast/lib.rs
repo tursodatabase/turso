@@ -488,6 +488,10 @@ pub trait ColumnTypes {
     /// The tables of the queries around the subquery behind an [Expr::SubqueryResult] that the
     /// subquery and the subqueries in it read.
     fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId>;
+
+    /// Whether the subquery behind an [Expr::SubqueryResult], or a subquery in it, calls a
+    /// volatile function, such as `nextval('s')`.
+    fn subquery_calls_volatile_function(&self, subquery_id: TableInternalId) -> bool;
 }
 
 /// SQL expression
@@ -689,7 +693,8 @@ pub enum Expr {
         /// and the reason they are not included in the [SubqueryType] enum is so that
         /// we don't have to clone this Box.
         lhs: Option<Box<Expr>>,
-        /// Whether the IN subquery is a NOT IN subquery.
+        /// The result when the IN subquery has no row: true for NOT IN and for
+        /// `x op ALL (subquery)`. A row that decides the result gives the opposite value.
         not_in: bool,
         /// The type of subquery.
         query_type: SubqueryType,
@@ -852,6 +857,8 @@ pub enum SubqueryType {
     Array { result_reg: usize },
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
+    /// A typed `x op ANY (subquery)` is an IN whose tests use `op`. `x op ALL (subquery)` is one
+    /// with [SubqueryRowTest::all_rows].
     In {
         cursor_id: usize,
         /// Affinity string used by the IN operator probe and ephemeral materialization.
@@ -864,7 +871,39 @@ pub enum SubqueryType {
         /// a search of the ephemeral index cannot run the operator. No other index is searched
         /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
         scan: bool,
+        row_test: SubqueryRowTest,
     },
+}
+
+/// How the column tests of a typed [SubqueryType::In] give its result.
+/// The default is that of IN and NOT IN: a row whose column tests are all true decides the result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubqueryRowTest {
+    pub columns: SubqueryColumnTests,
+    /// The comparison is `x op ALL (subquery)`: the test of each row must be true, so a row whose
+    /// test is false decides the result, not a row whose test is true.
+    pub all_rows: bool,
+}
+
+/// How the column tests of one row of a typed [SubqueryType::In] give the test of that row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SubqueryColumnTests {
+    /// The AND of the column tests.
+    /// Example: `(a, b) = ANY (SELECT x, y ..)` tests `a = x AND b = y`.
+    #[default]
+    All,
+    /// The OR of the column tests.
+    /// Example: `(a, b) <> ANY (SELECT x, y ..)` tests `a <> x OR b <> y`.
+    Any,
+    /// The first pair of columns that is not equal decides, as in the row comparison
+    /// `(a, b) < (x, y)`. The function of each column test is the btree comparison function of
+    /// the pair (pg_amproc support function 1), which returns a negative, zero or positive
+    /// integer. The strategy is not `Equal`.
+    /// Example: `(a, b) < ANY (SELECT x, y ..)` is true for the row (1, 9) when `a` is 1 and `b`
+    /// is 2.
+    Order(typed::Strategy),
 }
 
 impl Expr {
@@ -883,7 +922,7 @@ impl Expr {
             Expr::Unresolved(node) => match &**node {
                 Unresolved::ArraySubLink(_) => true,
                 // A subquery on the right side is a child: `Expr::Subquery`.
-                Unresolved::Quantified { .. } => false,
+                Unresolved::Quantified { .. } | Unresolved::QuantifiedSubLink { .. } => false,
                 Unresolved::Operator { .. }
                 | Unresolved::BooleanTest { .. }
                 | Unresolved::NullIf { .. }

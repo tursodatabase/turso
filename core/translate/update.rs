@@ -15,7 +15,7 @@ use crate::translate::expr::{
     bind_names_and_subqueries, for_each_outer_read, BindScope, QueryBindContext,
 };
 use crate::translate::expression_index::expression_index_column_usage;
-use crate::translate::plan::{ColumnMask, Operation, SubqueryState};
+use crate::translate::plan::{update_changes_key, ColumnMask, Operation, SubqueryState};
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
@@ -1206,12 +1206,11 @@ fn collect_update_set_clauses(
 
             let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", col_name.as_str())?;
-                    col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, resolver)?;
-                    }
+                    let column = &table.columns()[*idx];
+                    let Some(value) = set_value(column, col_name.as_str(), expr, resolver)? else {
+                        continue;
+                    };
+                    expr = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
@@ -1233,6 +1232,42 @@ fn collect_update_set_clauses(
     }
 
     Ok(set_clauses)
+}
+
+/// The value that a SET item writes to `column`: `value`, or the default of the
+/// column for DEFAULT. Refuses a value that the column cannot take.
+/// None when the item sets a generated column to DEFAULT: the statement
+/// computes that column, so the item writes nothing.
+/// - `written_name`: the column name as the SET item writes it.
+pub(super) fn set_value(
+    column: &Column,
+    written_name: &str,
+    value: Box<Expr>,
+    resolver: &Resolver,
+) -> crate::Result<Option<Box<Expr>>> {
+    let is_default = matches!(value.as_ref(), Expr::Default);
+    if column.is_generated() {
+        // PostgreSQL's rewriteTargetListIU also removes the item.
+        if is_default
+            && resolver
+                .facts()
+                .writes
+                .update_sets_generated_columns_to_default
+        {
+            return Ok(None);
+        }
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::UpdateOfGeneratedColumn {
+                column: written_name,
+            }));
+    }
+    column.ensure_update_value_allowed(&value, written_name)?;
+    if is_default {
+        return column_default_expr(column, resolver).map(Some);
+    }
+    Ok(Some(value))
 }
 
 pub(super) fn rowid_name_column_index(
@@ -1305,10 +1340,12 @@ fn collect_indexes_to_update(
         .first()
         .expect("UPDATE must have a target table reference");
     let target_table_internal_id = target_table_ref.internal_id;
-    let rowid_alias_used = set_clauses.iter().any(|set| {
-        set.column_index == ROWID_SENTINEL || columns[set.column_index].is_rowid_alias()
-    });
-    let updated_cols: Option<ColumnMask> = (!rowid_alias_used)
+    let changes_key = update_changes_key(
+        columns,
+        set_clauses.iter().map(|set| set.column_index),
+        columns_modified_by_triggers,
+    );
+    let updated_cols: Option<ColumnMask> = (!changes_key)
         .then(|| -> crate::Result<ColumnMask> {
             let mut updated: ColumnMask = set_clauses
                 .iter()
@@ -1327,7 +1364,7 @@ fn collect_indexes_to_update(
     let mut columns_to_mark_used = Vec::new();
 
     for idx in indexes {
-        let mut must_update = rowid_alias_used;
+        let mut must_update = changes_key;
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for (pos, col) in idx.columns.iter().enumerate() {

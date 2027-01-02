@@ -1549,7 +1549,6 @@ impl PostgreSQLTranslator {
             )));
         }
         reject_constraint_attributes(constraint)?;
-        let mut foreign_key_columns = Vec::new();
         let (table_constraint, columns, label) = match contype {
             ConstrType::ConstrUnique => {
                 let columns = extract_key_columns(&constraint.keys)?;
@@ -1561,13 +1560,9 @@ impl PostgreSQLTranslator {
             }
             ConstrType::ConstrForeign => {
                 let fk = extract_foreign_key(constraint)?;
-                foreign_key_columns = extract_key_columns(&constraint.fk_attrs)?;
-                let named = self.pg_fk_to_table_constraint(&fk, &foreign_key_columns);
-                (
-                    named.constraint,
-                    Some(foreign_key_columns.join("_")),
-                    "fkey",
-                )
+                let columns = extract_key_columns(&constraint.fk_attrs)?;
+                let named = self.pg_fk_to_table_constraint(&fk, &columns);
+                (named.constraint, Some(columns.join("_")), "fkey")
             }
             ConstrType::ConstrCheck => {
                 let raw_expr = constraint
@@ -1584,14 +1579,6 @@ impl PostgreSQLTranslator {
         };
         let name =
             self.added_constraint_name(relation, constraint, contype, columns.as_deref(), label)?;
-        // A foreign key action cannot write to a generated column, as in
-        // CREATE TABLE. PostgreSQL checks this after the name.
-        if foreign_key_columns
-            .iter()
-            .any(|column| self.existing_generated_columns.contains(column))
-        {
-            reject_foreign_key_actions_on_generated_column(constraint)?;
-        }
         if constraint.conname.is_empty() {
             self.chosen_constraint_names
                 .borrow_mut()
@@ -2319,6 +2306,8 @@ impl PostgreSQLTranslator {
         })
     }
 
+    // FIXME(pg-views): when CREATE VIEW or CREATE MATERIALIZED VIEW works, add it to
+    // [created_relation], so that no view is made in pg_catalog.
     fn translate_create_view(&self) -> Result<ast::Stmt, ParseError> {
         Err(ParseError::not_supported("CREATE VIEW")
             .with_hint("Write the query out where you would use the view."))
@@ -4725,24 +4714,17 @@ impl PostgreSQLTranslator {
             SubLinkType::ArraySublink => Ok(unresolved(ast::Unresolved::ArraySubLink(Box::new(
                 self.translate_select(select_stmt)?,
             )))),
-            // `x IN (subquery)` has no operator name. It means `x = ANY (subquery)`.
-            SubLinkType::AnySublink
-                if sub_link.oper_name.is_empty()
-                    || operator_name(&sub_link.oper_name)?
-                        == ast::OperatorName::unqualified("=") =>
-            {
-                Ok(ast::Expr::InSelect {
-                    lhs: Box::new(test_expr()?),
-                    not: false,
-                    rhs: Box::new(self.translate_select(select_stmt)?),
-                })
-            }
+            SubLinkType::AnySublink if is_equals_any(sub_link) => Ok(ast::Expr::InSelect {
+                lhs: Box::new(test_expr()?),
+                not: false,
+                rhs: Box::new(self.translate_select(select_stmt)?),
+            }),
             SubLinkType::AnySublink | SubLinkType::AllSublink => {
-                Ok(unresolved(ast::Unresolved::Quantified {
+                Ok(unresolved(ast::Unresolved::QuantifiedSubLink {
                     name: operator_name(&sub_link.oper_name)?,
                     all: sub_link.sub_link_type() == SubLinkType::AllSublink,
                     left: test_expr()?,
-                    right: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
+                    subquery: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
                 }))
             }
             other => Err(ParseError::internal_error(format!(
@@ -5382,6 +5364,7 @@ impl PostgreSQLTranslator {
                 **unresolved,
                 ast::Unresolved::Operator { .. }
                     | ast::Unresolved::Quantified { .. }
+                    | ast::Unresolved::QuantifiedSubLink { .. }
                     | ast::Unresolved::BooleanTest { .. }
                     | ast::Unresolved::BetweenSymmetric { .. }
             ),
@@ -6902,7 +6885,6 @@ fn validate_generated_columns<'a>(
             .map(String::as_str)
             .collect(),
     };
-    let mut table_foreign_keys = Vec::new();
     for elt in table_elts {
         match &elt.node {
             Some(Node::ColumnDef(col)) => {
@@ -6911,11 +6893,7 @@ fn validate_generated_columns<'a>(
                     table.generated_columns.push(col.colname.as_str());
                 }
             }
-            Some(Node::Constraint(c)) => {
-                if ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrForeign) {
-                    table_foreign_keys.push(c.as_ref().clone());
-                }
-            }
+            Some(Node::Constraint(_)) => {}
             _ => table.has_all_columns = false,
         }
     }
@@ -6939,20 +6917,6 @@ fn validate_generated_columns<'a>(
         }
         if let Some(expr) = &generated.raw_expr {
             validate_generation_expression(expr, &table)?;
-        }
-        for constraint in &constraints {
-            if ConstrType::try_from(constraint.contype) == Ok(ConstrType::ConstrForeign) {
-                reject_foreign_key_actions_on_generated_column(constraint)?;
-            }
-        }
-    }
-    for fk in &table_foreign_keys {
-        let columns = extract_key_columns(&fk.fk_attrs)?;
-        if columns
-            .iter()
-            .any(|c| table.generated_columns.contains(&c.as_str()))
-        {
-            reject_foreign_key_actions_on_generated_column(fk)?;
         }
     }
     Ok(())
@@ -7135,27 +7099,6 @@ pub fn is_system_column(name: &str) -> bool {
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
     )
-}
-
-/// Reject the foreign key actions that would write to a generated column.
-fn reject_foreign_key_actions_on_generated_column(
-    constraint: &pg_query::protobuf::Constraint,
-) -> Result<(), ParseError> {
-    let error = |event: &str| {
-        ParseError::sqlstate(
-            ERRCODE_SYNTAX_ERROR,
-            format!(
-                "invalid {event} action for foreign key constraint containing generated column"
-            ),
-        )
-    };
-    if matches!(constraint.fk_upd_action.as_str(), "c" | "n" | "d") {
-        return Err(error("ON UPDATE"));
-    }
-    if matches!(constraint.fk_del_action.as_str(), "n" | "d") {
-        return Err(error("ON DELETE"));
-    }
-    Ok(())
 }
 
 /// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint with
@@ -7649,21 +7592,36 @@ fn last_access_mode_option(options: &[pg_query::protobuf::Node]) -> Option<bool>
         .next_back()
 }
 
-/// The byte offset of the table name in a CREATE TABLE statement that names
-/// its table without a schema. None for temporary tables and for other
-/// statements.
-pub fn unqualified_create_table_name_location(parse_result: &ParseResult) -> Option<usize> {
+/// The name of a table or sequence that a statement creates, as the statement writes it.
+pub struct CreatedRelation<'a> {
+    /// The schema that the statement names.
+    pub schema: Option<&'a str>,
+    pub name: &'a str,
+    /// The byte offset of the name, or of its schema.
+    pub location: usize,
+    pub if_not_exists: bool,
+}
+
+/// The table or sequence that a CREATE TABLE, CREATE TABLE AS, SELECT INTO or CREATE SEQUENCE
+/// statement creates. None for a temporary one and for other statements.
+pub fn created_relation(parse_result: &ParseResult) -> Option<CreatedRelation<'_>> {
     use pg_query::NodeRef;
 
-    let nodes = parse_result.protobuf.nodes();
-    let NodeRef::CreateStmt(create) = &nodes.first()?.0 else {
-        return None;
+    let (relation, if_not_exists) = match parse_result.protobuf.nodes().first()?.0 {
+        NodeRef::CreateStmt(create) => (create.relation.as_ref()?, create.if_not_exists),
+        NodeRef::CreateTableAsStmt(create) => {
+            (create.into.as_ref()?.rel.as_ref()?, create.if_not_exists)
+        }
+        NodeRef::SelectStmt(select) => (select.into_clause.as_ref()?.rel.as_ref()?, false),
+        NodeRef::CreateSeqStmt(create) => (create.sequence.as_ref()?, create.if_not_exists),
+        _ => return None,
     };
-    let relation = create.relation.as_ref()?;
-    if !relation.schemaname.is_empty() || relation.relpersistence == "t" {
-        return None;
-    }
-    Some(relation.location as usize)
+    (relation.relpersistence != "t").then(|| CreatedRelation {
+        schema: (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str()),
+        name: &relation.relname,
+        location: relation.location as usize,
+        if_not_exists,
+    })
 }
 
 /// The name that the translation gives the table of a CREATE TABLE IF NOT
@@ -9774,6 +9732,19 @@ pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Whether `link` is `x IN (subquery)`, which has no operator name, or `x = ANY (subquery)`,
+/// which means the same. `x OPERATOR(pg_catalog.=) ANY (subquery)` does not count.
+pub(crate) fn is_equals_any(link: &pg_query::protobuf::SubLink) -> bool {
+    use pg_query::protobuf::{node::Node, SubLinkType};
+
+    let is_equality = match link.oper_name.as_slice() {
+        [] => true,
+        [name] => matches!(&name.node, Some(Node::String(name)) if name.sval == "="),
+        _ => false,
+    };
+    link.sub_link_type() == SubLinkType::AnySublink && is_equality
+}
+
 /// An operator name as written: `+`, or the parts of `OPERATOR(pg_catalog.+)`.
 fn operator_name(names: &[pg_query::protobuf::Node]) -> Result<ast::OperatorName, ParseError> {
     let names = extract_key_columns(names)?;
@@ -9793,7 +9764,7 @@ fn operator_name(names: &[pg_query::protobuf::Node]) -> Result<ast::OperatorName
 }
 
 /// The name of a collation as the statement writes it, without a schema.
-fn collation_name(names: &[pg_query::protobuf::Node]) -> Result<ast::Name, ParseError> {
+pub(crate) fn collation_name(names: &[pg_query::protobuf::Node]) -> Result<ast::Name, ParseError> {
     let names = extract_key_columns(names)?;
     match names.as_slice() {
         [name] => Ok(exact_name(name.clone())),

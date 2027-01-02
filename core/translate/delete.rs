@@ -1,7 +1,8 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
-use crate::error::SQLITE_ERROR;
+use crate::error::LimboError;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
+use crate::security::permission::Object;
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
@@ -22,7 +23,6 @@ use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
-use compact_str::CompactString;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
@@ -178,6 +178,16 @@ pub(super) fn bind_delete(
     );
 
     if truncate {
+        // PostgreSQL checks the privilege first, so the refusal of a removal does not tell a role
+        // without it which table has a foreign key to this one.
+        roles::check_privilege(
+            resolver,
+            connection,
+            target.namespace,
+            &lowercase_name,
+            ast::Privilege::Truncate,
+            || Object::Table(lowercase_name.to_string()),
+        )?;
         connection.dialect().checks().check_removal(
             connection,
             target.namespace,
@@ -291,10 +301,9 @@ pub(super) fn emit_delete_of_dropped_table(
                 cursor_id,
                 pc_if_empty: is_empty,
             });
-            program.emit_halt_err(
-                SQLITE_ERROR,
-                CompactString::const_new("foreign keys on WITHOUT ROWID tables are not supported"),
-            );
+            program.emit_halt_err(LimboError::SqlError(
+                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
+            ));
             program.preassign_label_to_next_insn(is_empty);
             program.emit_insn(Insn::Close { cursor_id });
         }

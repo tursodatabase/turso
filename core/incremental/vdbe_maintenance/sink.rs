@@ -5,7 +5,7 @@ use crate::translate::collate::CollationSeq;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
-use crate::Result;
+use crate::{LimboError, Result};
 
 /// Persistent materialized-view table at the root of a maintenance circuit.
 pub(super) struct ViewSink {
@@ -250,25 +250,13 @@ pub(super) fn emit_terminal_delta(
         target_pc: pass_label,
     });
     program.preassign_label_to_next_insn(other_values_label);
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: crate::error::SQLITE_ERROR,
-        description: compact_str::format_compact!(
-            "materialized view {view_name} received a row whose rowid already holds other values"
-        ),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-    });
+    program.emit_halt_err(LimboError::SqlError(format!(
+        "materialized view {view_name} received a row whose rowid already holds other values"
+    )));
     program.preassign_label_to_next_insn(negative_weight_label);
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: crate::error::SQLITE_ERROR,
-        description: compact_str::format_compact!(
-            "materialized view {view_name} received a retraction for a row it does not hold"
-        ),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-    });
+    program.emit_halt_err(LimboError::SqlError(format!(
+        "materialized view {view_name} received a retraction for a row it does not hold"
+    )));
     program.preassign_label_to_next_insn(end_label);
     Ok(())
 }

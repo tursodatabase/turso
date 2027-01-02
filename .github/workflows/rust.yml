@@ -781,6 +781,8 @@ jobs:
     # foreign key entries, such as `differential-fuzzer (balanced)`.
     name: differential-fuzzer (${{ matrix.profile }}${{ matrix.flags != '' && format(', {0}', matrix.flags) || '' }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # The step `Run differential_fuzzer` has the same number of minutes in
+    # `job_limit_seconds`.
     timeout-minutes: 30
     # Pull requests block on every entry: their fixed seeds pass, and the
     # foreign-keys profile also requires every foreign key shape
@@ -805,7 +807,7 @@ jobs:
       matrix:
         # Each profile focuses a different workload so CI covers more than the
         # default statement distribution.
-        profile: [balanced, ddl, triggers, writes, correlated-subqueries, joins, ordered-aggregates]
+        profile: [balanced, ddl, triggers, writes, correlated-subqueries, joins, ordered-aggregates, window-functions]
         flags: [""]
         foreign_key_mode: [false]
         include:
@@ -828,6 +830,10 @@ jobs:
             flags: --mvcc --require-fk-shapes
             foreign_key_mode: true
     steps:
+      # The seed loop of the last step starts no seed too long after this
+      # time.
+      - name: Record the start of the job
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
@@ -855,9 +861,30 @@ jobs:
           # Makes exit_code the fuzzer's, not tee's.
           set -o pipefail
           log="$RUNNER_TEMP/fuzzer-output.log"
+          # A seed that fails does not stop the seeds after it: the failures
+          # of a run have ids, so each seed can report its own. The job
+          # fails at the end with the exit code of the first seed that
+          # failed.
+          failed=0
+          # Each seed stops after DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS, so
+          # ten seeds that all reach that limit need the whole 30 minutes
+          # of the job (`timeout-minutes`). A job that reaches its own limit
+          # is cancelled and uploads nothing. So a seed starts only when it
+          # can use its whole time and leave 7 minutes of the job, for the
+          # issues of the seed and for the upload. A job that does not run
+          # each seed fails.
+          job_limit_seconds=$((30 * 60))
+          latest_start=$((job_limit_seconds - 420 - DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS))
           for seed in "${seeds[@]}"; do
-            # A run that is killed writes no test.sql, so the upload step
-            # after a failure must not find the files of an earlier seed.
+            if [ "$(($(date +%s) - JOB_STARTED))" -gt "$latest_start" ]; then
+              echo "::error::The job started more than $((latest_start / 60)) minutes ago. Seed $seed and the seeds after it do not run."
+              if [ "$failed" -eq 0 ]; then
+                failed=1
+              fi
+              break
+            fi
+            # A run that is killed writes no test.sql, so the files of an
+            # earlier seed must not be there.
             rm -rf simulator-output
             echo "Starting fuzzer run. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             exit_code=0
@@ -875,25 +902,41 @@ jobs:
               echo "::error::Differential fuzzer timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             fi
             if [ "$exit_code" -ne 0 ]; then
+              if [ "$failed" -eq 0 ]; then
+                failed="$exit_code"
+              fi
+              # The upload step takes the files of each seed that failed.
+              # The move comes before the issues, so that the artifact has
+              # the files also when the issue script fails.
+              mkdir -p failed-seeds
+              if [ -d simulator-output ]; then
+                mv simulator-output "failed-seeds/$seed"
+              fi
               if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] \
                 && [ "${{ matrix.foreign_key_mode }}" = false ]; then
                 # One issue for each failure id that has no issue yet. The
                 # id names the shrunk script of the failure, so a bug that
-                # many seeds find gets one issue.
-                scripts/fuzzer-issues.sh simulator-output "$exit_code" "$log" \
-                  "cargo run -p differential-fuzzer --bin differential_fuzzer -- --seed $seed --profile ${{ matrix.profile }} -n 1000"
+                # many seeds find gets one issue. The script writes the ids
+                # with an issue of this job to FUZZER_ISSUES_FILED, for the
+                # seeds after this one. When the script fails, for example
+                # in its search of GitHub, the seeds after this one still
+                # run.
+                FUZZER_ISSUES_FILED="$RUNNER_TEMP/fuzzer-issues-filed" \
+                  scripts/fuzzer-issues.sh "failed-seeds/$seed" "$exit_code" "$log" \
+                  "cargo run -p differential-fuzzer --bin differential_fuzzer -- --seed $seed --profile ${{ matrix.profile }} -n 1000" \
+                  || echo "::error::scripts/fuzzer-issues.sh failed for seed $seed. The artifact of the job has the scripts of the seed."
               fi
-              exit "$exit_code"
             fi
           done
-      # simulator-output/findings/<id>.sql is the shrunk script of each
-      # failure, and test.sql is the statement history.
-      - name: Upload the scripts of a failed run
+          exit "$failed"
+      # failed-seeds/<seed>/findings/<id>.sql is the shrunk script of each
+      # failure of a seed, and test.sql is the statement history.
+      - name: Upload the scripts of the failed seeds
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: differential-fuzzer-${{ matrix.profile }}-${{ strategy.job-index }}
-          path: simulator-output/
+          path: failed-seeds/
           if-no-files-found: ignore
           retention-days: 7
 

@@ -83,6 +83,8 @@ UPDATE tasks SET (status, priority) = (DEFAULT, 5) WHERE id = 2;
 
 `DEFAULT` is only accepted as the whole expression. An expression that contains it, such as `priority = DEFAULT + 1`, produces an error.
 
+A `SET` item of a generated column produces an error, also with `DEFAULT`. The PostgreSQL frontend accepts `DEFAULT` for a generated column, as PostgreSQL does: the statement computes the column from the new row, as it does for each other `UPDATE`. A value other than `DEFAULT` fails there with SQLSTATE `428C9`.
+
 ### FROM Clause
 
 The `FROM` clause allows the `UPDATE` to reference other tables. Columns from the joined tables can be used in `SET` expressions and the `WHERE` clause. This is useful for updating a table based on matching rows from another table.

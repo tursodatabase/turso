@@ -4,7 +4,7 @@ use asserting::prelude::*;
 use rusqlite::Connection as SqliteConnection;
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::vdbe::insn::{HaltAction, Insn};
+use turso_core::vdbe::insn::{HaltOutcome, Insn};
 use turso_core::{ConnectOpts, LimboError, SessionRole, StepResult, Value};
 use turso_core::{Database, DatabaseOpts, MemoryIO, OpenFlags, IO};
 use turso_sqlite::SqliteDialect;
@@ -1637,8 +1637,7 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
         matches!(
             &instructions[missing_row_target],
             Insn::Halt {
-                on_error: HaltAction::ABORT,
-                ..
+                outcome: HaltOutcome::Fail(_),
             }
         ),
         "a missing saved row must stop execution instead of returning NULL"

@@ -46,14 +46,14 @@ use turso_pg_parser::errcodes::{
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
-    create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, lock_table_names, set_transaction_access_mode,
-    unnamed_index_name, unqualified_create_table_name_location, FrontendStmt, NameUse,
+    create_table_if_not_exists_name, created_relation, execution_takes_snapshot, frontend_stmt,
+    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, lock_table_names,
+    set_transaction_access_mode, unnamed_index_name, CreatedRelation, FrontendStmt, NameUse,
     PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
     PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
     PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
-use turso_pg_parser::type_stmt::{PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::PgTypeStmt;
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
 use turso_pg_parser::StatementTarget;
@@ -626,9 +626,15 @@ fn translate_parsed<'a>(
         )));
     }
 
-    let rewritten_sql = if let Some((location, schema)) =
-        create_table_schema_from_search_path(pg_conn, &parse_result)?
+    // As in PostgreSQL, a new table or sequence without a written schema goes in the first schema
+    // of search_path that exists.
+    let rewritten_sql = if let Some(CreatedRelation {
+        schema: None,
+        location,
+        ..
+    }) = created_relation(&parse_result)
     {
+        let schema = schema_to_create_in(&pg_conn.conn, None)?;
         Some(turso_pg_parser::qualify_name_at(sql, location, &schema))
     } else {
         unnamed_index_name(sql, &parse_result, |schema, table, name| {
@@ -645,13 +651,18 @@ fn translate_parsed<'a>(
     };
     let (sql, parse_result) =
         crate::user_types::qualify_stored_type_names(&pg_conn.conn, sql, parse_result)?;
+    let built_in_schema = built_in_schema_of_new_relation(&pg_conn.conn, &parse_result);
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
+    // Core must not look for the name of a refused table. It has no schema pg_toast, and it finds
+    // the tables of pg_catalog in information_schema too.
     // FIXME(pg-composite): core looks for the name in the schema of the engine only, where a
     // composite type has no relation, so IF NOT EXISTS of its name fails with 42P07 where
     // PostgreSQL skips. A name lookup that asks the dialect for its own relations would replace this.
-    if let Some(table) = create_table_if_not_exists_name(&parse_result) {
+    if let Some(table) =
+        create_table_if_not_exists_name(&parse_result).filter(|_| built_in_schema.is_none())
+    {
         if pg_conn.conn.create_table_if_not_exists_is_noop(&table)? {
             let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
                 table,
@@ -673,7 +684,12 @@ fn translate_parsed<'a>(
         }
     }
     refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
-    let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    let (sql, mut parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    if matches!(built_in_schema, Some("pg_catalog" | "pg_toast")) {
+        // PostgreSQL refuses the table before it looks at the foreign keys, so their errors must
+        // not come first. In information_schema it does look at them.
+        turso_pg_parser::remove_foreign_keys(&mut parse_result);
+    }
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
     let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
@@ -751,6 +767,16 @@ fn translate_parsed<'a>(
             None,
         ));
     }
+    // Before write_out_serial_columns, which does not find the schema pg_toast.
+    if let (Some(schema), Some(relation)) = (built_in_schema, created_relation(&parse_result)) {
+        return Err(new_relation_in_built_in_schema_error(
+            &pg_conn.conn,
+            schema,
+            relation.name,
+            translated,
+            &sql,
+        ));
+    }
     let sql = write_out_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(&pg_conn.conn, translated.cmd.stmt())?;
     reject_catalog_ddl(&pg_conn.conn, translated.cmd.stmt())?;
@@ -775,6 +801,110 @@ fn translate_parsed<'a>(
         result_kind,
         marks_query_start,
     })))
+}
+
+/// The schema of [BUILTIN_SCHEMA_NAMES] that a statement tries to add a table or sequence to. Such a
+/// statement always fails, with [new_relation_in_built_in_schema_error]. None for other statements,
+/// and when the name is taken and the statement has IF NOT EXISTS, which skips it.
+fn built_in_schema_of_new_relation(
+    conn: &Connection,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Option<&'static str> {
+    let relation = created_relation(parse_result)?;
+    let schema = BUILTIN_SCHEMA_NAMES
+        .into_iter()
+        .find(|built_in| relation.schema == Some(built_in))?;
+    let is_skipped =
+        relation.if_not_exists && built_in_relation_exists(conn, schema, relation.name);
+    (!is_skipped).then_some(schema)
+}
+
+/// The error of a statement that tries to add table or sequence `name` to the built-in `schema`.
+/// PostgreSQL reports some other errors first, such as an unknown type, and preparing the statement
+/// finds those. It also finds errors in a default or a check, where PostgreSQL gives 42501.
+/// Example: `CREATE TABLE pg_catalog.x (a int)` fails with 42501, and
+/// `CREATE TABLE pg_catalog.x (a nosuch)` with 42704.
+fn new_relation_in_built_in_schema_error(
+    conn: &Arc<Connection>,
+    schema: &str,
+    name: &str,
+    translated: TranslateResult,
+    sql: &str,
+) -> LimboError {
+    let ast::Cmd::Stmt(stmt) = translated.cmd else {
+        unreachable!("a statement that creates a relation is not an EXPLAIN");
+    };
+    let prepared = translated
+        .prereqs
+        .into_iter()
+        .chain([stmt])
+        .try_for_each(|mut stmt| {
+            // The parser writes pg_catalog and information_schema as `main`. Core has no schema
+            // pg_toast, and finds the same errors in `main`.
+            if let ast::Stmt::CreateTable {
+                tbl_name: target, ..
+            }
+            | ast::Stmt::CreateSequence {
+                seq_name: target, ..
+            } = &mut stmt
+            {
+                *target = relation_name("main", target.name.as_str());
+            }
+            conn.prepare_translated_stmt(stmt, sql).map(drop)
+        });
+    match prepared {
+        Ok(()) => {}
+        Err(LimboError::DuplicateTable(_)) if built_in_relation_exists(conn, schema, name) => {
+            // Core's error has the engine's name of a view, such as `pg_information_schema_tables`.
+            return LimboError::DuplicateTable(format!("relation \"{name}\" already exists"));
+        }
+        // FIXME(pg-catalog): another built-in schema has the name, not `schema`. Core cannot tell
+        // them apart, see built_in_relation_exists.
+        Err(LimboError::DuplicateTable(_)) => {}
+        // The role lacks CREATE. Core's error cannot name the schema, so check_schema_privilege
+        // gives the error below.
+        Err(LimboError::PermissionDenied(denial)) if denial.action == Action::Create => {}
+        // The sequence of a serial column is not made yet, so core does not find it.
+        Err(error)
+            if !translated.serial_sequences.is_empty()
+                && crate::error::sqlstate(&error) == ERRCODE_UNDEFINED_TABLE => {}
+        Err(error) => return error,
+    }
+
+    if let Err(error) = check_schema_privilege(conn, schema, ast::Privilege::Create) {
+        return error;
+    }
+    if schema == "information_schema" {
+        // FIXME(pg-catalog): PostgreSQL lets a superuser create it. tursopg would store it with
+        // the engine's tables, where no statement finds it. A namespace of its own for
+        // information_schema replaces this refusal.
+        return not_supported(format!("a table or sequence in the schema {schema}"));
+    }
+    // The sequence of a serial column is made before its table, so the error names the sequence.
+    let name = translated
+        .serial_sequences
+        .first()
+        .map_or(name, |sequence| sequence.name.as_str());
+    sqlstate_error(
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
+        format!("permission denied to create \"{schema}.{name}\""),
+        Some("System catalog modifications are currently disallowed.".to_string()),
+    )
+}
+
+/// Whether `schema`, one of [BUILTIN_SCHEMA_NAMES], has a relation `name`.
+///
+/// FIXME(pg-catalog): core has the relations of all these schemas in the root namespace, so this
+/// function hand-codes which schema has which names. PostgreSQL looks up the name and the schema in
+/// pg_class. A namespace in core for each built-in schema would replace this function.
+fn built_in_relation_exists(conn: &Connection, schema: &str, name: &str) -> bool {
+    match schema {
+        "pg_catalog" => conn.with_schema(turso_core::MAIN_DB_ID, |relations| {
+            relations.relation_kind(NamespaceId::ROOT, name).is_some()
+        }),
+        "information_schema" => is_information_schema_view(name),
+        _ => false,
+    }
 }
 
 /// Turns core's read-only refusal of `command` into PostgreSQL's error.
@@ -816,10 +946,11 @@ fn check_statement_target(
     conn.maybe_update_schema();
     match target {
         StatementTarget::CreatedIn(schema) => {
-            let schema = match schema {
-                Some(schema) => schema,
-                None => current_schema(conn).ok_or_else(no_schema_to_create_in)?,
-            };
+            // PostgreSQL refuses the command before it looks at the schema.
+            if conn.is_tx_read_only() {
+                return Err(LimboError::ReadOnly);
+            }
+            let schema = schema_to_create_in(conn, schema.as_deref())?;
             check_schema_exists(conn, &schema)?;
             check_schema_privilege(conn, &schema, ast::Privilege::Create)
         }
@@ -989,7 +1120,7 @@ fn check_execute_argument_functions(
 /// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
 /// when EXECUTE runs it.
 fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
-    match prepare_statement_inner(pg_conn, &stmt.query, &stmt.parameter_types) {
+    match prepare_statement_inner(pg_conn, &stmt.checked_query, &stmt.parameter_types) {
         Ok(_) => Ok(()),
         Err(error) if crate::error::sqlstate(&error) == ERRCODE_READ_ONLY_SQL_TRANSACTION => Ok(()),
         Err(error) => Err(error),
@@ -2505,31 +2636,19 @@ fn information_schema_view_error(name: &str) -> LimboError {
     )
 }
 
-// FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
-// `Refusal::MissingNamespace { name }` replaces this.
-/// The schema that a CREATE TABLE statement naming its table without a
-/// schema creates the table in, with the byte offset of the table name: the
-/// first schema of `search_path` that exists, like PostgreSQL. None when the
-/// statement is not such a CREATE TABLE.
-fn create_table_schema_from_search_path(
-    pg_conn: &Arc<PgConnectionInner>,
-    parse_result: &turso_pg_parser::ParseResult,
-) -> Result<Option<(usize, String)>> {
-    let Some(location) = unqualified_create_table_name_location(parse_result) else {
-        return Ok(None);
-    };
-    let schema = current_schema(&pg_conn.conn).ok_or_else(no_schema_to_create_in)?;
-    Ok(Some((location, schema)))
-}
-
-/// PostgreSQL's error for a statement that creates an object without naming
-/// a schema, when the search path has no schema to create it in.
-fn no_schema_to_create_in() -> LimboError {
-    sqlstate_error(
-        ERRCODE_INVALID_SCHEMA_NAME,
-        "no schema has been selected to create in",
-        None,
-    )
+/// The schema that a statement creates an object in: `written`, the schema that the statement
+/// names, or else the current schema. Fails as PostgreSQL does when there is no current schema.
+pub(crate) fn schema_to_create_in(conn: &Connection, written: Option<&str>) -> Result<String> {
+    match written {
+        Some(schema) => Ok(schema.to_string()),
+        None => current_schema(conn).ok_or_else(|| {
+            sqlstate_error(
+                ERRCODE_INVALID_SCHEMA_NAME,
+                "no schema has been selected to create in",
+                None,
+            )
+        }),
+    }
 }
 
 /// Whether the schema of table `table` already has a table, index, view or
@@ -2719,15 +2838,11 @@ fn database_of(conn: &Connection, namespace: &Qualifier) -> String {
         .expect("the database of a namespace has a name")
 }
 
-/// The first schema of `search_path` that exists, which is what PostgreSQL's
-/// current_schema() returns. None when no schema of `search_path` exists.
-/// The default search_path, "$user", public, gives public, since there is no
-/// schema named after a user.
+/// PostgreSQL's current_schema(): the first schema of `search_path` that exists, or None when
+/// none exists. The default search_path, "$user", public, gives public, since there is no schema
+/// named after a user.
 pub(crate) fn current_schema(conn: &Connection) -> Option<String> {
-    conn.search_order()
-        .into_iter()
-        .next()
-        .map(|namespace| namespace.name)
+    current_schemas(conn, false).into_iter().next()
 }
 
 pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<String> {
@@ -3098,7 +3213,7 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                                 (!stmt.on_sequences).then_some(name)
                             }
                             SchemaObject::Sequence(name) => stmt.on_sequences.then_some(name),
-                            SchemaObject::Type(_) => None,
+                            SchemaObject::Types(_) => None,
                         })
                         .map(|name| {
                             ast::QualifiedName::fullname(
@@ -3928,7 +4043,7 @@ fn views_of_other_schemas_that_read(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::View(name) | SchemaObject::Table(name) => Some((namespace, name.clone())),
-            SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+            SchemaObject::Sequence(_) | SchemaObject::Types(_) => None,
         })
         .collect();
     in_drop_order(&current, &relations, true)
@@ -3952,7 +4067,7 @@ fn sequences_owned_by_tables(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::Table(table) => Some(table),
-            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Types(_) => None,
         })
         .flat_map(|table| {
             crate::classes::owned_sequences(&current, namespace.target.id, table, None)
@@ -3973,10 +4088,9 @@ fn unsupported_cascade_to_other_schemas(schema: &str, error: LimboError) -> Limb
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP SCHEMA \"{schema}\" CASCADE is not supported when an object of another schema \
-             depends on an object of the schema: {}",
-            report.detail.unwrap_or(report.message)
+             depends on an object of the schema"
         ),
-        None,
+        Some(report.detail.unwrap_or(report.message)),
     )
 }
 
@@ -3985,8 +4099,9 @@ enum SchemaObject {
     View(String),
     Table(String),
     Sequence(String),
-    /// A user type, by name.
-    Type(String),
+    /// All user types of the schema, by name. One statement drops them, because the CHECK of a
+    /// domain can use any other type of the schema.
+    Types(Vec<String>),
 }
 
 impl SchemaObject {
@@ -4005,21 +4120,32 @@ impl SchemaObject {
                 if_exists: false,
                 seq_name: relation_name(schema, name),
             }),
-            SchemaObject::Type(name) => {
+            SchemaObject::Types(names) => {
+                let quoted_schema = turso_pg_parser::quote_identifier(schema);
+                let written: Vec<String> = names
+                    .iter()
+                    .map(|name| {
+                        format!(
+                            "{quoted_schema}.{}",
+                            turso_pg_parser::quote_identifier(name)
+                        )
+                    })
+                    .collect();
                 let drop = PgTypeStmt::DropType {
-                    names: vec![PgTypeName {
-                        schema: Some(schema.to_string()),
-                        name: name.clone(),
-                    }],
+                    names: names
+                        .iter()
+                        .map(|name| ast::Type {
+                            namespace: Some(schema.to_string()),
+                            name: name.clone(),
+                            size: None,
+                            array_dimensions: 0,
+                        })
+                        .collect(),
                     if_exists: false,
-                    cascade: false,
+                    cascade: true,
                     domain: false,
                 };
-                let sql = format!(
-                    "DROP TYPE {}.{}",
-                    turso_pg_parser::quote_identifier(schema),
-                    turso_pg_parser::quote_identifier(name)
-                );
+                let sql = format!("DROP TYPE {} CASCADE", written.join(", "));
                 DeferredCommand::Ast(CatalogStatement::Type(drop).into_stmt(sql))
             }
         }
@@ -4044,7 +4170,7 @@ fn relation_name(schema: &str, name: &str) -> ast::QualifiedName {
 }
 
 /// The objects of schema `schema`, in the order that DROP SCHEMA drops them:
-/// views, tables, sequences, and types last.
+/// views, tables, types and sequences. The default of a domain can use a sequence.
 fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObject>> {
     let Some(namespace) = conn.qualifier(schema) else {
         return Ok(Vec::new());
@@ -4091,8 +4217,8 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
         .into_iter()
         .map(SchemaObject::View)
         .chain(tables.into_iter().map(SchemaObject::Table))
+        .chain((!types.is_empty()).then_some(SchemaObject::Types(types)))
         .chain(sequences.into_iter().map(SchemaObject::Sequence))
-        .chain(types.into_iter().map(SchemaObject::Type))
         .collect())
 }
 

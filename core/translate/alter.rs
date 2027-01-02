@@ -6,6 +6,7 @@ use crate::dialect::{
     Refusal, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
     TempTriggerOfRenamedTable,
 };
+use crate::error::ErrorAction;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
@@ -54,7 +55,7 @@ use crate::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, ProgramBuilder},
         insn::{
-            to_u32, AddConstraintData, Cookie, DropColumnData, Insn, RegisterOrLiteral,
+            to_u32, AddConstraintData, Cookie, DropColumnData, HaltError, Insn, RegisterOrLiteral,
             SetColumnData,
         },
     },
@@ -308,13 +309,7 @@ fn emit_halt_if_table_has_rows(
     message: &str,
 ) -> Result<()> {
     emit_if_table_has_rows(program, original_btree, database_id, |program| {
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 1,
-            description: message.into(),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::SqlError(message.to_string()));
         Ok(())
     })
 }
@@ -407,13 +402,7 @@ fn emit_column_constraints_validation(
                     target_pc: type_passed,
                     value_type,
                 });
-                program.emit_insn(Insn::Halt {
-                    constraint_info: None,
-                    err_code: 1,
-                    description: CompactString::const_new("type mismatch on DEFAULT"),
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
-                });
+                program.emit_halt_err(LimboError::SqlError("type mismatch on DEFAULT".to_string()));
                 program.preassign_label_to_next_insn(type_passed);
             }
 
@@ -431,33 +420,23 @@ fn emit_column_constraints_validation(
             }
 
             if has_notnull && null_is_constraint_error {
-                program.emit_insn(Insn::HaltIfNull {
-                    constraint_info: Some(Box::new(crate::vdbe::insn::ConstraintInfo::not_null(
+                program.emit_halt_err_if_null(
+                    result_reg,
+                    HaltError::not_null(
                         &table.name.key(),
                         column.name.as_str(),
-                    ))),
-                    target_reg: result_reg,
-                    err_code: crate::error::SQLITE_CONSTRAINT_NOTNULL,
-                    description: compact_str::format_compact!(
-                        "{}.{}",
-                        table.name.key(),
-                        column.name
+                        ErrorAction::Abort,
                     ),
-                    on_error: crate::error::ErrorAction::Abort,
-                });
+                );
             } else if has_notnull {
                 let notnull_passed = program.allocate_label();
                 program.emit_insn(Insn::NotNull {
                     reg: result_reg,
                     target_pc: notnull_passed,
                 });
-                program.emit_insn(Insn::Halt {
-                    constraint_info: None,
-                    err_code: 1,
-                    description: CompactString::const_new("NOT NULL constraint failed"),
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
-                });
+                program.emit_halt_err(LimboError::SqlError(
+                    "NOT NULL constraint failed".to_string(),
+                ));
                 program.preassign_label_to_next_insn(notnull_passed);
             }
             Ok(())
@@ -1052,11 +1031,11 @@ pub(super) fn translate_alter_table(
                     // each existing row. This rewrite only copies old values. A rewrite
                     // that computes generated columns would replace this refusal.
                     emit_if_table_has_rows(program, &original_btree, database_id, |program| {
-                        program.emit_insn(Insn::NotSupported {
-                            message: "ADD COLUMN of a stored generated column on a table \
-                                      that has rows is not supported"
+                        program.emit_halt_err(LimboError::NotSupported(
+                            "ADD COLUMN of a stored generated column on a table that has \
+                             rows is not supported"
                                 .to_string(),
-                        });
+                        ));
                         Ok(())
                     })?;
                 } else {
@@ -2081,7 +2060,7 @@ fn translate_add_constraint(
             automatic_index = Some(automatic);
         }
         ast::TableConstraint::ForeignKey { columns, .. } => {
-            schema::check_foreign_key_columns_exist(&btree, columns)?;
+            schema::check_foreign_key_columns_exist(&btree, columns, resolver)?;
             let dialect = &resolver.catalog.dialect;
             let fk = Arc::new(ForeignKey::from_table_constraint(
                 btree.name.as_str(),
@@ -2089,7 +2068,7 @@ fn translate_add_constraint(
                 next_foreign_key_decl_order(&btree),
                 dialect.facts().schema.supports_namespaces,
                 btree.name.rules(),
-                dialect.facts().foreign_keys.column_count_check,
+                dialect.facts().foreign_keys.columns_check,
             )?);
             schema::check_new_foreign_key(&fk, &btree, false, namespace, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
@@ -2115,7 +2094,7 @@ fn translate_add_constraint(
                         .map(|&pos| columns.to_column_reg(pos))
                         .collect();
                     let info = fk_constraint_info(program, resolver, &child, &fk, regs)?;
-                    emit_fk_restrict_halt(program, Some(Box::new(info)))
+                    emit_fk_restrict_halt(program, Some(info))
                 },
             )?;
             btree.foreign_keys.push(fk);

@@ -140,7 +140,10 @@ fn check_plpgsql_function(
     check_transform_and_window(options)?;
     check_option_features(&stmt.options, false)?;
     match crate::plpgsql::compile(sql) {
-        Ok(function) => Ok(FunctionBody::Plpgsql(Box::new(function))),
+        Ok(function) => {
+            crate::plpgsql::refuse_empty_format_before_using(body)?;
+            Ok(FunctionBody::Plpgsql(Box::new(function)))
+        }
         // FIXME(pg-catalog): the compiler of libpg_query has no catalog. It takes the type of
         // a variable that it does not find, such as a domain or an enum, for record, and a
         // %TYPE or %ROWTYPE type for a scalar without a type. Then it can refuse a body that

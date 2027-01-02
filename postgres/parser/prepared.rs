@@ -22,6 +22,9 @@ pub struct PgPrepareStmt {
     /// The types of `$1`, `$2`, ... as written. A higher parameter number has no type here.
     pub parameter_types: Vec<ast::Type>,
     pub query: String,
+    /// The query that PREPARE checks: `query` without the INTO of a SELECT. PostgreSQL finds the
+    /// new table of `SELECT ... INTO` when EXECUTE runs.
+    pub checked_query: String,
 }
 
 #[derive(Debug, Clone)]
@@ -82,15 +85,22 @@ pub fn try_extract_prepare(
         .as_ref()
         .and_then(|node| node.node.as_ref())
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
-    let query = query
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|error| {
-            ParseError::not_supported(format!("this statement in PREPARE: {error}"))
-        })?;
+    let print = |query: &NodeEnum| {
+        query
+            .deparse(pg_query::DeparseOptions::default())
+            .map_err(|error| {
+                ParseError::not_supported(format!("this statement in PREPARE: {error}"))
+            })
+    };
+    let mut checked_query = query.clone();
+    if let NodeEnum::SelectStmt(select) = &mut checked_query {
+        select.into_clause = None;
+    }
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
         parameter_types,
-        query,
+        query: print(query)?,
+        checked_query: print(&checked_query)?,
     }))
 }
 

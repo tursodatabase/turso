@@ -4054,3 +4054,14 @@ test pg-is-in-recovery-is-false-on-a-primary {
 expect {
     f
 }
+
+# SQLite replaces this * with the columns of the table. The quotes make the name an ordinary
+# function name: PostgreSQL's grammar has its own rule for json_object without them.
+test json-object-of-a-star-is-not-expanded {
+    CREATE TABLE star_columns (a int);
+    SELECT "json_object"(*) FROM star_columns;
+}
+@sqlstate 42883
+expect error {
+    function json_object\(\) does not exist
+}

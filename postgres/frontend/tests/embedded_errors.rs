@@ -721,6 +721,43 @@ fn upsert_do_update_unique_violation_reports_structured_fields() {
 }
 
 #[test]
+fn upsert_do_update_primary_key_violation_reports_structured_fields() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1), (2, 2)").unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET id = 2",
+    );
+    assert_eq!(e.sqlstate, "23505");
+    let cv = constraint_violation(&e);
+    assert_eq!(cv.constraint_name.as_deref(), Some("t_pkey"));
+    assert_eq!(cv.table_name.as_deref(), Some("t"));
+    assert_eq!(cv.detail.as_deref(), Some("Key (id)=(2) already exists."));
+}
+
+#[test]
+fn upsert_that_writes_a_row_twice_has_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 1), (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+    );
+    assert_eq!(e.sqlstate, "21000");
+    assert_eq!(
+        e.message,
+        "ON CONFLICT DO UPDATE command cannot affect row a second time"
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")
+    );
+}
+
+#[test]
 fn foreign_key_update_keeps_key_values_when_later_rows_reuse_registers() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")
@@ -1574,6 +1611,27 @@ fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
         let e = exec_err(&conn, sql);
         assert_eq!(constraint_violation(&e).detail.as_deref(), Some(detail), "{sql}");
     }
+}
+
+/// A BEFORE INSERT trigger reads NULL in NEW for a key that the statement does not give, and
+/// the statement checks the key after the triggers. The expected text is PostgreSQL 18's.
+#[test]
+fn not_null_detail_shows_the_null_key_that_a_before_insert_trigger_read() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, b int)",
+        "CREATE FUNCTION copy_id() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.b := COALESCE(NEW.id, 0); RETURN NEW; END $$",
+        "CREATE TRIGGER t_copy BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_id()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "INSERT INTO t (b) VALUES (5)");
+    assert_eq!(e.sqlstate, "23502", "{e}");
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some("Failing row contains (null, 0).")
+    );
 }
 
 /// Values longer than 64 bytes are cut. Each expected text is PostgreSQL 18's.
@@ -3937,10 +3995,11 @@ fn foreign_key_to_a_key_of_its_own_table_with_a_missing_column_fails_for_the_key
         "CREATE TABLE t (a int, b int REFERENCES t (a), UNIQUE (ctid))",
         "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (zz))",
         "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (zz) REFERENCES t)",
-        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)",
     ] {
         assert_eq!(exec_err(&conn, sql).sqlstate, "42703", "{sql}");
     }
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)";
+    assert_eq!(exec_err(&conn, sql).sqlstate, "0A000");
 }
 
 /// PostgreSQL drops both keys with the column. tursopg cannot drop a key.
@@ -4169,6 +4228,33 @@ fn a_type_that_an_index_converts_to_is_not_dropped() {
         );
         conn.execute("INSERT INTO t VALUES (1)").unwrap();
     }
+}
+
+/// DROP SCHEMA ... CASCADE cannot drop a column of another schema. Its error names the
+/// schema, and its DETAIL lists each object that depends on a type of the schema.
+#[test]
+fn drop_schema_cascade_lists_the_objects_that_use_its_types() {
+    let (_io, conn) = pg_connection();
+    for statement in [
+        "CREATE SCHEMA s",
+        "CREATE DOMAIN s.a AS int",
+        "CREATE DOMAIN s.b AS int",
+        "CREATE TABLE t (x s.a)",
+    ] {
+        conn.execute(statement).unwrap();
+    }
+    let e = exec_err(&conn, "DROP SCHEMA s CASCADE");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.message,
+        "DROP SCHEMA \"s\" CASCADE is not supported when an object of another schema depends \
+         on an object of the schema"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("column x of table t depends on type s.a")
+    );
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
 }
 
 /// DROP TYPE lists each object that uses the type, in PostgreSQL's order: the
