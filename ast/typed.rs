@@ -248,7 +248,6 @@ pub enum UnifyKind {
     Intersect,
     Except,
     Values,
-    JoinUsing,
 }
 
 /// How a query's result list is used.
@@ -271,6 +270,8 @@ pub struct FunctionProperties {
     /// Returns NULL when an argument is NULL. The engine then skips the call.
     pub strict: bool,
     pub volatility: FunctionVolatility,
+    /// Returns any number of rows, as generate_series does (pg_proc.proretset).
+    pub returns_set: bool,
     /// The declared result type. The call node can have another type.
     /// Example: the cast `x::varchar(5)` has the type varchar(5), but its function returns varchar.
     pub result: DialectType,
@@ -458,7 +459,8 @@ pub enum RowSource {
     /// One function call, with the type that the call returns. Example:
     /// `generate_series(1, 3) AS g(n)`.
     Function(TypeId),
-    /// A subquery, a CTE, VALUES or a function WITH ORDINALITY: no catalog has a type of its rows.
+    /// A subquery, a CTE, VALUES, several functions or a function WITH ORDINALITY: no catalog has
+    /// a type of its rows.
     Query,
     /// A virtual table that is not a function call, by its name. Example: `pg_class` in the
     /// PostgreSQL frontend.

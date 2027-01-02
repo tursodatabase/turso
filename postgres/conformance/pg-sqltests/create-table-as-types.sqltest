@@ -98,3 +98,69 @@ expect {
     a
     b
 }
+
+test create-table-as-with-a-repeated-column-name {
+    CREATE TABLE c AS SELECT 1 AS a, 2 AS a;
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
+}
+
+test create-table-as-of-unnest-of-several-arrays {
+    CREATE TABLE c AS SELECT * FROM unnest(ARRAY[1, 2], ARRAY['x', 'y']);
+}
+@sqlstate 42701
+expect error {
+    column "unnest" specified more than once
+}
+
+test create-table-as-with-two-columns-without-a-name {
+    CREATE TABLE c AS SELECT 1, 2;
+}
+@sqlstate 42701
+expect error {
+    column "\?column\?" specified more than once
+}
+
+test create-table-as-of-a-table-that-exists-with-a-repeated-column-name {
+    CREATE TABLE c (x int);
+    CREATE TABLE c AS SELECT 1 AS a, 2 AS a;
+}
+@sqlstate 42P07
+expect error {
+    relation "c" already exists
+}
+
+test create-table-as-with-column-names-that-differ-in-case {
+    CREATE TABLE c AS SELECT 1 AS a, 2 AS "A";
+    SELECT a, "A" FROM c;
+}
+expect {
+    1|2
+}
+
+test create-table-as-of-unnest-of-several-arrays-with-column-names {
+    CREATE TABLE c AS SELECT * FROM unnest(ARRAY[1, 2], ARRAY['x', 'y']) AS u (n, v);
+    SELECT n, v FROM c ORDER BY n;
+}
+expect {
+    1|x
+    2|y
+}
+
+test create-table-as-of-a-subquery-over-unnest-of-several-arrays {
+    CREATE TABLE c AS SELECT * FROM (SELECT * FROM unnest(ARRAY[1], ARRAY[2])) s;
+}
+@sqlstate 42701
+expect error {
+    column "unnest" specified more than once
+}
+
+test create-table-as-of-a-cte-with-a-repeated-column-name {
+    CREATE TABLE c AS WITH w AS (SELECT 1 AS a, 2 AS a) SELECT * FROM (SELECT * FROM w) s;
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
+}

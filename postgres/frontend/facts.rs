@@ -12,6 +12,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: true,
         join_condition_reads_only_tables_since_comma: true,
+        using_makes_new_column: true,
         returning_uses_table_name: false,
         cte_body_sees_queries_around_its_use: false,
         plain_with_query_sees_itself_and_later_queries: false,
@@ -19,6 +20,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // since PostgreSQL 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
         parenthesized_join_names_row_ids: false,
+        repeated_columns_get_new_names: false,
         binding_stops_at_first_error: true,
         checks_window_clause: true,
         trigger_body_looks_up_tables_as_statement: true,

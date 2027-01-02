@@ -37,6 +37,18 @@ pub struct NameFacts {
     /// PostgreSQL fails, because JOIN binds tighter than a comma there.
     pub join_condition_reads_only_tables_since_comma: bool,
 
+    /// Whether the column that a JOIN USING or NATURAL JOIN merges is a new column of the join.
+    /// A dialect with a typer must say true, and a dialect without one must say false: the typer
+    /// makes the value of the new column, and a typed statement cannot read SQLite's
+    /// [crate::ast::Expr::MergedColumn].
+    ///
+    /// Example: `a (x, i) FULL JOIN b (y, i) USING (i)`. In PostgreSQL `i` is a new column, so
+    /// `*` gives `i, x, y`, and `a.*` gives the column `a.i`. In SQLite it is the column of `a`
+    /// with another value, so `*` gives `x, i, y`, and `i` in `a.*` is `COALESCE(a.i, b.i)` (in
+    /// SQLite 3.50; SQLite 3.54 gives `a.i`). It also decides the order of the columns of NATURAL
+    /// JOIN, and whether `*` of a parenthesized join keeps another column with the merged name.
+    pub using_makes_new_column: bool,
+
     /// Whether RETURNING names the written row by the table name of the target, not by its
     /// alias. Example: `DELETE FROM t AS x RETURNING t.a` works in SQLite and `x.a` fails. In
     /// PostgreSQL `x.a` works and `t.a` fails. If true, a name with a schema, such as
@@ -66,6 +78,13 @@ pub struct NameFacts {
     /// Example: in SQLite, `x JOIN (a JOIN b) NATURAL JOIN (c JOIN d)` has the join condition
     /// `a.rowid = c.rowid`. PostgreSQL matches only the columns that `*` expands to.
     pub parenthesized_join_names_row_ids: bool,
+
+    /// Whether a column of a query gets a new name when an earlier column has its name, in a
+    /// subquery in FROM and in CREATE TABLE AS. Example: `SELECT a FROM (SELECT 1 AS a, 2 AS a)`
+    /// reads the first column in SQLite, because the second one is `a:1`. In PostgreSQL both are
+    /// `a`, so the name fails with 42702, and `CREATE TABLE c AS SELECT 1 AS a, 2 AS a` fails
+    /// with 42701.
+    pub repeated_columns_get_new_names: bool,
 
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
@@ -297,11 +316,13 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: false,
         join_condition_reads_only_tables_since_comma: false,
+        using_makes_new_column: false,
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
+        repeated_columns_get_new_names: true,
         binding_stops_at_first_error: false,
         checks_window_clause: false,
         trigger_body_looks_up_tables_as_statement: false,

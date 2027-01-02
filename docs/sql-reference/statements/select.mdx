@@ -228,6 +228,8 @@ Joins on the specified column that must exist in both tables. The shared column 
 SELECT * FROM orders JOIN customers USING (customer_id);
 ```
 
+With SQLite syntax `SELECT *` gives the shared column in its place in the left table. In the PostgreSQL frontend it gives the shared columns first, as in PostgreSQL. Two statements work with SQLite syntax and fail in the PostgreSQL frontend: `USING (i, i)`, and `USING (i)` when one side of the join has two columns named `i`.
+
 ### Multi-Table Joins
 
 ```sql
@@ -483,6 +485,11 @@ alias, a column reference gets its name as written: `SELECT t.X` names it `X`, a
 In a trigger, `NEW.x` and `OLD.x` name it `x`. Other expressions get their text as the
 name. A view and CREATE TABLE AS name a column reference by the column it reads instead,
 so there `rowid` gets the name of the `INTEGER PRIMARY KEY` column.
+
+When two columns have the same name, the later one gets a number, as in SQLite: `CREATE TABLE
+c AS SELECT 1 AS a, 2 AS a` makes the columns `a` and `a:1`, and `SELECT a FROM (SELECT 1 AS
+a, 2 AS a)` reads the first column. In the PostgreSQL frontend, as in PostgreSQL, the first
+statement fails with SQLSTATE `42701` and the second with `42702` (ambiguous name).
 
 ## Common Table Expressions (CTE)
 

@@ -628,12 +628,14 @@ fn bind_update_clauses(
         connection,
     )?;
     row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
+    check_update_from_table_names(from_tables.joined_tables(), connection.as_ref())?;
     // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
     // a column name that already appears in another FROM-side table without being
     // deduplicated. This proactive check mirrors what SQLite does even when no
-    // unqualified column reference appears in the query.
-    if !from_tables.joined_tables().is_empty() {
-        check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
+    // unqualified column reference appears in the query. In PostgreSQL only a
+    // reference to such a column can be ambiguous.
+    if !resolver.facts().names.using_makes_new_column {
+        check_update_from_using_columns(from_tables.joined_tables(), connection.as_ref())?;
     }
 
     // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
@@ -1417,22 +1419,15 @@ fn collect_indexes_to_update(
     Ok(indexes_to_update)
 }
 
-/// Proactive column-ambiguity check for UPDATE FROM.
+/// Rejects an UPDATE FROM with the same table identifier more than once in the
+/// FROM clause (duplicate unaliased tables or duplicate aliases, e.g. FROM t2, t2).
 ///
-/// SQLite rejects UPDATE FROM when:
-/// 1. The same table identifier appears more than once in the FROM clause
-///    (duplicate unaliased tables or duplicate aliases).
-/// 2. A NATURAL JOIN or USING deduplicates a column, but another table in
-///    the FROM graph also exposes that column without deduplication.
-///
-/// In a regular SELECT these are only caught when an unqualified reference
-/// is resolved, but UPDATE FROM checks eagerly regardless of whether the
-/// column is actually referenced.
-fn check_update_from_column_ambiguity(
+/// In a regular SELECT this is only caught when a column reference is resolved,
+/// but UPDATE FROM checks eagerly.
+fn check_update_from_table_names(
     joined_tables: &[JoinedTable],
     connection: &Connection,
 ) -> crate::Result<()> {
-    // Check 1: reject duplicate table identifiers (e.g. FROM t2, t2).
     for (i, table) in joined_tables.iter().enumerate() {
         if joined_tables[..i]
             .iter()
@@ -1448,10 +1443,18 @@ fn check_update_from_column_ambiguity(
             );
         }
     }
+    Ok(())
+}
 
-    // Check 2: for each USING/NATURAL-deduplicated column, verify that no
-    // other table in the FROM graph (preceding or following) exposes the
-    // same column without its own deduplication.
+/// Rejects an UPDATE FROM where USING or NATURAL JOIN merges a column, and at least two
+/// other tables in the FROM clause have the column without a USING of their own.
+/// Example: `FROM a JOIN b USING (id) JOIN c ON c.z = a.u`, where `a` and `c` both have `id`.
+///
+/// In a SELECT only a reference to `id` fails. SQLite's UPDATE FROM fails also without one.
+fn check_update_from_using_columns(
+    joined_tables: &[JoinedTable],
+    connection: &Connection,
+) -> crate::Result<()> {
     for (i, table) in joined_tables.iter().enumerate() {
         let using = match &table.join_info {
             Some(info) if !info.using.is_empty() => &info.using,

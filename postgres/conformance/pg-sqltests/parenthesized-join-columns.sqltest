@@ -80,23 +80,15 @@ test parenthesized-join-has-no-row-id-column {
 expect error {
 }
 
-# FIXME(pg-typer-hooks): the column that a FULL JOIN USING merges is COALESCE
-# of the two columns. tursopg has no typed COALESCE for it.
 @setup tables
-@compat-gap "syntax:join-using"
 test parenthesized-full-join-with-using {
     SELECT y FROM pc JOIN (pa FULL JOIN ca USING (x)) ON pc.k = pa.x ORDER BY 1;
 }
 expect {
     10
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a column that JOIN USING merges from several tables
-}
 
 @setup tables
-@compat-gap "syntax:join-using"
 test star-of-a-full-join-with-using {
     SELECT * FROM pa FULL JOIN ca USING (x) ORDER BY 1;
 }
@@ -104,7 +96,36 @@ expect {
     1|10
     2|20
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a column that JOIN USING merges from several tables
+
+# `i` has the value of `pa.x`, so both result columns with the name `x` are one value.
+@setup tables
+test order-by-a-merged-column-of-a-parenthesized-join {
+    SELECT pa.x, x FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+    SELECT ca.x, x FROM pc CROSS JOIN (pa RIGHT JOIN ca USING (x)) ORDER BY x;
+    SELECT pa.*, x FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+    SELECT pa.x, x FROM pc CROSS JOIN (pc d CROSS JOIN (pa JOIN ca USING (x))) ORDER BY x;
+    SELECT DISTINCT pa.x AS z FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+}
+expect {
+    1|1
+    1|1
+    1|1
+    1|1
+    1|10|1
+    1|10|1
+    1|1
+    1|1
+    1|1
+    1|1
+    1
+}
+
+# In an inner join, `x` has the value of `pa.x` and not of `ca.x`.
+@setup tables
+test order-by-a-name-of-two-columns-of-a-parenthesized-join {
+    SELECT ca.x, x FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "x" is ambiguous
 }

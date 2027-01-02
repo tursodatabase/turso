@@ -13,6 +13,7 @@ use turso_core::dialect::{
     DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
     FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, NodeProperties,
     OperatorFamily, ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    UsingJoinKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -736,6 +737,16 @@ impl StatementTyper for PgStatementTyper {
         self.0.unify(inputs, contexts, place)
     }
 
+    fn merge_using_columns(
+        &mut self,
+        left: &ast::Expr,
+        right: &ast::Expr,
+        join: UsingJoinKind,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<ast::Expr> {
+        self.0.merge_using_columns(left, right, join, context)
+    }
+
     fn finish_result_list(
         &mut self,
         columns: &mut [&mut ast::Expr],
@@ -747,15 +758,11 @@ impl StatementTyper for PgStatementTyper {
 
     fn function_columns(
         &self,
-        call: &ast::Expr,
-        name: &str,
-        alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        rows_from: &ast::RowsFrom,
         clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.0
-            .function_columns(call, name, alias, columns, clause, context)
+    ) -> Result<(String, Vec<turso_core::dialect::CallColumns>)> {
+        self.0.function_columns(rows_from, clause, context)
     }
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {

@@ -575,12 +575,13 @@ fn check_select_table_ref(
         ast::SelectTable::Table(qname, ..) => {
             check_qname(qname)?;
         }
-        ast::SelectTable::TableCall(qname, args, _, _) => {
+        ast::SelectTable::TableCall(qname, args, _) => {
             check_qname(qname)?;
             for arg in args {
                 check_expr(arg)?;
             }
         }
+        ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
         ast::SelectTable::Select { select, .. } => {
             check_select_table_refs(select, check_qname, check_expr)?;
         }

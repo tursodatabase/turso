@@ -657,11 +657,11 @@ fn validate(
                     col_i.col_name.as_str(),
                     j.col_name.as_str(),
                 ) {
-                    bail_error!(
-                        DuplicateColumn,
-                        "duplicate column name: {}",
-                        j.col_name.as_str()
-                    );
+                    return Err(resolver.dialect.refusal_error(
+                        crate::dialect::Refusal::RepeatedTableColumn {
+                            column: j.col_name.as_str(),
+                        },
+                    ));
                 }
             }
         }
@@ -955,7 +955,8 @@ fn derive_ctas_schema(
         _ => None,
     };
 
-    // Collect names first, then make them unique as a FROM subquery does.
+    // Collect names first, then make them unique as a FROM subquery does in SQLite. PostgreSQL
+    // keeps the names, and [validate] then refuses a name that two columns have.
     let mut names: Vec<String> = result_columns
         .iter()
         .map(|col| {
@@ -963,7 +964,12 @@ fn derive_ctas_schema(
                 .map_or_else(|| col.expr.to_string(), String::from)
         })
         .collect();
-    crate::translate::plan::make_column_names_unique(resolver.schema().ident_rules(), &mut names);
+    if resolver.facts().names.repeated_columns_get_new_names {
+        crate::translate::plan::make_column_names_unique(
+            resolver.schema().ident_rules(),
+            &mut names,
+        );
+    }
 
     // Typed result columns come from the typer. Without a typer they are None.
     if let Some(types) = plan.result_value_types() {

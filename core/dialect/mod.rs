@@ -43,7 +43,7 @@ pub use catalog::{
     RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression, StateRows, StoredSchema,
     StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, Removal, RowCountColumn};
+pub use checks::{DialectChecks, Removal, RowCountColumn, UsingColumnProblem};
 pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
@@ -58,11 +58,11 @@ pub use funcs::{
 pub use refusal::{DropOfColumnReason, Refusal, WindowPart};
 pub use stored_sql::StoredSql;
 pub use typer::{
-    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
-    DialectTyper, DialectWindowFunc, DomainCheck, DomainConstraints, ExprClauseKind,
+    AssignKind, AssignTarget, BinaryExprSide, CallColumns, CallKind, CallResolution, CallTarget,
+    DeclaredType, DialectTyper, DialectWindowFunc, DomainCheck, DomainConstraints, ExprClauseKind,
     FunctionProperties, FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch,
     NodeProperties, OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody,
-    StatementTyper, Strategy, UnifyKind,
+    StatementTyper, Strategy, UnifyKind, UsingJoinKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};

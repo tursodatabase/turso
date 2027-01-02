@@ -10,8 +10,8 @@ use crate::{
     function::{AccumulatorFunc, AggFunc},
     schema::{
         BTreeTable, ColDef, Column, FromClauseSubquery, Index, IndexColumn,
-        ParenthesizedJoinColumnVisibility, PseudoCursorType, RecursiveCteInput, RenamedColumn,
-        Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
+        ParenthesizedJoinColumnVisibility, PseudoCursorType, RecursiveCteInput, Table,
+        ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
         collate::{expr_text_collation, CollationSeq},
@@ -1754,6 +1754,7 @@ impl JoinInfo {
 ///
 /// The source list lets the planner keep each required table column available.
 /// This is necessary when FULL JOIN produces a value from several sources.
+#[derive(Clone)]
 pub struct ResolvedColumn {
     /// The expression that returns the visible column value.
     pub expr: Expr,
@@ -1771,7 +1772,8 @@ pub(super) fn resolve_unqualified_column(
 }
 
 /// Like [resolve_unqualified_column], but ignores the `excluded` tables. `dialect` gives the
-/// error for a name that several tables have, and None gives SQLite's error.
+/// error for a name that several tables have, and None gives SQLite's error. The result follows
+/// SQLite's rules in each dialect.
 pub(super) fn resolve_unqualified_column_except(
     tables: &[JoinedTable],
     column_name: &str,
@@ -1851,7 +1853,8 @@ pub(crate) enum ColumnLookup {
     Found(usize),
     Missing,
     /// The source has more than one column with this name. A parenthesized
-    /// join can keep a copy of the name from each joined table.
+    /// join can keep a copy of the name from each joined table. In PostgreSQL
+    /// a subquery or a function in FROM can too: `unnest(a, b)`.
     Ambiguous,
 }
 
@@ -1869,7 +1872,9 @@ pub(crate) enum ColumnLookup {
 /// SELECT a FROM (SELECT 1 AS a, 2 AS a) AS s, t3;  -- ambiguous column name: a
 /// ```
 ///
-/// Query binding and view metadata both use this, so their results agree.
+/// These are SQLite's rules. Query binding and view metadata both use them, so
+/// their results agree. Where USING makes a new column, as in PostgreSQL,
+/// binding then replaces the result with the value of that column.
 pub(crate) fn unqualified_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
@@ -3741,70 +3746,21 @@ fn typed_query_output_columns(
     Ok(columns)
 }
 
-/// The columns of a subquery in FROM, and the columns whose name is not the
-/// name that the query gave them.
+/// The columns of a subquery in FROM.
 fn subquery_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<RenamedColumn>)> {
+) -> Result<alloc::Vec<Column>> {
     let mut columns = query_output_columns(plan, explicit_columns, names, resolver)?;
-    let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
-    make_column_names_unique(
-        resolver.schema().ident_rules(),
-        columns.iter_mut().map(|column| &mut column.name),
-    );
-    let renamed_columns = names_in_query
-        .into_iter()
-        .zip(&columns)
-        .enumerate()
-        .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
-        .map(|(index, (name_in_query, _))| RenamedColumn {
-            index,
-            name_in_query,
-        })
-        .try_collect::<alloc::Vec<_>>()?;
-    Ok((columns, renamed_columns))
-}
-
-/// The name that the query `plan` gave each of its output columns, which
-/// `columns` are before their names are made unique. A column that reads a
-/// renamed column of a subquery under its new name, as `SELECT *` does, has
-/// the name that the subquery gave it: the new name is not a name of the
-/// query.
-fn output_column_names_in_query(
-    plan: &Plan,
-    explicit_columns: Option<&[String]>,
-    columns: &[Column],
-) -> Vec<String> {
-    let (result_columns, table_references) = naming_select(plan);
-    columns
-        .iter()
-        .zip(result_columns)
-        .enumerate()
-        .map(|(index, (column, result_column))| {
-            if explicit_columns.is_some_and(|names| index < names.len()) {
-                return column.name.clone();
-            }
-            let Expr::Column {
-                table,
-                column: source_index,
-                ..
-            } = &result_column.expr
-            else {
-                return column.name.clone();
-            };
-            let Some((_, source)) = table_references.find_table_by_internal_id(*table) else {
-                return column.name.clone();
-            };
-            if source.columns()[*source_index].name == column.name {
-                source.column_name_in_query(*source_index).to_string()
-            } else {
-                column.name.clone()
-            }
-        })
-        .collect()
+    if resolver.facts().names.repeated_columns_get_new_names {
+        make_column_names_unique(
+            resolver.schema().ident_rules(),
+            columns.iter_mut().map(|column| &mut column.name),
+        );
+    }
+    Ok(columns)
 }
 
 /// The name of a result column without a name whose bound expression `expr` is the row of a
@@ -3971,14 +3927,12 @@ impl JoinedTable {
         resolver: &Resolver,
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
-        let (columns, renamed_columns) =
-            subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
+        let columns = subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
             plan: Box::new(plan),
             columns,
-            renamed_columns,
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
@@ -4022,8 +3976,7 @@ impl JoinedTable {
         materialize_hint: bool,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (columns, renamed_columns) =
-            subquery_output_columns(&plan, explicit_columns, names, resolver)?;
+        let columns = subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
@@ -4041,7 +3994,6 @@ impl JoinedTable {
                 name: identifier,
                 plan: Box::new(plan),
                 columns,
-                renamed_columns,
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
@@ -4084,7 +4036,7 @@ impl JoinedTable {
         explicit_columns: Option<&[String]>,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (mut columns, renamed_columns) = subquery_output_columns(
+        let mut columns = subquery_output_columns(
             query,
             explicit_columns,
             OutputColumnNames::AsWritten,
@@ -4100,7 +4052,6 @@ impl JoinedTable {
         let table = Table::RecursiveCteInput(Arc::new(RecursiveCteInput {
             name: identifier.clone(),
             columns,
-            renamed_columns,
             rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {

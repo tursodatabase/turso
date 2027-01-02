@@ -22,6 +22,18 @@ pub use ast::typed::{
     OperatorFamily, ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
+/// The join of [StatementTyper::merge_using_columns].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsingJoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+/// The name and the type of each column of one call in FROM.
+pub type CallColumns = Vec<(String, ast::ValueType)>;
+
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
 /// A `*_code` method returns a 0A000 error if the dialect cannot run what was asked for.
 #[turso_macros::delegatable(module = crate::dialect::typer)]
@@ -351,13 +363,25 @@ pub trait StatementTyper {
 
     /// Finds one common type for `inputs` and casts each to it.
     /// Example: `SELECT 1 UNION SELECT 2.5` makes both columns numeric. Also used for VALUES
-    /// rows and JOIN USING columns.
+    /// rows.
     fn unify(
         &mut self,
         inputs: &mut [&mut ast::Expr],
         contexts: &[&dyn ast::ColumnTypes],
         place: UnifyKind,
     ) -> Result<ast::ValueType>;
+
+    /// Returns the typed value of the column that JOIN USING makes of a column of each side.
+    /// Example: with an int4 `a.i` and an int8 `b.i`, `i` in `a FULL JOIN b USING (i)` is
+    /// `COALESCE(a.i::int8, b.i)`. Core typed `left = right` before.
+    /// - `left`: a column, or the value of a column that an earlier join merged.
+    fn merge_using_columns(
+        &mut self,
+        left: &ast::Expr,
+        right: &ast::Expr,
+        join: UsingJoinKind,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<ast::Expr>;
 
     /// Applies the rules of a SELECT list or a RETURNING list.
     /// Example: `SELECT 'abc'` returns a text column, because a query cannot return `unknown`.
@@ -368,20 +392,18 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// The table name and the columns of a function call in FROM.
+    /// The table name and the columns of the functions of a FROM item: one list for each call, and
+    /// with WITH ORDINALITY one more list with the ordinality column.
     /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
-    /// - `call`: the typed call, after [Self::finish_expr].
-    /// - `clause`: [ExprClauseKind::FromFunction] for a call in FROM, or
+    /// - `rows_from`: its calls are typed, after [Self::finish_expr].
+    /// - `clause`: [ExprClauseKind::FromFunction] for calls in FROM, or
     ///   [ExprClauseKind::Result] for a call that returns a set in a select list.
     fn function_columns(
         &self,
-        call: &ast::Expr,
-        name: &str,
-        alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        rows_from: &ast::RowsFrom,
         clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
+    ) -> Result<(String, Vec<CallColumns>)>;
 
     /// The type and the collation of a typed expression.
     /// Example: int4 for `a + 1` when `a` is an int4 column.

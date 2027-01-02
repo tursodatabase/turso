@@ -16,7 +16,7 @@ use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_co
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{IOResult, ImmutableRecord};
-use crate::util::{is_builtin_strict_type, normalize_ident};
+use crate::util::{exprs_are_equivalent, is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::CursorID;
 use crate::{turso_assert, turso_debug_assert};
@@ -4743,7 +4743,6 @@ impl TryClone for FromClauseSubquery {
             name: self.name.clone(),
             plan: self.plan.clone(),
             columns: self.columns.try_clone()?,
-            renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
@@ -4760,7 +4759,6 @@ impl TryClone for RecursiveCteInput {
         Ok(Self {
             name: self.name.clone(),
             columns: self.columns.try_clone()?,
-            renamed_columns: self.renamed_columns.clone(),
             rules: self.rules,
         })
     }
@@ -5160,22 +5158,26 @@ impl Table {
         }
     }
 
-    /// The name that the query gave column `index`. It differs from the name
-    /// of the column when the column is one of two columns of a subquery with
-    /// the same name: the later one is renamed, to `a:1` for `a`.
-    pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
-        let renamed_columns = match self {
-            Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
-            Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
-            Self::BTree(_) | Self::Virtual(_) => &[],
+    /// Whether a later column has the name of column `index`, so that the name is ambiguous, in
+    /// a function or a subquery in FROM. PostgreSQL has such columns: both columns of
+    /// `unnest(a, b)` are named `unnest`, and both of `(SELECT 1 AS a, 2 AS a)` are named `a`.
+    /// It is false in SQLite, where the second column of the subquery is `a:1`
+    /// ([crate::dialect::NameFacts::repeated_columns_get_new_names]). It is also false for other
+    /// tables. In a CSV table with two columns `a`, `a` is the first one.
+    pub(crate) fn has_ambiguous_name(&self, index: usize) -> bool {
+        let name = &self.columns()[index].name;
+        let is_same = |other: &str| crate::schema::ident::same(self.ident_rules(), other, name);
+        let can_repeat_names = match self {
+            Self::Virtual(table) => {
+                matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_))
+            }
+            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => true,
+            Self::BTree(_) => false,
         };
-        renamed_columns
-            .iter()
-            .find(|renamed| renamed.index == index)
-            .map_or_else(
-                || self.columns()[index].name.as_str(),
-                |renamed| renamed.name_in_query.as_str(),
-            )
+        can_repeat_names
+            && self.columns()[index + 1..]
+                .iter()
+                .any(|other| is_same(&other.name))
     }
 
     /// Whether each row has a row id that a statement can read.
@@ -5192,6 +5194,31 @@ impl Table {
             Self::FromClauseSubquery(subquery) => subquery.parenthesized_join_columns.as_deref(),
             _ => None,
         }
+    }
+
+    /// The column that USING merged in a parenthesized join, if it has the same value as the
+    /// column at `column_index`, or else `column_index`. Call it only in a dialect where USING
+    /// makes a new column ([crate::dialect::NameFacts::using_makes_new_column]).
+    /// Example: in `SELECT a.i, i FROM t CROSS JOIN (a JOIN b USING (i)) ORDER BY i`, both result
+    /// columns are `a.i`, so `i` is not ambiguous.
+    pub(crate) fn merged_column_with_same_value(&self, column_index: usize) -> usize {
+        let Self::FromClauseSubquery(subquery) = self else {
+            return column_index;
+        };
+        let (Some(join_columns), Plan::Select(select)) =
+            (&subquery.parenthesized_join_columns, &*subquery.plan)
+        else {
+            return column_index;
+        };
+        let values = &select.result_columns;
+        join_columns
+            .iter()
+            .zip(values)
+            .position(|(column, merged)| {
+                column.source.is_using()
+                    && exprs_are_equivalent(&merged.expr, &values[column_index].expr)
+            })
+            .unwrap_or(column_index)
     }
 
     pub fn columns(&self) -> &[Column] {
@@ -6158,10 +6185,6 @@ pub struct FromClauseSubquery {
     pub(crate) plan: Box<Plan>,
     /// The columns of the derived table.
     pub columns: Vec<Column>,
-    /// The columns whose name is not the name that the query gave them. It
-    /// is empty for a parenthesized join, whose `parenthesized_join_columns`
-    /// keep the names.
-    pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// Source names for a parenthesized join. SQLite stores these in
     /// `ExprList_item.zEName` when `selectExpander` handles `SF_NestedFrom`.
     ///
@@ -6185,7 +6208,7 @@ pub struct FromClauseSubquery {
 /// Name data that an outer query can use through a parenthesized join.
 #[derive(Debug, Clone)]
 pub(crate) struct ParenthesizedJoinColumn {
-    /// The name that SQLite keeps for later name binding.
+    /// The name that later name binding uses.
     pub(crate) source: ParenthesizedJoinColumnSource,
     /// The ways in which an outer query can use this column.
     pub(crate) visibility: ParenthesizedJoinColumnVisibility,
@@ -6205,7 +6228,8 @@ pub(crate) enum ParenthesizedJoinColumnVisibility {
 /// The source name of a result column from a parenthesized join.
 #[derive(Debug, Clone)]
 pub(crate) enum ParenthesizedJoinColumnSource {
-    /// SQLite inserts one name that represents all copies merged by `USING`.
+    /// The column that `USING` merges. In SQLite it stands for all merged copies. In PostgreSQL it
+    /// is a new column of the join.
     Using { column_name: String },
     /// Turso keeps these names separate because quoted names can contain dots.
     /// SQLite's dot-separated string cannot represent those names.
@@ -6277,21 +6301,8 @@ impl ParenthesizedJoinColumnSource {
 pub struct RecursiveCteInput {
     pub name: String,
     pub columns: Vec<Column>,
-    /// The columns whose name is not the name that the query gave them.
-    pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
-}
-
-/// A column of a subquery whose name is not the name that the query gave it.
-/// Of two columns with the same name, the later one gets a suffix: the second
-/// `a` is `a:1`.
-#[derive(Debug, Clone)]
-pub(crate) struct RenamedColumn {
-    /// The position of the column among the columns of the subquery.
-    pub(crate) index: usize,
-    /// The name that the query gave the column.
-    pub(crate) name_in_query: String,
 }
 
 #[derive(Debug, Clone, Copy)]
