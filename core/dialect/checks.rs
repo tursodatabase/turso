@@ -6,6 +6,29 @@ use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
+/// A column that a grouped query reads outside an aggregate, and that is not in GROUP BY.
+/// Example: `b` in `SELECT b, count(*) FROM t GROUP BY a`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UngroupedColumn {
+    /// The table, by its name or alias in the query.
+    pub table: String,
+    /// `*` for the whole row.
+    pub column: String,
+    pub place: UngroupedColumnPlace,
+}
+
+/// Where the grouped query reads the [UngroupedColumn].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UngroupedColumnPlace {
+    /// In the query itself. Example: `b` in `SELECT b, count(*) FROM t`.
+    Clause,
+    /// In a direct argument of an ordered-set aggregate. Example: `b` in
+    /// `percentile_cont(b) WITHIN GROUP (ORDER BY a)`.
+    DirectArgument,
+    /// In a subquery. Example: `b` in `SELECT (SELECT t.b), count(*) FROM t`.
+    Subquery,
+}
+
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
 ///
@@ -64,6 +87,16 @@ pub trait DialectChecks {
         table: &BTreeTable,
         references_new_table: bool,
         check_privilege: &dyn Fn(&[&str]) -> Result<()>,
+    ) -> Result<()>;
+
+    /// Checks a grouped query for an ungrouped column. Example: `SELECT a, b FROM t GROUP BY a`.
+    /// - PostgreSQL: an error (42803).
+    /// - SQLite: takes `b` from any row of the group.
+    ///
+    /// `find` returns the first ungrouped column. A dialect that accepts them does not call it.
+    fn check_ungrouped_columns(
+        &self,
+        find: &dyn Fn() -> Result<Option<UngroupedColumn>>,
     ) -> Result<()>;
 
     /// Checks a statement that names `table`.

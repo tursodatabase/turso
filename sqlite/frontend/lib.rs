@@ -374,6 +374,13 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_ungrouped_columns(
+        &self,
+        _find: &dyn Fn() -> Result<Option<turso_core::dialect::UngroupedColumn>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_removal(
         &self,
         _connection: &Connection,

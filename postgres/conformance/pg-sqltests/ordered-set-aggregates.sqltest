@@ -754,10 +754,7 @@ expect {
     12000|29996|00002
 }
 
-# PostgreSQL runs the statements below. tursopg fails on them with 0A000.
-
 @setup rows
-@compat-gap "function:percentile_disc"
 test ordered-set-aggregate-direct-argument-depends-on-a-grouped-primary-key {
     SELECT id, percentile_disc(f / 10) WITHIN GROUP (ORDER BY x) FROM os GROUP BY id ORDER BY id;
 }
@@ -769,10 +766,17 @@ expect {
     5|
     6|
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+
+@setup rows
+test ordered-set-aggregate-direct-argument-is-an-ungrouped-column {
+    SELECT percentile_disc(f) WITHIN GROUP (ORDER BY x) FROM os;
 }
+@sqlstate 42803
+expect error {
+    column "os\.f" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+# These statements work in PostgreSQL. tursopg refuses them with 0A000.
 
 @setup rows
 @compat-gap "function:percentile_disc"
@@ -787,20 +791,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     a direct argument of an ordered-set aggregate with a subquery that reads a column of an outer query
-}
-
-@setup rows
-@compat-gap "function:percentile_disc"
-test ordered-set-aggregate-direct-argument-is-an-ungrouped-column {
-    SELECT percentile_disc(f) WITHIN GROUP (ORDER BY x) FROM os;
-}
-@sqlstate 42803
-expect error {
-    column "os\.f" must appear in the GROUP BY clause or be used in an aggregate function
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
 }
 
 @setup rows

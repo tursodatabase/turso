@@ -291,6 +291,11 @@ impl SubqueryOuterReads {
 }
 
 impl<'a> BindScope<'a> {
+    /// Returns the query of the clause, and then each query around it.
+    pub(in crate::translate) fn queries(&self) -> impl Iterator<Item = &QueryBindContext> {
+        std::iter::successors(Some(self), |clause| clause.parent).filter_map(|clause| clause.query)
+    }
+
     /// The scope of the clause without its clause-specific fields: what a
     /// name in any clause of a query here can find besides the tables of the
     /// query. These are the CTEs of the WITH clauses around it. A statement
@@ -2434,10 +2439,13 @@ fn bind_typed_aggregate(
         star,
         distinct,
         args: args.into_iter().map(|arg| *arg).collect(),
+        // Each key of WITHIN GROUP is an argument, so keep a repeated key.
         order_by: if is_within_group {
-            within_group
+            sort_keys_as_stored(within_group)
         } else {
-            order_by
+            crate::util::without_repeated_keys(sort_keys_as_stored(order_by), |first, key| {
+                crate::util::exprs_are_equivalent_as_written(&first.expr, &key.expr)
+            })
         },
         within_group: is_within_group,
         filter: filter_over.filter_clause.map(|filter| *filter),
@@ -2472,6 +2480,15 @@ fn bind_typed_aggregate(
         move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
     }
     Ok(())
+}
+
+/// Writes ASC in each sort key of an aggregate that has no direction, as PostgreSQL's
+/// addTargetToSortList. So `ORDER BY a` and `ORDER BY a ASC` are equal.
+fn sort_keys_as_stored(mut keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColumn> {
+    for key in &mut keys {
+        key.order.get_or_insert(ast::SortOrder::Asc);
+    }
+    keys
 }
 
 /// Turns a call with OVER into an [ast::Typed::WindowFunc] node and puts it in the query's list

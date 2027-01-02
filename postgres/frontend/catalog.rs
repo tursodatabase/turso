@@ -34,9 +34,9 @@ use turso_core::{
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
-    ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
 };
 use turso_pg_parser::quote_identifier;
 
@@ -935,6 +935,38 @@ impl DialectChecks for PostgresDialect {
         removal: turso_core::dialect::Removal<'_>,
     ) -> Result<()> {
         crate::removal::check_removal(connection, namespace.id, removal)
+    }
+
+    fn check_ungrouped_columns(
+        &self,
+        find: &dyn Fn() -> Result<Option<turso_core::dialect::UngroupedColumn>>,
+    ) -> Result<()> {
+        let Some(turso_core::dialect::UngroupedColumn {
+            table,
+            column,
+            place,
+        }) = find()?
+        else {
+            return Ok(());
+        };
+        use turso_core::dialect::UngroupedColumnPlace as Place;
+        let (message, detail) = match place {
+            Place::Clause | Place::DirectArgument => (
+                format!(
+                    "column \"{table}.{column}\" must appear in the GROUP BY clause or be used in \
+                     an aggregate function"
+                ),
+                (place == Place::DirectArgument).then(|| {
+                    "Direct arguments of an ordered-set aggregate must use only grouped columns."
+                        .to_string()
+                }),
+            ),
+            Place::Subquery => (
+                format!("subquery uses ungrouped column \"{table}.{column}\" from outer query"),
+                None,
+            ),
+        };
+        Err(sqlstate_error(ERRCODE_GROUPING_ERROR, message, detail))
     }
 
     fn check_new_foreign_key(

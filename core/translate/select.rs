@@ -29,6 +29,7 @@ use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{
     GroupBy, NameSource, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
 };
+use crate::translate::plan_eq::BoundSubqueries;
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
     break_predicate_at_and_boundaries, check_window_base, find_named_window, parse_limit,
@@ -36,6 +37,7 @@ use crate::translate::planner::{
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::subquery::{bind_subqueries_from_values, plan_bound_query};
+use crate::translate::ungrouped_columns::GroupedQuery;
 use crate::translate::window::plan_windows;
 use crate::util::{exprs_are_equivalent, exprs_are_equivalent_as_written, normalize_ident};
 use crate::vdbe::builder::ProgramBuilderOpts;
@@ -486,6 +488,7 @@ pub(super) fn bind_select_arms(
         )?;
         // A VALUES list already has its column types.
         if select.values.is_empty() {
+            let mut unevaluated_columns = Vec::new();
             match &select.bound_clauses {
                 // The planner codes NULL for the parts of these columns that are not window calls.
                 // The typer must not check values that never run.
@@ -501,7 +504,10 @@ pub(super) fn bind_select_arms(
                     resolver.typing.finish_unevaluated_result_list(
                         &mut select.result_columns,
                         &select.table_references,
-                        |expr| keep_only_window_calls(expr, &clauses.windows, |_| true),
+                        |expr| {
+                            unevaluated_columns.push(expr.clone());
+                            keep_only_window_calls(expr, &clauses.windows, |_| true)
+                        },
                     )?;
                 }
                 // An INSERT source and a recursive CTE term keep untyped columns. They get
@@ -518,6 +524,16 @@ pub(super) fn bind_select_arms(
                     },
                     &select.table_references,
                 )?,
+            }
+            if let Some(clauses) = &mut select.bound_clauses {
+                clauses.unevaluated_columns = unevaluated_columns
+                    .into_iter()
+                    .zip(&select.result_columns)
+                    .map(|(expr, column)| ResultSetColumn {
+                        expr,
+                        ..column.clone()
+                    })
+                    .collect();
             }
         }
         Plan::Select(select)
@@ -1226,6 +1242,19 @@ fn bind_select_clauses(
             }
         }
 
+        // PostgreSQL checks DISTINCT before it looks for ungrouped columns and before it binds
+        // LIMIT. So `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b` reports that `b` is not in the
+        // select list, and not that `b` is ungrouped.
+        match &distinctness {
+            Some(ast::SelectDistinctness::Distinct) => {
+                check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
+            }
+            Some(ast::SelectDistinctness::DistinctOn(distinct_on)) => {
+                check_order_by_starts_with_distinct_on(distinct_on, &key)?;
+            }
+            Some(ast::SelectDistinctness::All) | None => {}
+        }
+
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
             parse_limit(
                 l,
@@ -1254,6 +1283,59 @@ fn bind_select_clauses(
                  a window function or DISTINCT ON is not supported"
                     .to_string(),
             ));
+        }
+        if group_by.is_some() || !query.aggregates.borrow().is_empty() {
+            let distinct_on = match &distinctness {
+                Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
+                _ => &[],
+            };
+            // The error names the first ungrouped column, so check in PostgreSQL's order: the
+            // select list, then the sort and window expressions, then HAVING.
+            resolver
+                .catalog
+                .dialect
+                .checks()
+                .check_ungrouped_columns(&|| {
+                    // The expressions of GROUP BY already have their collations. The result columns
+                    // get them later, so give them to a copy, and compare the copy.
+                    let mut columns: Vec<Expr> = plan
+                        .result_columns
+                        .iter()
+                        .map(|column| column.expr.clone())
+                        .collect();
+                    for column in &mut columns {
+                        resolver.typing.finish(
+                            column,
+                            crate::dialect::ExprClauseKind::Result,
+                            Some(&plan.table_references),
+                        )?;
+                    }
+                    let subqueries: Vec<_> = std::iter::once(&query)
+                        .chain(scope.queries())
+                        .map(|query| query.subqueries.borrow())
+                        .collect();
+                    let aggregates = query.aggregates.borrow();
+                    // `named_windows` also has the windows that no call uses.
+                    let query_windows = query.windows.borrow();
+                    let (windows, named_windows) = &*query_windows;
+                    let grouped_query = GroupedQuery {
+                        tables: &plan.table_references,
+                        subqueries: BoundSubqueries::new(
+                            subqueries.iter().map(|of_query| of_query.as_slice()),
+                        ),
+                        aggregates: &aggregates,
+                        group_exprs: group_by.as_ref().map_or(&[], |group_by| &group_by.exprs),
+                    };
+                    Ok(grouped_query.find_ungrouped_column(
+                        columns
+                            .iter()
+                            .chain(key.iter().map(|(expr, _, _)| &**expr))
+                            .chain(distinct_on.iter().map(|expr| &**expr))
+                            .chain(windows.iter().flat_map(|window| window.exprs()))
+                            .chain(named_windows.iter().flat_map(|window| window.exprs()))
+                            .chain(having_predicates.iter().flatten()),
+                    ))
+                })?;
         }
         debug_assert_bound(
             &plan,
@@ -1298,6 +1380,7 @@ fn bind_select_clauses(
         windows,
         columns_never_evaluated,
         exists_query,
+        unevaluated_columns: Vec::new(),
     }));
     Ok(Box::new(plan))
 }
@@ -1308,14 +1391,17 @@ fn bind_select_clauses(
 pub(super) struct BoundSelectClauses {
     pub(super) sequence: Option<(crate::namespace::NamespaceRef, Box<crate::schema::Sequence>)>,
     // The enclosing SELECT scopes have closed by the time we plan windows.
-    remaining_query_depth: usize,
-    distinctness: Option<ast::SelectDistinctness>,
+    pub(super) remaining_query_depth: usize,
+    pub(super) distinctness: Option<ast::SelectDistinctness>,
     /// Errors follow the original ORDER BY terms until the planner drops unused terms.
-    order_by_errors: Vec<Option<crate::LimboError>>,
-    order_by_codegen_error: Option<crate::LimboError>,
+    pub(super) order_by_errors: Vec<Option<crate::LimboError>>,
+    pub(super) order_by_codegen_error: Option<crate::LimboError>,
     pub(super) windows: Vec<crate::translate::plan::Window>,
-    columns_never_evaluated: bool,
-    exists_query: ExistsQuery,
+    pub(super) columns_never_evaluated: bool,
+    pub(super) exists_query: ExistsQuery,
+    /// The result columns of an EXISTS query before they were replaced with NULL, because nothing
+    /// computes them. Example: `a` in `EXISTS (SELECT a FROM t)`. Empty without a typer.
+    pub(super) unevaluated_columns: Vec<ResultSetColumn>,
 }
 
 impl BoundSelectClauses {
@@ -1348,6 +1434,7 @@ pub(super) fn plan_bound_select(
         mut windows,
         columns_never_evaluated,
         exists_query,
+        unevaluated_columns: _,
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
@@ -1407,9 +1494,6 @@ pub(super) fn plan_bound_select(
         .as_ref()
         .is_some_and(|gb| !gb.exprs.is_empty());
 
-    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
-        check_order_by_of_distinct_is_in_select_list(&key, plan, resolver)?;
-    }
     // Remove duplicate ORDER BY expressions, keeping the first occurrence.
     // Duplicates are semantically redundant.
     let mut i = 0;
@@ -1427,7 +1511,7 @@ pub(super) fn plan_bound_select(
 
     let distinct_on_expr_count = match distinctness {
         Some(ast::SelectDistinctness::DistinctOn(distinct_on)) => {
-            sort_by_distinct_on_exprs(distinct_on, &mut key)?
+            sort_by_distinct_on_exprs(distinct_on, &mut key)
         }
         _ => 0,
     };
@@ -2487,51 +2571,61 @@ pub(super) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::
     }
 }
 
-/// Makes the bound DISTINCT ON expressions the first ORDER BY terms and returns how many there are.
-///
-/// ORDER BY terms the query wrote keep their place, so they must start with DISTINCT ON
-/// expressions.
+/// Checks that ORDER BY starts with the DISTINCT ON expressions, in any order. ORDER BY can have
+/// fewer terms than DISTINCT ON.
 #[allow(clippy::vec_box)]
-fn sort_by_distinct_on_exprs(
-    distinct_on: Vec<Box<ast::Expr>>,
-    order_by: &mut Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
-) -> Result<usize> {
-    let mut distinct_exprs: Vec<Box<ast::Expr>> = Vec::with_capacity(distinct_on.len());
-    for expr in distinct_on {
-        if !distinct_exprs
-            .iter()
-            .any(|seen| exprs_are_equivalent_as_written(seen, &expr))
-        {
-            distinct_exprs.push(expr);
-        }
-    }
-
-    let is_distinct_expr = |expr: &ast::Expr| {
+fn check_order_by_starts_with_distinct_on(
+    distinct_on: &[Box<ast::Expr>],
+    order_by: &[(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)],
+) -> Result<()> {
+    let distinct_exprs = without_repeated_exprs(distinct_on.iter().map(|expr| &**expr));
+    let terms = without_repeated_exprs(order_by.iter().map(|(expr, _, _)| &**expr));
+    if !terms.iter().take(distinct_exprs.len()).all(|term| {
         distinct_exprs
             .iter()
-            .any(|distinct_expr| exprs_are_equivalent_as_written(distinct_expr, expr))
-    };
-    if !order_by
-        .iter()
-        .take(distinct_exprs.len())
-        .all(|(expr, _, _)| is_distinct_expr(expr))
-    {
+            .any(|expr| exprs_are_equivalent_as_written(expr, term))
+    }) {
         crate::bail_error!(
             InvalidColumnReference,
             "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         );
     }
+    Ok(())
+}
 
-    let distinct_expr_count = distinct_exprs.len();
-    for distinct_expr in distinct_exprs {
+/// Adds the DISTINCT ON expressions that ORDER BY does not have to the end of ORDER BY. Example:
+/// `DISTINCT ON (a, b) .. ORDER BY b` sorts by `b, a`. Returns the number of DISTINCT ON
+/// expressions, without the repeated ones.
+#[allow(clippy::vec_box)]
+fn sort_by_distinct_on_exprs(
+    distinct_on: Vec<Box<ast::Expr>>,
+    order_by: &mut Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
+) -> usize {
+    let distinct_exprs = without_repeated_exprs(distinct_on.iter().map(|expr| &**expr));
+    for distinct_expr in &distinct_exprs {
         if !order_by
             .iter()
-            .any(|(expr, _, _)| exprs_are_equivalent_as_written(expr, &distinct_expr))
+            .any(|(expr, _, _)| exprs_are_equivalent_as_written(expr, distinct_expr))
         {
-            order_by.push((distinct_expr, ast::SortOrder::Asc, None));
+            let term = Box::new((*distinct_expr).clone());
+            order_by.push((term, ast::SortOrder::Asc, None));
         }
     }
-    Ok(distinct_expr_count)
+    distinct_exprs.len()
+}
+
+/// Returns `exprs` without repeated expressions. The first one stays.
+fn without_repeated_exprs<'a>(exprs: impl Iterator<Item = &'a ast::Expr>) -> Vec<&'a ast::Expr> {
+    let mut unique: Vec<&ast::Expr> = Vec::new();
+    for expr in exprs {
+        if !unique
+            .iter()
+            .any(|seen| exprs_are_equivalent_as_written(seen, expr))
+        {
+            unique.push(expr);
+        }
+    }
+    unique
 }
 
 /// DISTINCT ON drops rows after every result column was computed, and in a grouped query its

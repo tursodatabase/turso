@@ -1374,6 +1374,29 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// The result columns that the query wrote. An EXISTS query replaces some of them with NULL.
+    /// This returns the ones from before that.
+    pub(super) fn written_result_columns(&self) -> &[ResultSetColumn] {
+        match self.bound_clauses.as_deref() {
+            Some(clauses) if !clauses.unevaluated_columns.is_empty() => {
+                &clauses.unevaluated_columns
+            }
+            _ => &self.result_columns,
+        }
+    }
+
+    /// The keys of DISTINCT ON. Empty after the query is planned.
+    pub(super) fn distinct_on(&self) -> &[Box<ast::Expr>] {
+        match self
+            .bound_clauses
+            .as_deref()
+            .map(|clauses| &clauses.distinctness)
+        {
+            Some(Some(ast::SelectDistinctness::DistinctOn(keys))) => keys,
+            _ => &[],
+        }
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -3915,6 +3938,25 @@ pub(super) fn default_column_name(index: usize) -> String {
 }
 
 impl JoinedTable {
+    /// The arguments of a table function in FROM. Empty for any other table.
+    /// Example: `1` and `t.a` for `generate_series(1, t.a)`.
+    pub(super) fn bound_function_arguments(&self) -> &[Expr] {
+        match &self.op {
+            Operation::Scan(Scan::VirtualTable {
+                idx_num: _,
+                idx_str: _,
+                constraints,
+            }) => constraints,
+            Operation::Scan(
+                Scan::BTreeTable { .. } | Scan::Subquery { .. } | Scan::RecursiveCteInput,
+            ) => &[],
+            Operation::Search(_)
+            | Operation::IndexMethodQuery(_)
+            | Operation::HashJoin(_)
+            | Operation::MultiIndexScan(_) => unreachable!("a bound table is a scan"),
+        }
+    }
+
     /// Returns the btree table for this table reference, if it is a BTreeTable.
     pub(super) fn btree(&self) -> Option<Arc<BTreeTable>> {
         match &self.table {
@@ -5110,6 +5152,17 @@ pub struct NamedWindowDef {
     /// The names in `bound` are bound. The first window function call that
     /// uses the window binds them (see `bind_named_window`).
     pub(super) names_bound: bool,
+}
+
+impl NamedWindowDef {
+    /// The keys of PARTITION BY and ORDER BY.
+    pub(super) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.bound.iter().flat_map(|keys| {
+            keys.partition_by
+                .iter()
+                .chain(keys.order_by.iter().map(|(expr, _, _)| expr))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

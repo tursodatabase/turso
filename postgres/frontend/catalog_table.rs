@@ -1093,12 +1093,12 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid oid, enumtypid oid, enumsortorder float4, \
+            "CREATE TABLE pg_enum (oid oid PRIMARY KEY, enumtypid oid, enumsortorder float4, \
              enumlabel name, tableoid oid HIDDEN)"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
-            "CREATE TABLE pg_init_privs (objoid oid, classoid oid, objsubid int4, \
+            "CREATE TABLE pg_init_privs (objoid oid PRIMARY KEY, classoid oid PRIMARY KEY, objsubid int4 PRIMARY KEY, \
              privtype char, initprivs _aclitem, tableoid oid HIDDEN)"
         );
         assert_eq!(

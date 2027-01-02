@@ -18,18 +18,40 @@ use crate::environment::input_function_call;
 use crate::runtime::ConnectionSession;
 use crate::typer::PgTyper;
 
-/// `CREATE TABLE` for a virtual table with the columns of the catalog or system
-/// view `name`. Each column gets its PostgreSQL type. With `tableoid`, a hidden
-/// `tableoid` column follows them.
+/// Returns the `CREATE TABLE` text of the virtual table for the catalog or system view `name`. Each
+/// column has its PostgreSQL type, and the columns of the primary key are marked PRIMARY KEY. If
+/// `tableoid` is true, the last column is a hidden `tableoid`.
 pub(crate) fn typed_schema(name: &str, tableoid: bool) -> String {
-    let mut columns: Vec<String> = relation_columns(name)
-        .iter()
-        .map(|(column, ty)| format!("{column} {ty}"))
+    let key = primary_key_of_catalog(name);
+    let mut columns: Vec<String> = (1..)
+        .zip(relation_columns(name))
+        .map(|(number, (column, ty))| {
+            let constraint = if key.contains(&number) {
+                " PRIMARY KEY"
+            } else {
+                ""
+            };
+            format!("{column} {ty}{constraint}")
+        })
         .collect();
     if tableoid {
         columns.push("tableoid oid HIDDEN".to_string());
     }
     format!("CREATE TABLE {name} ({})", columns.join(", "))
+}
+
+/// Returns the `attnum` of each primary key column of the catalog `name`. Empty for a view, and for
+/// a catalog without a primary key, such as `pg_depend`.
+fn primary_key_of_catalog(name: &str) -> &'static [i16] {
+    turso_pg_catalog::BUILTIN_CATALOGS
+        .iter()
+        .find(|catalog| catalog.name == name)
+        .and_then(|catalog| {
+            turso_pg_catalog::PG_INDEX
+                .iter()
+                .find(|index| index.indrelid == catalog.oid && index.indisprimary)
+        })
+        .map_or(&[], |index| index.indkey)
 }
 
 /// The name and the `postgres.bki` type of each column of the catalog or system
@@ -575,7 +597,7 @@ mod tests {
     fn a_catalog_column_gets_the_type_of_postgresql() {
         assert_eq!(
             typed_schema("pg_am", true),
-            "CREATE TABLE pg_am (oid oid, amname name, amhandler regproc, \
+            "CREATE TABLE pg_am (oid oid PRIMARY KEY, amname name, amhandler regproc, \
              amtype char, tableoid oid HIDDEN)"
         );
     }

@@ -221,7 +221,7 @@ impl TyperHandle {
         &self,
         columns: &mut [ResultSetColumn],
         tables: &TableReferences,
-        keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
+        keep_evaluated_parts: impl FnMut(&mut Expr) -> Result<()>,
     ) -> Result<()> {
         match &self.0 {
             Some(typing) => {
@@ -847,7 +847,7 @@ impl StatementTypingState {
         &self,
         columns: &mut [ResultSetColumn],
         tables: &TableReferences,
-        keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
+        mut keep_evaluated_parts: impl FnMut(&mut Expr) -> Result<()>,
     ) -> Result<()> {
         for column in columns.iter_mut() {
             // A parameter without a type is text here, as in any other result list.
@@ -1150,7 +1150,7 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
 
 /// Returns a copy of `call` with `levels_up` set to 0, so that the call matches when a subquery
 /// holds it. Example: in `SELECT (SELECT count(t.x)) FROM t`, `count` belongs to the outer query.
-fn aggregate_at_level_zero(call: &Expr) -> Expr {
+pub(super) fn aggregate_at_level_zero(call: &Expr) -> Expr {
     let mut call = call.clone();
     let Expr::Typed(typed) = &mut call else {
         unreachable!("a typed aggregate call is an Aggregate node");

@@ -595,6 +595,21 @@ pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
     kinds_can_match(expr1, expr2) && exprs_match(expr1, expr2, true, None)
 }
 
+/// Removes repeated keys from `keys`. The first one stays, as in PostgreSQL's ORDER BY, GROUP BY
+/// and DISTINCT ON.
+pub(crate) fn without_repeated_keys<K>(
+    keys: impl IntoIterator<Item = K>,
+    is_same_key: impl Fn(&K, &K) -> bool,
+) -> Vec<K> {
+    let mut kept: Vec<K> = Vec::new();
+    for key in keys {
+        if !kept.iter().any(|first| is_same_key(first, &key)) {
+            kept.push(key);
+        }
+    }
+    kept
+}
+
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
 pub(crate) fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
     exprs_match(expr1, expr2, false, None)
@@ -835,9 +850,6 @@ fn exprs_match(
                 column: col_2,
             },
         ) => table_of(*tbl_1, self_table) == *tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
-        // Planning gives the registers of a subquery to the copies of its
-        // expression that it walks. A copy that it does not walk, such as the
-        // call in an AggregateOfEnclosingQuery, is still the same subquery.
         (
             Expr::SubqueryResult {
                 subquery_id: id1,
@@ -852,13 +864,8 @@ fn exprs_match(
                 query_type: type2,
             },
         ) => {
-            // `(a, b) = (SELECT x, y ..)` reads x and y with two nodes of one subquery.
-            let column = |query_type: &SubqueryType| match query_type {
-                SubqueryType::RowValue { column, .. } => Some(*column),
-                _ => None,
-            };
             id1 == id2
-                && column(type1) == column(type2)
+                && reads_same_result(type1, type2)
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {
@@ -922,6 +929,57 @@ fn exprs_match(
             );
             expr1 == expr2
         }
+    }
+}
+
+/// Whether two nodes of the same subquery read the same value.
+///
+/// The ignored fields, such as registers and cursors, are set during planning. Planning does not
+/// set them in every copy of a node, for example in the call of an AggregateOfEnclosingQuery. So
+/// they can differ in two nodes that read the same value.
+fn reads_same_result(type1: &SubqueryType, type2: &SubqueryType) -> bool {
+    match (type1, type2) {
+        (SubqueryType::Exists { result_reg: _ }, SubqueryType::Exists { result_reg: _ })
+        | (SubqueryType::Array { result_reg: _ }, SubqueryType::Array { result_reg: _ }) => true,
+        // `(a, b) = (SELECT x, y ..)` has one node for x and one for y.
+        (
+            SubqueryType::RowValue {
+                column: column1,
+                result_reg_start: _,
+                num_regs: _,
+                row_count_reg: _,
+            },
+            SubqueryType::RowValue {
+                column: column2,
+                result_reg_start: _,
+                num_regs: _,
+                row_count_reg: _,
+            },
+        ) => column1 == column2,
+        // `a < ANY (SELECT x ..)` and `a > ANY (SELECT x ..)` differ only in `tests`.
+        (
+            SubqueryType::In {
+                tests: tests1,
+                row_test: row_test1,
+                cursor_id: _,
+                affinity_str: _,
+                scan: _,
+            },
+            SubqueryType::In {
+                tests: tests2,
+                row_test: row_test2,
+                cursor_id: _,
+                affinity_str: _,
+                scan: _,
+            },
+        ) => tests1 == tests2 && row_test1 == row_test2,
+        (
+            SubqueryType::Exists { .. }
+            | SubqueryType::Array { .. }
+            | SubqueryType::RowValue { .. }
+            | SubqueryType::In { .. },
+            _,
+        ) => false,
     }
 }
 

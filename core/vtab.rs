@@ -887,6 +887,26 @@ pub(crate) struct FunctionScan {
     pub(crate) ordinality: bool,
 }
 
+impl FunctionScan {
+    /// Whether both scans call the same function and return the same columns. Does not compare the
+    /// arguments.
+    pub(crate) fn has_same_columns(&self, other: &Self) -> bool {
+        let Self {
+            site,
+            code: _,
+            strict: _,
+            returns_set: _,
+            columns,
+            definitions,
+            ordinality,
+        } = self;
+        *site == other.site
+            && *columns == other.columns
+            && *definitions == other.definitions
+            && *ordinality == other.ordinality
+    }
+}
+
 struct FunctionScanCursor {
     scan: Arc<FunctionScan>,
     conn: Arc<Connection>,

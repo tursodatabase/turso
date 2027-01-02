@@ -1,0 +1,581 @@
+@database :memory:
+
+# Outside an aggregate, a grouped query can read only the columns in GROUP BY.
+
+setup t_and_u {
+    CREATE TABLE t (a int PRIMARY KEY, b text);
+    INSERT INTO t VALUES (1, 'z'), (2, 'y'), (3, 'x');
+    CREATE TABLE u (a int, b text);
+    INSERT INTO u VALUES (1, 'p'), (3, 'q'), (3, 'r');
+}
+
+@setup t_and_u
+test column-in-an-aggregate-query {
+    SELECT sum(a) + 1, 'x' FROM u;
+}
+expect {
+    8|x
+}
+
+@setup t_and_u
+test expression-of-group-by {
+    SELECT a + 1 FROM u GROUP BY a ORDER BY 1;
+    SELECT b, a + 1 FROM u GROUP BY b, a + 1 ORDER BY 1, 2;
+}
+expect {
+    2
+    4
+    p|2
+    q|4
+    r|4
+}
+
+# GROUP BY has the primary key of t, so the query can read all columns of t.
+@setup t_and_u
+test column-of-a-table-whose-primary-key-is-grouped {
+    SELECT a, b FROM t GROUP BY a ORDER BY 1;
+    SELECT t.b, count(*) FROM t JOIN u ON t.a = u.a GROUP BY t.a ORDER BY 1;
+}
+expect {
+    1|z
+    2|y
+    3|x
+    x|2
+    z|1
+}
+
+# The subquery in the select list equals the one in GROUP BY. `u.a` and `a` are the same column.
+@setup t_and_u
+test same-subquery-in-group-by {
+    SELECT (SELECT u.a FROM u WHERE u.a = v.a LIMIT 1), count(*) FROM u v GROUP BY (SELECT a FROM u WHERE a = v.a LIMIT 1) ORDER BY 1;
+    SELECT EXISTS (SELECT 1 FROM u WHERE u.a = v.a), count(*) FROM u v GROUP BY EXISTS (SELECT 1 FROM u WHERE u.a = v.a);
+    SELECT v.a IN (SELECT a FROM t WHERE t.a > v.a), count(*) FROM u v GROUP BY v.a IN (SELECT a FROM t WHERE t.a > v.a);
+    SELECT (WITH c AS (SELECT v.a AS x) SELECT x FROM c), count(*) FROM u v GROUP BY (WITH c AS (SELECT v.a AS x) SELECT x FROM c) ORDER BY 1;
+    SELECT (SELECT x FROM (SELECT v.a AS x UNION ALL SELECT 9) s ORDER BY x DESC LIMIT 1), count(*) FROM u v GROUP BY (SELECT x FROM (SELECT v.a AS x UNION ALL SELECT 9) s ORDER BY x DESC LIMIT 1);
+    SELECT (SELECT rank() OVER (ORDER BY v.a) LIMIT 1), count(*) FROM u v GROUP BY (SELECT rank() OVER (ORDER BY v.a) LIMIT 1);
+    SELECT (SELECT (SELECT v.a)) + 1, count(*) FROM u v GROUP BY (SELECT (SELECT v.a)) ORDER BY 1;
+}
+expect {
+    1|1
+    3|2
+    t|3
+    f|3
+    1|1
+    3|2
+    9|3
+    1|3
+    2|1
+    4|2
+}
+
+# PostgreSQL expands `*` before it compares two subqueries.
+@setup t_and_u
+test same-subquery-in-group-by-with-a-star {
+    SELECT EXISTS (SELECT * FROM u x WHERE x.a = v.a) FROM u v GROUP BY EXISTS (SELECT x.a, x.b FROM u x WHERE x.a = v.a) ORDER BY 1;
+    SELECT EXISTS (SELECT a, b FROM u x WHERE x.a = v.a) FROM u v GROUP BY EXISTS (SELECT x.* FROM u x WHERE x.a = v.a) ORDER BY 1;
+    SELECT (SELECT count(*) FROM (SELECT * FROM u x WHERE x.a = v.a) y) FROM u v GROUP BY (SELECT count(*) FROM (SELECT a, b FROM u x WHERE x.a = v.a) y) ORDER BY 1;
+}
+expect {
+    t
+    t
+    1
+    2
+}
+
+# PostgreSQL drops a repeated key, even with another direction. So two subqueries are equal if one
+# has `ORDER BY x.b` and the other has `ORDER BY x.b, x.b DESC`.
+@setup t_and_u
+test same-subquery-in-group-by-with-a-repeated-key {
+    SELECT (SELECT count(*) FROM u x WHERE x.a = v.a GROUP BY x.a, x.a) FROM u v GROUP BY (SELECT count(*) FROM u x WHERE x.a = v.a GROUP BY x.a) ORDER BY 1;
+    SELECT (SELECT x.b FROM u x WHERE x.a = v.a ORDER BY x.b LIMIT 1) FROM u v GROUP BY (SELECT x.b FROM u x WHERE x.a = v.a ORDER BY x.b, x.b DESC LIMIT 1) ORDER BY 1;
+    SELECT (SELECT DISTINCT ON (x.a, x.a) x.b FROM u x WHERE x.a = v.a ORDER BY x.a, x.b) FROM u v GROUP BY (SELECT DISTINCT ON (x.a) x.b FROM u x WHERE x.a = v.a ORDER BY x.a, x.b) ORDER BY 1;
+    SELECT (SELECT count(*) OVER (PARTITION BY x.a, x.a) FROM u x WHERE x.a = v.a LIMIT 1) FROM u v GROUP BY (SELECT count(*) OVER (PARTITION BY x.a) FROM u x WHERE x.a = v.a LIMIT 1) ORDER BY 1;
+    SELECT (SELECT string_agg(x.b, ',' ORDER BY x.b, x.b) FROM u x WHERE x.a = v.a) FROM u v GROUP BY (SELECT string_agg(x.b, ',' ORDER BY x.b) FROM u x WHERE x.a = v.a) ORDER BY 1;
+    SELECT (SELECT v.a UNION SELECT 9 ORDER BY 1, 1 LIMIT 1) FROM u v GROUP BY (SELECT v.a UNION SELECT 9 ORDER BY 1 LIMIT 1) ORDER BY 1;
+}
+expect {
+    1
+    2
+    p
+    q
+    p
+    q
+    1
+    2
+    p
+    q,r
+    1
+    3
+}
+
+@setup t_and_u
+test same-subquery-in-group-by-with-a-written-sort-order {
+    SELECT (SELECT string_agg(x.b, ',' ORDER BY x.b ASC NULLS LAST) FROM u x WHERE x.a = v.a) FROM u v GROUP BY (SELECT string_agg(x.b, ',' ORDER BY x.b) FROM u x WHERE x.a = v.a) ORDER BY 1;
+    SELECT (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x.b) FROM u x WHERE x.a = v.a) FROM u v GROUP BY (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x.b ASC) FROM u x WHERE x.a = v.a) ORDER BY 1;
+}
+expect {
+    p
+    q,r
+    p
+    q
+}
+
+@setup t_and_u
+test same-subquery-in-group-by-with-distinct-on-in-the-order-of-order-by {
+    SELECT (SELECT DISTINCT ON (x.a, x.b) x.b FROM u x WHERE x.a = v.a ORDER BY x.b, x.a LIMIT 1) FROM u v GROUP BY (SELECT DISTINCT ON (x.b, x.a) x.b FROM u x WHERE x.a = v.a ORDER BY x.b, x.a LIMIT 1) ORDER BY 1;
+}
+expect {
+    p
+    q
+}
+
+@setup t_and_u
+test aggregate-of-the-outer-query-in-a-subquery {
+    SELECT (SELECT s FROM (SELECT sum(v.a) AS s) x) FROM u v;
+    SELECT (SELECT max(v.a) FROM u HAVING max(v.b) > '') FROM u v;
+    SELECT (WITH c AS (SELECT sum(v.a) AS s) SELECT (SELECT s FROM c)) FROM u v;
+    SELECT (SELECT s FROM u, LATERAL (SELECT u.a + sum(v.a) AS s) x ORDER BY 1 LIMIT 1) FROM u v;
+}
+expect {
+    7
+    3
+    7
+    8
+}
+
+@setup t_and_u
+test aggregate-query-with-a-subquery-in-limit-of-a-union {
+    SELECT (SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT (SELECT 1)), count(*) FROM u;
+}
+expect {
+    1|3
+}
+
+# Each aggregate is written in a subquery, but it reads only `v`, so the outer query computes it.
+# Its argument is a subquery too.
+@setup t_and_u
+test aggregate-of-the-outer-query-with-a-subquery-in-its-direct-argument {
+    SELECT (SELECT percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY v.a)) FROM u v;
+}
+expect {
+    3
+}
+
+@setup t_and_u
+test aggregate-of-the-outer-query-with-a-subquery-in-its-argument {
+    SELECT (SELECT max((SELECT v.a))) FROM u v GROUP BY (SELECT max((SELECT 1)));
+}
+expect {
+    3
+}
+
+@setup t_and_u
+test aggregate-of-the-outer-query-in-a-grouped-subquery {
+    SELECT (SELECT max((SELECT v.a)) + count(*) FROM u) FROM u v;
+    SELECT (SELECT max((SELECT v.a)) FROM u GROUP BY u.b HAVING u.b = 'p') FROM u v;
+}
+expect {
+    6
+    3
+}
+
+@setup t_and_u
+test aggregate-of-the-outer-query-in-a-with-query {
+    SELECT (WITH d AS (SELECT max((SELECT v.a)) AS m) SELECT m FROM d) FROM u v;
+}
+expect {
+    3
+}
+
+test column-of-a-catalog-whose-primary-key-is-grouped {
+    SELECT nspname, count(*) FROM pg_namespace WHERE nspname = 'pg_catalog' GROUP BY oid;
+    SELECT relname, count(*) FROM pg_class WHERE relname = 'pg_type' GROUP BY oid;
+    SELECT attname, count(*) FROM pg_attribute WHERE attrelid = 'pg_type'::regclass AND attnum = 2 GROUP BY attrelid, attnum;
+}
+expect {
+    pg_catalog|1
+    pg_type|1
+    typname|1
+}
+
+test error-ungrouped-column-of-a-catalog-with-a-part-of-its-primary-key-grouped {
+    SELECT attname, count(*) FROM pg_attribute GROUP BY attrelid;
+}
+@sqlstate 42803
+expect error {
+    column "pg_attribute\.attname" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-select-list {
+    SELECT a, sum(a) FROM u;
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-select-list-with-group-by {
+    SELECT a FROM u GROUP BY b;
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-order-by {
+    SELECT b FROM u GROUP BY b ORDER BY a;
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-order-by-aggregate {
+    SELECT a FROM u ORDER BY sum(a);
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-having {
+    SELECT b FROM u GROUP BY b HAVING a > 1;
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-window {
+    SELECT b, rank() OVER (ORDER BY a) FROM u GROUP BY b;
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-window-that-no-call-uses {
+    SELECT b FROM u GROUP BY b WINDOW w AS (ORDER BY a);
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-in-another-expression {
+    SELECT a + 2 FROM u GROUP BY a + 1;
+}
+@sqlstate 42803
+expect error {
+    column "u\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-of-a-table-whose-primary-key-is-not-grouped {
+    SELECT a, b FROM t GROUP BY b;
+}
+@sqlstate 42803
+expect error {
+    column "t\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-primary-key-of-another-table {
+    SELECT u.b, count(*) FROM t JOIN u ON t.a = u.a GROUP BY t.a;
+}
+@sqlstate 42803
+expect error {
+    column "u\.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-subquery {
+    SELECT (SELECT v.a), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-subquery-in-group-by-that-differs {
+    SELECT (SELECT max(b) FROM u WHERE u.a = v.a) FROM u v GROUP BY (SELECT min(b) FROM u WHERE u.a = v.a);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-select-list-of-exists {
+    SELECT EXISTS (SELECT v.a FROM u), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-exists-is-not-the-value {
+    SELECT EXISTS (SELECT v.a), count(*) FROM u v GROUP BY (SELECT v.a);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-in-an-aggregate-of-the-subquery {
+    SELECT (SELECT sum(v.a + u.a) FROM u) FROM u v GROUP BY v.b;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-next-to-an-outer-aggregate {
+    SELECT (SELECT s FROM (SELECT sum(v.a) AS s, v.b) x) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.b" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-in-an-argument-of-a-function-in-from {
+    SELECT (SELECT max(n) FROM generate_series(1, v.a) n), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-in-a-function-that-differs-from-group-by {
+    SELECT (SELECT max(n) FROM generate_series(1, v.a) n) FROM u v GROUP BY (SELECT max(n) FROM generate_series(2, v.a) n);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-alias-differs-from-group-by {
+    SELECT (SELECT max(x.a) FROM u x WHERE x.a = v.a) FROM u v GROUP BY (SELECT max(y.a) FROM u y WHERE y.a = v.a);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-window-name-differs-from-group-by {
+    SELECT (SELECT rank() OVER (ORDER BY v.a) FROM u LIMIT 1) FROM u v GROUP BY (SELECT rank() OVER w FROM u WINDOW w AS (ORDER BY v.a) LIMIT 1);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-exists-list-differs-from-group-by {
+    SELECT EXISTS (SELECT x.a FROM u x WHERE x.a = v.a) FROM u v GROUP BY EXISTS (SELECT x.b FROM u x WHERE x.a = v.a);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+@setup t_and_u
+test error-ungrouped-column-sort-order-differs-from-group-by {
+    SELECT (SELECT string_agg(x.b, ',' ORDER BY x.b DESC) FROM u x WHERE x.a = v.a) FROM u v GROUP BY (SELECT string_agg(x.b, ',' ORDER BY x.b) FROM u x WHERE x.a = v.a);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+# The two subqueries give 3 and 0 for a = 3.
+@setup t_and_u
+test error-ungrouped-column-on-condition-is-in-where-in-group-by {
+    SELECT (SELECT count(*) FROM u x LEFT JOIN u y ON x.b = y.b AND v.a = 1) FROM u v GROUP BY (SELECT count(*) FROM u x LEFT JOIN u y ON x.b = y.b WHERE v.a = 1);
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+
+# tursopg drops a window that no call uses, so it does not check that window.
+@compat-gap "syntax:window-clause"
+@setup t_and_u
+test error-ungrouped-column-in-a-window-of-a-subquery-that-no-call-uses {
+    SELECT (SELECT 1 WINDOW w AS (ORDER BY v.a)), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+expect @tursopg {
+    1|3
+}
+
+# tursopg drops a CTE that no query uses, so it does not check that CTE.
+@compat-gap "syntax:with"
+@setup t_and_u
+test error-ungrouped-column-in-a-with-query-that-nothing-reads {
+    SELECT (WITH q AS (SELECT v.a) SELECT 1), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+expect @tursopg {
+    1|3
+}
+
+# The outer query computes percentile_cont, because it reads only `v`. So `v.a / 10.0` must be
+# grouped, even if nothing uses the window or the CTE.
+@compat-gap "syntax:window-clause"
+@setup t_and_u
+test error-ungrouped-direct-argument-in-a-window-that-no-call-uses {
+    SELECT (SELECT 1 WINDOW w AS (ORDER BY percentile_cont(v.a / 10.0) WITHIN GROUP (ORDER BY v.a))) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+}
+
+@compat-gap "syntax:with"
+@setup t_and_u
+test error-ungrouped-direct-argument-in-a-with-query-that-nothing-reads {
+    SELECT (WITH c AS (SELECT percentile_cont(v.a / 10.0) WITHIN GROUP (ORDER BY v.a)) SELECT 1) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+}
+
+# PostgreSQL refuses this, because CROSS JOIN and a comma are written differently. tursopg does not
+# keep which one is written. The two subqueries give the same value.
+@compat-gap "syntax:cross-join"
+@setup t_and_u
+test error-ungrouped-column-cross-join-is-a-comma-in-group-by {
+    SELECT (SELECT count(*) FROM u x CROSS JOIN t WHERE x.a = v.a) FROM u v GROUP BY (SELECT count(*) FROM u x, t WHERE x.a = v.a) ORDER BY 1;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+expect @tursopg {
+    3
+    6
+}
+
+@setup t_and_u
+test the-operator-of-any-and-all-decides-if-a-group-by-subquery-is-the-same {
+    SELECT v.a < ANY (SELECT a FROM t), count(*) FROM u v GROUP BY v.a < ANY (SELECT a FROM t) ORDER BY 1;
+}
+expect {
+    f|2
+    t|1
+}
+
+@setup t_and_u
+test error-ungrouped-column-any-with-another-operator-in-group-by {
+    SELECT v.a < ANY (SELECT a FROM t), count(*) FROM u v GROUP BY v.a > ANY (SELECT a FROM t);
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-any-is-not-all-in-group-by {
+    SELECT v.a = ANY (SELECT a FROM t), count(*) FROM u v GROUP BY v.a = ALL (SELECT a FROM t);
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+# tursopg drops the operand that never runs before it looks for ungrouped columns.
+@compat-gap "syntax:constant-folding"
+@setup t_and_u
+test error-ungrouped-column-in-an-operand-that-does-not-run {
+    SELECT false AND v.a = 1, count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+expect @tursopg {
+    f|3
+}
+
+# tursopg inlines the SQL function before it looks for ungrouped columns.
+@compat-gap "syntax:create-function"
+@setup t_and_u
+test error-ungrouped-column-in-an-argument-that-the-function-does-not-read {
+    CREATE FUNCTION ungrouped_seven(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 7';
+    SELECT ungrouped_seven(v.a), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+expect @tursopg {
+    7|3
+}
+
+# PostgreSQL checks DISTINCT against ORDER BY before it looks for ungrouped columns.
+@setup t_and_u
+test error-order-by-of-distinct-comes-before-the-ungrouped-column {
+    SELECT DISTINCT v.a FROM u v GROUP BY v.a ORDER BY v.b;
+}
+@sqlstate 42P10
+expect error {
+    for SELECT DISTINCT, ORDER BY expressions must appear in select list
+}
+
+@setup t_and_u
+test error-order-by-of-distinct-on-comes-before-the-ungrouped-column {
+    SELECT DISTINCT ON (v.a) v.b FROM u v GROUP BY v.a ORDER BY v.b;
+}
+@sqlstate 42P10
+expect error {
+    SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+}
+
+@setup t_and_u
+test error-order-by-of-distinct-comes-before-limit {
+    SELECT DISTINCT v.a FROM u v ORDER BY v.b LIMIT nosuch;
+}
+@sqlstate 42P10
+expect error {
+    for SELECT DISTINCT, ORDER BY expressions must appear in select list
+}
+
+@setup t_and_u
+test distinct-on-with-an-order-by-that-repeats-a-term {
+    SELECT count(*) FROM (SELECT DISTINCT ON (v.a, v.b) v.b FROM u v ORDER BY v.a, v.a, v.b) q;
+}
+expect {
+    3
+}
