@@ -1780,8 +1780,10 @@ pub unsafe extern "C" fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqli
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sqlite3_sleep(_ms: ffi::c_int) {
-    stub!();
+extern "C" fn sqlite3_sleep(ms: ffi::c_int) -> ffi::c_int {
+    let ms = ms.max(0);
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    ms
 }
 
 #[no_mangle]
@@ -3843,6 +3845,16 @@ fn set_db_err_code(db: &mut sqlite3Inner, code: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use turso_core::SessionRole;
+
+    #[test]
+    fn sleep_returns_requested_milliseconds() {
+        let start = std::time::Instant::now();
+        assert_eq!(super::sqlite3_sleep(50), 50);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(50));
+
+        assert_eq!(super::sqlite3_sleep(0), 0);
+        assert_eq!(super::sqlite3_sleep(-5), 0);
+    }
 
     #[test]
     fn structured_constraint_errors_keep_sqlite_codes() {
