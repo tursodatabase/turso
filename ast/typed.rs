@@ -77,7 +77,8 @@ pub struct ValueType {
 pub struct InSubqueryColumnTest {
     /// The operator `op`. It is `=` for IN.
     pub operator: OperatorId,
-    /// The function of `operator`.
+    /// The function of `operator`. With [crate::SubqueryColumnTests::Order], the btree comparison
+    /// function of the pair.
     pub function: FunctionId,
     pub input_collation: CollationId,
     /// The subquery's column, read as a [Typed::CaseTest], with any conversion around it.

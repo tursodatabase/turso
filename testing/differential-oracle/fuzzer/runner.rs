@@ -178,8 +178,9 @@ pub struct SimConfig {
     /// Probability that each expression-list SELECT column is generated
     /// as a window function. 0.0 disables window-function generation
     /// entirely; values up to 1.0 weight the SELECT list heavily toward
-    /// `func(...) OVER (...)` projections.
-    pub window_function_probability: f64,
+    /// `func(...) OVER (...)` projections. With `None`, the profile
+    /// decides.
+    pub window_function_probability: Option<f64>,
     /// Generate SELECT-only workloads whose CTE definitions are all recursive.
     pub recursive_cte_focus: bool,
     /// Named statement-weight mix to generate with.
@@ -226,7 +227,7 @@ impl Default for SimConfig {
             coverage: false,
             tree_mode: TreeMode::default(),
             mvcc: false,
-            window_function_probability: 0.0,
+            window_function_probability: None,
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
@@ -1381,7 +1382,7 @@ mod tests {
             coverage: false,
             tree_mode: TreeMode::default(),
             mvcc: false,
-            window_function_probability: 0.0,
+            window_function_probability: None,
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
