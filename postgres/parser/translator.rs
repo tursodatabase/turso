@@ -9851,6 +9851,16 @@ pub(crate) fn one_selected_value(parse_result: &ParseResult) -> Option<&pg_query
     else {
         return None;
     };
+    one_value(select)
+}
+
+/// The expression of `select` when it is one SELECT of one expression, other
+/// than `*`, without another clause.
+pub(crate) fn one_value(
+    select: &pg_query::protobuf::SelectStmt,
+) -> Option<&pg_query::protobuf::Node> {
+    use pg_query::protobuf::node::Node;
+
     if !crate::policy_condition::is_one_value(select) {
         return None;
     }

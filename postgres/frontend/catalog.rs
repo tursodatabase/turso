@@ -113,13 +113,18 @@ impl Dialect for PostgresDialect {
             let function = data.function(schema)?;
             // CREATE TRIGGER takes only a trigger function, and CREATE OR REPLACE
             // FUNCTION keeps the return type of a function.
-            let Some(returned) = function.definition.trigger_body() else {
+            let Some(body) = function.definition.trigger_body() else {
                 return Err(LimboError::Corrupt(format!(
                     "trigger \"{}\" executes function {}, which is not a trigger function",
                     trigger.name, function.name
                 )));
             };
-            return crate::plpgsql::write_trigger_body(returned, trigger, builder);
+            return crate::plpgsql::write_trigger_body(
+                body,
+                function.definition.volatility,
+                trigger,
+                builder,
+            );
         }
         Err(sqlite_trigger_error())
     }

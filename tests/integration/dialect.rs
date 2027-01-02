@@ -10395,6 +10395,17 @@ fn typed_before_update_trigger_sets_new() {
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
 }
 
+/// A typed statement names each of its result columns. The body of a trigger reads NEW.b in
+/// a subquery as a parameter, and the subquery names its column by the name as written.
+#[test]
+fn typed_trigger_body_names_a_column_that_reads_new() {
+    let conn = assigning_db("names-a-column-of-new.db");
+    conn.execute("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT (SELECT NEW.b); END")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
+}
+
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]
 /// nodes, as a PostgreSQL parser writes them, and when they are SQLite's `Expr::Binary` nodes.
 #[test]

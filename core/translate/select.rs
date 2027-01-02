@@ -169,6 +169,30 @@ pub(super) fn assign_insert_source(
     Ok(())
 }
 
+/// Casts the one value of `plan`, a SELECT of one value without FROM, to the type of
+/// `target`, with the typer. Example: the value of the PL/pgSQL assignment `NEW.n := '7'`
+/// becomes 7 for an int4 column.
+pub(super) fn assign_query_value(
+    plan: &mut Plan,
+    target: &crate::dialect::AssignTarget<'_>,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    let Plan::Select(select) = plan else {
+        unreachable!("the value of an assignment is a SELECT of one value");
+    };
+    let SelectPlan {
+        result_columns,
+        table_references,
+        ..
+    } = &mut **select;
+    let [column] = result_columns.as_mut_slice() else {
+        unreachable!("the value of an assignment is a SELECT of one value");
+    };
+    typing.coerce_to_column(&mut column.expr, target, Some(&*table_references))?;
+    column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
+    Ok(())
+}
+
 /// Optimize and emit bytecode for an already-prepared select plan.
 #[turso_macros::trace_stack]
 pub(super) fn emit_select_plan(
@@ -1652,7 +1676,12 @@ fn bind_result_columns(
                         (None, Some(name.into_compact_string()), written_name)
                     }
                     Some(ast::As::ReplacedColumnName(name)) => {
-                        (None, None, Some(name.into_compact_string()))
+                        let name = name.into_compact_string();
+                        (
+                            None,
+                            resolver.typing.replaced_column_name(&name),
+                            Some(name),
+                        )
                     }
                     None => {
                         // A dialect can name a column without a name after a

@@ -122,6 +122,20 @@ expect error {
     1st ORDER BY term does not match any column in the result set
 }
 
+# The same when the arms read other columns of NEW, and the term names the
+# first column of the result.
+@setup schema
+test trigger-compound-order-by-does-not-match-new-column-name-of-two-columns {
+    CREATE TABLE l(a, b);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO l SELECT new.id, 1 UNION SELECT new.x, 2 ORDER BY id;
+    END;
+    INSERT INTO t VALUES(1, 7);
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
 # An ORDER BY term of a compound SELECT matches the same NEW column however
 # the reference spells it.
 @setup schema
