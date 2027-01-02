@@ -2697,7 +2697,7 @@ fn init_source_emission<'a>(
         InsertSource::Query(select) => {
             // Multiple rows - use coroutine for value population
             let yield_reg = program.alloc_register();
-            let num_omitted_columns = columns.num_omitted_leading_columns(table.columns().len());
+            let num_omitted_columns = columns.num_omitted_leading_columns(table.columns());
             let omitted_start_reg = program.alloc_registers(num_omitted_columns.unwrap_or(0));
             let (source_start_reg, num_result_cols) = emit_insert_select_coroutine(
                 program,
@@ -2992,14 +2992,21 @@ impl InsertColumns {
         })
     }
 
-    /// The number of columns before the first column that the source gives, if the source gives
-    /// each column from there to the last of the `num_cols` columns, in the order of the table.
-    fn num_omitted_leading_columns(&self, num_cols: usize) -> Option<usize> {
-        let first = num_cols.checked_sub(self.targets.len())?;
+    /// Returns how many columns at the start of the table get no value from the source. Example for
+    /// `t(a, b, c)`: `INSERT INTO t (b, c) ..` returns 1.
+    ///
+    /// Returns None if the source does not give the last columns of the table in table order, as in
+    /// `INSERT INTO t (c, b) ..`. Also None if one of them is a generated column: the source has
+    /// only a NULL for it, and the INSERT computes the value.
+    fn num_omitted_leading_columns(&self, columns: &[Column]) -> Option<usize> {
+        let first = columns.len().checked_sub(self.targets.len())?;
         self.targets
             .iter()
             .zip(first..)
-            .all(|(target, column)| matches!(target, InsertTarget::Column(i) if *i == column))
+            .all(|(target, column)| {
+                matches!(target, InsertTarget::Column(i) if *i == column)
+                    && !columns[column].is_generated()
+            })
             .then_some(first)
     }
 }
