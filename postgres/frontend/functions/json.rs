@@ -1088,18 +1088,18 @@ mod test_values;
 pub(super) mod tests {
     use std::cell::RefCell;
 
-    use turso_core::{DialectError, LimboError};
     use turso_pg_catalog::PgType;
 
     use super::test_values::{ARRAYS, DATETIMES, OBJECTS, OBJECTS_OF_TWO_ARRAYS, VARIADIC};
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::{array, ints};
     use crate::functions::jsonfuncs::tests::assert_value;
     use crate::functions::numeric::numeric_in_internal;
     use crate::functions::rowtypes::heap_form_tuple;
     use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
-    use crate::functions::tests::{call, error_of, i, row_of, run};
+    use crate::functions::tests::{call, error_of, i, row_of, run, Raised};
     use crate::functions::{oid_function_call, FixedSession, Internal, Site};
 
     pub(in crate::functions) const BOOL: Oid = 16;
@@ -1153,11 +1153,8 @@ pub(super) mod tests {
     }
 
     /// The error of the port of `symbol`.
-    pub(in crate::functions) fn error_typed(symbol: &str, args: &[(Oid, Value)]) -> DialectError {
-        match call_typed(symbol, args).unwrap_err() {
-            LimboError::Dialect(error) => *error,
-            other => panic!("{other:?}"),
-        }
+    pub(in crate::functions) fn error_typed(symbol: &str, args: &[(Oid, Value)]) -> PgError {
+        PgError::expect(&call_typed(symbol, args).unwrap_err()).clone()
     }
 
     /// The result of the aggregate with the transition function
@@ -1211,11 +1208,10 @@ pub(super) mod tests {
         final_function: &str,
         types: &[Oid],
         rows: &[&[Value]],
-    ) -> (&'static str, String) {
-        match aggregate(transition, final_function, types, rows).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    ) -> Raised {
+        aggregate(transition, final_function, types, rows)
+            .unwrap_err()
+            .into()
     }
 
     /// `json_in` keeps the text, with its white space.
@@ -1367,14 +1363,14 @@ pub(super) mod tests {
         let record = heap_form_tuple(RECORD, -1, [i(0)].iter());
         let error = error_typed("to_json", &[(RECORD, record)]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("42809", "record type has not been registered")
         );
         // A type that is not built-in.
         assert_eq!(error_typed("to_json", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_json", &[(INVALID_OID, i(0))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine input data type")
         );
     }
@@ -1430,7 +1426,7 @@ pub(super) mod tests {
     fn json_build_object_refuses_a_bad_key() {
         let error = error_typed("json_build_object", &[(UNKNOWN, t("a"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.hint.as_deref()),
+            (error.code.as_str(), error.message.as_str(), error.hint.as_deref()),
             (
                 "22023",
                 "argument list must have even number of elements",
@@ -1441,13 +1437,13 @@ pub(super) mod tests {
         );
         let error = error_typed("json_build_object", &[(UNKNOWN, Value::Null), (INT4, i(1))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22004", "null value not allowed for object key")
         );
         for (oid, key) in [(JSON, t("{\"a\":1}")), (JSONB, jsonb("[1]"))] {
             let error = error_typed("json_build_object", &[(oid, key), (INT4, i(1))]);
             assert_eq!(
-                (error.code, error.message.as_str()),
+                (error.code.as_str(), error.message.as_str()),
                 (
                     "22023",
                     "key value must be scalar, not array, composite, or json"
@@ -1456,7 +1452,7 @@ pub(super) mod tests {
         }
         let error = error_typed("json_build_array", &[(INT4, i(1)), (INVALID_OID, i(1))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine data type for argument 2")
         );
     }
@@ -1618,7 +1614,7 @@ pub(super) mod tests {
         let args = [(INT4ARRAY, ints("{1}")), (INT4, i(1))];
         let error = error_typed("json_build_object", &args);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             (
                 "22023",
                 "key value must be scalar, not array, composite, or json"

@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use turso_core::ast;
-use turso_core::schema::RelationKind;
 use turso_core::Value;
 use turso_pg_catalog::{Oid, PgClass, PG_ATTRIBUTE, PG_AUTHID};
 
 use crate::catalog_array::{parse_text_array_of_texts, text_array_literal};
+use crate::classes::ClassKind;
 
 /// The oid that stands for `PUBLIC`, every role, which the text form writes
 /// as an empty name. PostgreSQL's `ACL_ID_PUBLIC`.
@@ -88,13 +88,14 @@ impl Privileges {
         .union(Self::REFERENCES);
 
     /// Every privilege that a relation of `kind` has.
-    fn all_on(kind: RelationKind) -> Self {
+    fn all_on(kind: ClassKind) -> Self {
         match kind {
-            RelationKind::Sequence => Self::SEQUENCE,
-            RelationKind::Table
-            | RelationKind::View
-            | RelationKind::MaterializedView
-            | RelationKind::Index => Self::RELATION,
+            ClassKind::Sequence => Self::SEQUENCE,
+            ClassKind::Table
+            | ClassKind::View
+            | ClassKind::MaterializedView
+            | ClassKind::Index
+            | ClassKind::CompositeType => Self::RELATION,
         }
     }
 
@@ -102,8 +103,8 @@ impl Privileges {
     /// takes away, on a relation of `kind`. As in PostgreSQL, `ALL` is every
     /// privilege of the kind, and a privilege the kind does not have, such
     /// as INSERT on a sequence, is left out.
-    pub(crate) fn named_on(kind: RelationKind, privileges: &[ast::Privilege]) -> Self {
-        Self::named_of(Self::all_on(kind), privileges)
+    pub(crate) fn named_on(kind: impl Into<ClassKind>, privileges: &[ast::Privilege]) -> Self {
+        Self::named_of(Self::all_on(kind.into()), privileges)
     }
 
     /// The privileges of `privileges` that are among `all`, the privileges
@@ -244,8 +245,8 @@ pub(crate) struct Acl {
 impl Acl {
     /// The list a relation has before any `GRANT`, which PostgreSQL's
     /// `acldefault` gives: the owner holds every privilege of the kind.
-    pub(crate) fn default_for(kind: RelationKind, owner: i64) -> Self {
-        Self::default_for_owner(owner, Privileges::all_on(kind))
+    pub(crate) fn default_for(kind: impl Into<ClassKind>, owner: i64) -> Self {
+        Self::default_for_owner(owner, Privileges::all_on(kind.into()))
     }
 
     /// The list of an object that `owner` owns and that has not been
@@ -573,6 +574,7 @@ impl ColumnAcls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use turso_core::schema::RelationKind;
 
     const OWNER: i64 = 10;
     const READER: i64 = 16385;

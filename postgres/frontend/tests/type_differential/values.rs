@@ -160,7 +160,7 @@ fn result_values_agree_with_postgres() {
             }
             (Expected::Error(_), ValueAnswer::Error(_, _)) => "C different SQLSTATE",
             (Expected::Value(_), ValueAnswer::Error(state, _))
-                if *state == ERRCODE_FEATURE_NOT_SUPPORTED =>
+                if *state == ERRCODE_FEATURE_NOT_SUPPORTED.as_str() =>
             {
                 "D refused (0A000)"
             }

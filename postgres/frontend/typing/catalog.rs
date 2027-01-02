@@ -89,6 +89,9 @@ pub(crate) trait Catalog: Send + Sync {
     /// `pg_class.reltype` of the relation that the engine stores as `table` (`get_rel_type_id`):
     /// the type of its rows. None when the catalog has no relation for the table.
     fn reltype_of_stored_table(&self, table: &turso_ast::StoredTable) -> Option<Oid>;
+
+    /// Whether `relid` is a composite type: a `pg_class` row of relkind `c`.
+    fn relation_is_composite_type(&self, relid: Oid) -> bool;
 }
 
 /// The pg_type columns that the typer reads.

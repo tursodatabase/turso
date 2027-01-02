@@ -111,6 +111,8 @@ PgQuerySplitResult pg_query_split_with_scanner(const char* input)
     error->context   = NULL;
     error->lineno    = error_data->lineno;
     error->cursorpos = error_data->cursorpos;
+    error->sqlerrcode = error_data->sqlerrcode;
+    error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
     result.error = error;
     FlushErrorState();

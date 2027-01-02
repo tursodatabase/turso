@@ -74,7 +74,7 @@ mod tests {
         before: &[&str],
         sql: &str,
         meanwhile: &[&str],
-    ) -> (PgConnection, Option<&'static str>) {
+    ) -> (PgConnection, Option<String>) {
         let (_, db) = crate::open_database(
             ":memory:",
             None,
@@ -92,7 +92,7 @@ mod tests {
             other.execute(*sql).unwrap();
         }
         let result = stmt.run_ignore_rows();
-        (conn, result.err().map(|error| sqlstate(&error)))
+        (conn, result.err().map(|error| sqlstate(&error).to_string()))
     }
 
     fn catalog_stmt(sql: &str) -> ast::Stmt {
@@ -128,7 +128,7 @@ mod tests {
             &["CREATE INDEX i ON t (f(a))"],
         );
 
-        assert_eq!(error, Some("0A000"));
+        assert_eq!(error.as_deref(), Some("0A000"));
         // The index has the keys that the function computes.
         assert_eq!(count(&conn, "t WHERE f(a) = 6"), 1);
         conn.execute("DELETE FROM t WHERE a = 5").unwrap();
@@ -151,7 +151,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(error, Some("42501"));
+        assert_eq!(error.as_deref(), Some("42501"));
         assert_eq!(count(&conn, "generate_series(1, 1) x WHERE f(x) = 2"), 1);
     }
 
@@ -161,7 +161,7 @@ mod tests {
         let mood = "CREATE TYPE mood AS ENUM ('ok')";
         let (conn, error) = run_after_a_change(&[mood], create, &["DROP TYPE mood"]);
 
-        assert_eq!(error, Some("42704"));
+        assert_eq!(error.as_deref(), Some("42704"));
         conn.execute(mood).unwrap();
         conn.execute(create).unwrap();
         conn.execute("DROP FUNCTION f(mood)").unwrap();
@@ -179,7 +179,7 @@ mod tests {
             &["REVOKE CREATE ON SCHEMA public FROM alice"],
         );
 
-        assert_eq!(error, Some("42501"));
+        assert_eq!(error.as_deref(), Some("42501"));
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
             &["CREATE TABLE t (a int DEFAULT public.f())"],
         );
 
-        assert_eq!(error, Some("2BP01"));
+        assert_eq!(error.as_deref(), Some("2BP01"));
         conn.execute("INSERT INTO t DEFAULT VALUES").unwrap();
     }
 
@@ -215,7 +215,7 @@ mod tests {
             &[TRIGGER],
         );
 
-        assert_eq!(error, Some("2BP01"));
+        assert_eq!(error.as_deref(), Some("2BP01"));
         assert_eq!(count(&conn, "pg_trigger"), 1);
     }
 
@@ -227,7 +227,7 @@ mod tests {
             &["DROP FUNCTION keep()"],
         );
 
-        assert_eq!(error, Some("42883"));
+        assert_eq!(error.as_deref(), Some("42883"));
         assert_eq!(count(&conn, "pg_trigger"), 0);
     }
 
@@ -246,7 +246,7 @@ mod tests {
             &["CREATE ROLE bob", "ALTER TABLE t OWNER TO bob"],
         );
 
-        assert_eq!(error, Some("42501"));
+        assert_eq!(error.as_deref(), Some("42501"));
         assert_eq!(count(&conn, "pg_trigger"), 1);
     }
 }

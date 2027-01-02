@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use thiserror::Error;
 
 use crate::storage::page_cache::CacheError;
@@ -128,18 +130,36 @@ impl ConstraintViolation {
     }
 }
 
-/// An error that code of a dialect raised, which the engine carries without
-/// change. `code` is an error code that the dialect defines.
+/// An error that code of a dialect raised. The engine carries it without
+/// change and reads only its text. [`DialectErrorType`] makes it from the type
+/// of the dialect and gives that type back.
 #[derive(Debug, Clone)]
-pub struct DialectError {
-    pub code: &'static str,
-    pub message: String,
-    /// More about the error, which a dialect may report apart from the
-    /// message, such as the objects that keep it from dropping something.
-    pub detail: Option<String>,
-    /// What the user can do about the error, which a dialect may report
-    /// apart from the message.
-    pub hint: Option<String>,
+pub struct DialectError(Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for DialectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The type of the errors that the code of a dialect raises. A dialect has one
+/// such type.
+pub trait DialectErrorType: std::error::Error + Send + Sync + Sized + 'static {
+    /// The engine error that carries `self`.
+    fn encode(self) -> LimboError {
+        LimboError::Dialect(DialectError(Arc::new(self)))
+    }
+
+    /// The error that [`encode`](Self::encode) put into `error`. Panics if
+    /// another dialect raised it.
+    fn decode(error: &DialectError) -> &Self {
+        error.0.downcast_ref().unwrap_or_else(|| {
+            panic!(
+                "expected an error of the type {}: {error:?}",
+                std::any::type_name::<Self>()
+            )
+        })
+    }
 }
 
 /// A DROP that was refused because other objects depend on what it drops.
@@ -419,9 +439,9 @@ pub enum LimboError {
     #[error("Out of memory")]
     OutOfMemory,
     /// An error that code of a dialect raised, for example one of its
-    /// functions. Boxed, so that it does not make every `LimboError` larger.
-    #[error("{}", .0.message)]
-    Dialect(Box<DialectError>),
+    /// functions.
+    #[error("{0}")]
+    Dialect(DialectError),
     #[error("cannot drop {} because other objects depend on it: {}", .0.dropped, .0.dependents.join(", "))]
     DependentObjects(Box<DependentObjects>),
     /// A statement named an object that does not exist. `kind` is the kind

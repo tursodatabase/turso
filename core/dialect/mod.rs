@@ -69,9 +69,9 @@ use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{Schema, Trigger},
+    schema::{BTreeTable, Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
-    trigger_body::TriggerBodyBuilder,
+    trigger_body::{FiringEvent, TriggerBodyBuilder},
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -525,9 +525,13 @@ pub trait Dialect: Send + Sync + 'static {
     fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
 
     /// The triggers on table `table` of `namespace`, in the database of
-    /// `schema`. Core filters them by time and event, orders them and fires
-    /// them. Each call gives the same `Arc` for a trigger, because the cache
-    /// of compiled bodies and the check of recursion compare the pointers.
+    /// `schema`, that a statement with the change `event` to the table fires.
+    /// The dialect selects them, because the catalog that stores a trigger
+    /// decides what identifies the columns of `UPDATE OF`: `sqlite_schema` has
+    /// their names, and `pg_trigger` has their numbers. Core filters the
+    /// triggers by time, orders them and fires them. Each call gives the same
+    /// `Arc` for a trigger, because the cache of compiled bodies and the check
+    /// of recursion compare the pointers.
     /// Code that reads the commands of trigger bodies does not call this
     /// method, for example ALTER TABLE and the AUTOINCREMENT check of INSERT.
     /// It reads the triggers of `sqlite_schema` from the schema.
@@ -536,6 +540,7 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &FiringEvent<'_>,
     ) -> Vec<Arc<Trigger>>;
 
     /// Writes the body of `trigger` with `builder`: the subprogram that runs
@@ -550,6 +555,37 @@ pub trait Dialect: Send + Sync + 'static {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
+
+    /// The WHEN condition of `trigger`, a trigger on `table` of `namespace`,
+    /// or None for a trigger without one. Core calls this when it compiles a
+    /// statement that fires the trigger. The code of the statement computes
+    /// the condition for each row, and calls the body only when it is true.
+    /// `schema` is the schema of the database that the trigger came from, as
+    /// for [Self::compile_trigger_body].
+    fn trigger_condition(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>>;
+}
+
+/// The WHEN condition of a trigger, as the catalog of the dialect keeps it
+/// ([Dialect::trigger_condition]).
+#[derive(Debug, Clone)]
+pub enum TriggerCondition {
+    /// The condition as the SQL of the trigger writes it. Core resolves its
+    /// names and plans its subqueries in each statement that fires the trigger.
+    /// A column of the NEW or OLD row is its name, qualified with `new` or `old`.
+    Written(ast::Expr),
+    /// The typed tree that a typed dialect made when it created the trigger
+    /// ([CmdContext::analyze_new_expression] with
+    /// [crate::AnalyzedExpression::TriggerWhen]), with the positions that the
+    /// columns have now. It has no subquery, and a call of an SQL function is
+    /// only the call. The statement that fires the trigger finishes the tree,
+    /// as core finishes a saved CHECK.
+    Analyzed(ast::Expr),
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result
@@ -609,8 +645,9 @@ pub enum ResultAliases {
     /// Nowhere.
     None,
     /// Only as a term that is only a name, with a COLLATE counted as a part
-    /// of the term. A subquery in the clause cannot name them. In ORDER BY it
-    /// is an error when result columns with different expressions have the
+    /// of the term. A subquery in the clause cannot name them. The term can
+    /// also be the name of a result column without an alias: `a` names `t.a`.
+    /// It is an error when result columns with different expressions have the
     /// name. This is PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
     WholeTerm,
     /// Anywhere in the clause, the subqueries in it included. In ORDER BY,

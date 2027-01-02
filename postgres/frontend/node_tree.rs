@@ -1,7 +1,7 @@
 //! The form of an expression that a catalog stores: PostgreSQL's
 //! `pg_node_tree`, which `adbin`, `conbin`, `indexprs` and `indpred` hold.
 //!
-//! It is the typed tree of an expression, with two changes that make it
+//! It is the typed tree of an expression, with three changes that make it
 //! independent of the schema that the engine has in memory:
 //!
 //! - A column of the table of the expression has its number (`attnum`) and
@@ -9,9 +9,14 @@
 //!   of the column in the table, which changes when a column before it is
 //!   dropped, and the type is in the table. With the type in the stored
 //!   form, `pg_get_expr` prints the expression for a relation that is not
-//!   the table of the expression.
+//!   the table of the expression. A column of a trigger WHEN condition also
+//!   has the row that it reads: [TableInternalId::OLD_ROW] or
+//!   [TableInternalId::NEW_ROW].
 //! - A call of an SQL function is the call, not the body of the function.
 //!   The body can change with `CREATE OR REPLACE FUNCTION`.
+//! - The whole row of a table ([Typed::WholeRow]) has no fields. As a `Var`
+//!   with the number 0 of PostgreSQL, it is the columns that the table has
+//!   when a statement reads the row.
 
 use std::collections::BTreeMap;
 
@@ -94,9 +99,20 @@ impl NodeTree {
         crate::ruleutils::keep_calls(&mut analyzed)?;
         let mut column_types = BTreeMap::new();
         turso_core::walk_expr_mut(&mut analyzed, &mut |node: &mut Expr| {
+            if let Expr::Typed(typed) = node {
+                if let Typed::WholeRow { row_id, fields, .. } = &mut **typed {
+                    *row_id = None;
+                    fields.clear();
+                }
+            }
             if let Expr::Column { table, column, .. } = node {
                 turso_assert!(
-                    *table == TableInternalId::SELF_TABLE,
+                    matches!(
+                        *table,
+                        TableInternalId::SELF_TABLE
+                            | TableInternalId::OLD_ROW
+                            | TableInternalId::NEW_ROW
+                    ),
                     "a stored expression reads only the columns of its table"
                 );
                 let number = numbers.number(*column);
@@ -211,7 +227,8 @@ impl NodeTree {
 
     /// Gives the tree in the form that the engine uses. In this form a
     /// column is not its number. It is its position in the table. `columns`
-    /// says which position each column number has in that table.
+    /// says which position each column number has in that table. The fields
+    /// of a whole row are all these columns.
     ///
     /// The answer is None when the tree reads a column number that the table
     /// does not have.
@@ -219,6 +236,19 @@ impl NodeTree {
         let mut analyzed = self.tree.clone();
         let mut has_each_column = true;
         turso_core::walk_expr_mut(&mut analyzed, &mut |node: &mut Expr| {
+            if let Expr::Typed(typed) = node {
+                if let Typed::WholeRow { table, fields, .. } = &mut **typed {
+                    let field = |column| Expr::Column {
+                        database: None,
+                        table: *table,
+                        column,
+                        is_rowid_alias: false,
+                    };
+                    *fields = (0..columns.numbers().count()).map(field).collect();
+                    // The new fields already have positions.
+                    return Ok(WalkControl::SkipChildren);
+                }
+            }
             if let Expr::Column { column, .. } = node {
                 match columns.position(Self::column_number(*column)) {
                     Some(position) => *column = position,
@@ -338,6 +368,33 @@ mod tests {
              <Parenthesized [2 <Column ~ 0 1 f> <Column ~ 0 2 f>]>)"
         );
         assert_eq!(NodeTree::decode(&text), Some(stored));
+    }
+
+    /// The fields of a whole row are the columns that the table has when the
+    /// tree is read, not those that it had when the tree was stored.
+    #[test]
+    fn a_whole_row_has_the_columns_of_the_table() {
+        let whole_row = |fields: Vec<Expr>| {
+            Expr::Typed(Box::new(Typed::WholeRow {
+                table: TableInternalId::SELF_TABLE,
+                row_id: None,
+                fields,
+                colnames: None,
+                ty: turso_core::ast::TypeId(16384),
+            }))
+        };
+        let columns = ColumnNumbers::of_new_relation(2);
+
+        let stored = stored(whole_row(vec![column(0), column(1)]), &columns);
+
+        assert!(stored.column_types().is_empty());
+        let stored = NodeTree::decode(&stored.encode().unwrap()).unwrap();
+        for count in [1, 3] {
+            assert_eq!(
+                stored.analyzed(&ColumnNumbers::of_new_relation(count)),
+                Some(whole_row((0..count).map(column).collect()))
+            );
+        }
     }
 
     #[test]

@@ -265,6 +265,7 @@ pub(crate) fn unsupported(message: impl Into<String>) -> LimboError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
 
     fn environment() -> PgEnvironment {
         PgEnvironment::new(
@@ -294,9 +295,8 @@ mod tests {
 
     #[test]
     fn input_gives_the_error_of_the_input_function() {
-        let LimboError::Dialect(error) = environment().input(42, "x", 23, -1).unwrap_err() else {
-            panic!("an input function fails with a dialect error");
-        };
+        let error = environment().input(42, "x", 23, -1).unwrap_err();
+        let error = PgError::expect(&error);
         assert_eq!(error.code, "22P02");
         assert_eq!(
             error.message,
@@ -330,9 +330,8 @@ mod tests {
     fn the_typmodin_function_reads_a_type_modifier() {
         // varchartypmodin: the length plus the header size.
         assert_eq!(environment().typmod_in(2915, &["3"]).unwrap(), 7);
-        let LimboError::Dialect(error) = environment().typmod_in(2915, &["0"]).unwrap_err() else {
-            panic!("a typmodin function fails with a dialect error");
-        };
+        let error = environment().typmod_in(2915, &["0"]).unwrap_err();
+        let error = PgError::expect(&error);
         assert_eq!(error.code, "22023");
     }
 }

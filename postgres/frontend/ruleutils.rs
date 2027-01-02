@@ -165,7 +165,8 @@ fn deparse_expressions(
         | AnalyzedExpression::Policy(table)
         | AnalyzedExpression::PolicySubqueryValue(table)
         | AnalyzedExpression::IndexKey(table)
-        | AnalyzedExpression::IndexPredicate(table) => Some(table),
+        | AnalyzedExpression::IndexPredicate(table)
+        | AnalyzedExpression::TriggerWhen(table) => Some(table),
         AnalyzedExpression::Default(_) | AnalyzedExpression::DomainCheck => None,
     };
     let mut sublinks = vec![];
@@ -287,6 +288,41 @@ fn print_analyzed(
     Ok(Deparsed { analyzed, text })
 }
 
+/// Prints the saved WHEN condition `when` of a trigger on `table`, as
+/// pg_get_triggerdef_worker does with get_rule_expr. `numbers` has the number
+/// of each column of the table.
+pub(crate) fn print_trigger_when(
+    conn: &Connection,
+    when: &NodeTree,
+    table: &Table,
+    numbers: &ColumnNumbers,
+    pretty: bool,
+) -> Result<String> {
+    let typer = crate::sql_functions::searching_typer(conn, &conn.current_schema());
+    let analyzed = when
+        .analyzed(numbers)
+        .expect("a column that a WHEN condition reads is not dropped");
+    let mut printer = Printer {
+        conn,
+        typer,
+        columns: Columns {
+            table: Some(table),
+            types: None,
+            names: Some(table),
+            numbers: None,
+        },
+        sublinks: &[],
+        buf: String::new(),
+        // The deparse context of pg_get_triggerdef_worker.
+        indent_level: PRETTYINDENT_STD,
+        varprefix: true,
+        pretty,
+        indent: true,
+    };
+    printer.get_rule_expr(&analyzed, false)?;
+    Ok(printer.buf)
+}
+
 /// Prints the saved tree `tree` as SQL text, as `pg_get_expr` does.
 ///
 /// `own` is the table of the expression, with the number of each of its
@@ -335,14 +371,14 @@ fn deparse_node_trees(
         .collect();
     let last = types.keys().next_back().map_or(0, |position| position + 1);
     let numbers = ColumnNumbers::of_new_relation(last);
-    let analyzed = trees
+    let analyzed: Vec<Expr> = trees
         .iter()
         .map(|tree| {
             tree.analyzed(&numbers)
                 .expect("the numbers have each column of the expressions")
         })
         .collect();
-    let reads_a_column = !types.is_empty();
+    let reads_a_table = analyzed.iter().any(|expr| reads_table(expr, |_| true));
     let no_relation = || {
         ereport(
             ERRCODE_INVALID_PARAMETER_VALUE,
@@ -351,10 +387,21 @@ fn deparse_node_trees(
     };
     let named;
     let names = match (mode.relation, own) {
-        _ if !reads_a_column => None,
+        _ if !reads_a_table => None,
         (NamedRelation::Own, Some((table, own_numbers))) => Some((table, own_numbers.clone())),
         (NamedRelation::Own | NamedRelation::None, _) => return Err(no_relation()),
         (NamedRelation::Oid(relid), _) => {
+            // pg_get_expr_worker takes only a tree that reads the first relation, which is OLD
+            // in tgqual.
+            if analyzed
+                .iter()
+                .any(|expr| reads_table(expr, |table| table == ast::TableInternalId::NEW_ROW))
+            {
+                return Err(ereport(
+                    ERRCODE_INVALID_PARAMETER_VALUE,
+                    "expression contains variables of more than one relation",
+                ));
+            }
             let named_numbers;
             (named, named_numbers) = named_relation(conn, relid)?;
             Some((&*named, named_numbers))
@@ -368,6 +415,25 @@ fn deparse_node_trees(
         numbers: named_numbers.map(|named| (numbers, named)),
     };
     print_analyzed(conn, columns, analyzed, &[], mode)
+}
+
+/// Whether `expr` reads a column or the whole row of a table that `is_table` accepts.
+fn reads_table(expr: &Expr, is_table: impl Fn(ast::TableInternalId) -> bool) -> bool {
+    let mut reads = false;
+    turso_core::walk_expr(expr, &mut |node: &Expr| {
+        let table = match node {
+            Expr::Column { table, .. } => Some(*table),
+            Expr::Typed(typed) => match &**typed {
+                Typed::WholeRow { table, .. } => Some(*table),
+                _ => None,
+            },
+            _ => None,
+        };
+        reads |= table.is_some_and(&is_table);
+        Ok(WalkControl::Continue)
+    })
+    .expect("the walk does not fail");
+    reads
 }
 
 /// The typed trees of the policy condition `expr` of `table`, which
@@ -633,14 +699,7 @@ impl<'a> Printer<'a> {
     fn get_rule_expr(&mut self, node: &Expr, showimplicit: bool) -> Result<()> {
         match node {
             Expr::Typed(typed) => self.get_typed_expr(node, typed, showimplicit),
-            Expr::Column { table, column, .. } => {
-                assert_eq!(
-                    *table,
-                    ast::TableInternalId::SELF_TABLE,
-                    "a stored expression reads the columns of its own table"
-                );
-                self.get_variable(*column)
-            }
+            Expr::Column { table, column, .. } => self.get_variable(*table, Some(*column)),
             Expr::Binary(left, op @ (ast::Operator::And | ast::Operator::Or), right) => {
                 let keyword = if *op == ast::Operator::And {
                     " AND "
@@ -860,10 +919,7 @@ impl<'a> Printer<'a> {
                 self.close_paren();
                 Ok(())
             }
-            // FIXME(pg-composite): get_variable prints a whole-row Var as the name of its table
-            // with `.*`, or the name alone. The typer refuses the row of the table of a stored
-            // expression, so no text that this printer writes has one.
-            Typed::WholeRow { .. } => Err(unprintable("a reference to a whole row")),
+            Typed::WholeRow { table, .. } => self.get_variable(*table, None),
             Typed::RowCompare {
                 operators,
                 left,
@@ -1120,22 +1176,34 @@ impl<'a> Printer<'a> {
         ) || separates_its_parts(parent)
     }
 
-    /// Port of `get_variable`.
-    fn get_variable(&mut self, column: usize) -> Result<()> {
-        let (relation, attname) = self.column_name(column)?;
-        if self.varprefix {
-            self.buf.push_str(&quote_identifier(relation));
+    /// Port of `get_variable`. The whole row, which `column` None gives, always has the name of
+    /// its table: `t.*`.
+    fn get_variable(&mut self, table: ast::TableInternalId, column: Option<usize>) -> Result<()> {
+        if self.varprefix || column.is_none() {
+            let refname = match table {
+                ast::TableInternalId::OLD_ROW if self.varprefix => "old",
+                ast::TableInternalId::NEW_ROW if self.varprefix => "new",
+                ast::TableInternalId::SELF_TABLE | ast::TableInternalId::OLD_ROW => {
+                    self.named_relation().name()
+                }
+                table => unreachable!("a stored expression reads its own table, not {table}"),
+            };
+            self.buf.push_str(&quote_identifier(refname));
             self.buf.push('.');
         }
-        self.buf.push_str(&quote_identifier(attname));
+        match column {
+            Some(column) => {
+                let attname = self.column_name(column)?;
+                self.buf.push_str(&quote_identifier(attname));
+            }
+            None => self.buf.push('*'),
+        }
         Ok(())
     }
 
-    /// The naming relation's name, and its name for column `column`.
-    fn column_name(&self, column: usize) -> Result<(&'a str, &'a str)> {
-        let Some(names) = self.columns.names else {
-            unreachable!("an expression that reads a column has a relation that names it");
-        };
+    /// The naming relation's name for column `column`.
+    fn column_name(&self, column: usize) -> Result<&'a str> {
+        let names = self.named_relation();
         let (attnum, position) = match &self.columns.numbers {
             Some((own, named)) => {
                 let number = own.number(column);
@@ -1144,7 +1212,7 @@ impl<'a> Printer<'a> {
             None => (column as i64 + 1, Some(column)),
         };
         match position.and_then(|position| names.columns().get(position)) {
-            Some(named) => Ok((names.name(), &named.name)),
+            Some(named) => Ok(&named.name),
             // pg_get_expr's relation has no column with the number.
             // FIXME(pg-ruleutils): get_variable of PostgreSQL prints the name
             // `?dropped?column?` when the number is that of a dropped column
@@ -1158,6 +1226,13 @@ impl<'a> Printer<'a> {
                 format!("invalid attnum {attnum} for relation \"{}\"", names.name()),
             )),
         }
+    }
+
+    /// The relation that names the columns of the expression.
+    fn named_relation(&self) -> &'a Table {
+        self.columns
+            .names
+            .expect("an expression that reads a column has a relation that names it")
     }
 
     /// exprType and exprTypmod.
@@ -1258,7 +1333,7 @@ impl<'a> Printer<'a> {
         let attname = match &sublink.value {
             Expr::Column { column, .. } => {
                 self.get_rule_expr(&sublink.value, true)?;
-                self.column_name(*column)?.1.to_string()
+                self.column_name(*column)?.to_string()
             }
             value => {
                 self.get_rule_expr(value, true)?;

@@ -8,9 +8,10 @@
 //!   `pg_get_replica_identity_index`, `pg_basetype`, `pg_collation_for`),
 //!   and `parse_ident` and `pg_get_keywords`.
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{DialectErrorType, LimboError, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
 
+use crate::error::PgError;
 use crate::functions::arrayfuncs::getarg_arraytype;
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
@@ -100,12 +101,13 @@ fn pg_input_error_info(call: &Call<'_>) -> Result<Option<Vec<Value>>> {
     let row = match pg_input_is_valid_common(call, txt, typname)? {
         Ok(()) => vec![Value::Null; 4],
         Err(LimboError::Dialect(error)) => {
-            let optional = |text: Option<String>| text.map_or(Value::Null, datum::text);
+            let error = PgError::decode(&error);
+            let optional = |text: &Option<String>| text.as_deref().map_or(Value::Null, datum::text);
             vec![
-                datum::text(error.message),
-                optional(error.detail),
-                optional(error.hint),
-                datum::text(error.code),
+                datum::text(error.message.as_str()),
+                optional(&error.detail),
+                optional(&error.hint),
+                datum::text(error.code.as_str()),
             ]
         }
         Err(error) => unreachable!("a soft error is an error of the dialect: {error:?}"),
@@ -154,7 +156,9 @@ fn input_function_call_safe(
         // input function, "input of anonymous composite types is not
         // implemented" of record_in, is raised here, where PostgreSQL gives
         // false. A severity in the error of a port replaces this.
-        Err(LimboError::Dialect(error)) if error.code != ERRCODE_FEATURE_NOT_SUPPORTED => {
+        Err(LimboError::Dialect(error))
+            if PgError::decode(&error).code != ERRCODE_FEATURE_NOT_SUPPORTED =>
+        {
             Ok(Err(LimboError::Dialect(error)))
         }
         Err(error) => Err(error),
@@ -170,10 +174,12 @@ fn any_value_transfn(call: &Call<'_>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use crate::functions::session::{FixedCatalog, FixedCatalogSession};
     use crate::functions::tests::row_of;
     use crate::functions::{datum, oid_function_call, FixedSession, Site};
-    use turso_core::{LimboError, Result, Value};
+    use turso_core::{Result, Value};
+    use turso_pg_parser::SqlState;
 
     /// A session whose catalog finds the type names of the tests.
     fn session() -> FixedCatalogSession {
@@ -200,11 +206,8 @@ mod tests {
         )
     }
 
-    fn code(result: Result<Value>) -> &'static str {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => error.code,
-            other => panic!("{other:?}"),
-        }
+    fn code(result: Result<Value>) -> SqlState {
+        PgError::expect(&result.unwrap_err()).code
     }
 
     #[test]

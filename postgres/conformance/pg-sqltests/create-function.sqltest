@@ -192,6 +192,15 @@ expect error {
     syntax error at or near "SELEC"
 }
 
+# The scanner of PostgreSQL refuses the string with its own SQLSTATE.
+test function-body-with-invalid-escape {
+    CREATE FUNCTION one() RETURNS text AS $$ SELECT E'\u12' $$ LANGUAGE sql;
+}
+@sqlstate 22025
+expect error {
+    invalid Unicode escape
+}
+
 @compat-gap "syntax:create-function"
 test multi-statement-function {
     CREATE FUNCTION two() RETURNS int AS $$ SELECT 1; SELECT 2 $$ LANGUAGE sql;

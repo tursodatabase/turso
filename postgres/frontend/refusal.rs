@@ -69,6 +69,7 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             let place = match clause {
                 Some("JOIN/ON" | "JOIN/USING") => "in JOIN conditions".to_string(),
                 Some("LATERAL") => "in FROM clause of their own query level".to_string(),
+                Some("WHEN") => "in trigger WHEN conditions".to_string(),
                 Some(clause) => format!("in {clause}"),
                 // FIXME(pg-typer-hooks): for `INSERT INTO t VALUES (count(*))` PostgreSQL says
                 // "not allowed in VALUES". Core does not name that clause. Each clause that binds
@@ -177,6 +178,10 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             format!("table reference \"{table}\" is ambiguous"),
             None,
         ),
+        // FIXME(pg-composite): PostgreSQL fails with 42809 when the name is of a composite type,
+        // which is a relation in `pg_class` and not in the schema of the engine. DROP ... IF EXISTS
+        // of such a name skips the error that PostgreSQL gives. The refusal has only the name, and
+        // a name lookup that asks the dialect for the relations of its own kinds would replace this.
         Refusal::MissingRelation { name } => sqlstate_error(
             ERRCODE_UNDEFINED_TABLE,
             format!("relation \"{name}\" does not exist"),

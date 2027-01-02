@@ -55,3 +55,35 @@ test before-trigger-reads-generated-value-of-column-type {
 expect {
     integer
 }
+
+# SQLite computes the generated columns before the triggers fire, so an error
+# in a generated column stops the statement also when the trigger skips the
+# row.
+test insert-computes-generated-column-before-trigger-skips-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, g AS (abs(b)) STORED);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO t(a, b) VALUES (1, -9223372036854775808);
+}
+expect error {
+    integer overflow
+}
+
+test update-computes-generated-column-before-trigger-skips-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, g AS (abs(b)) STORED);
+    INSERT INTO t(a, b) VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(IGNORE); END;
+    UPDATE t SET b = -9223372036854775808;
+}
+expect error {
+    integer overflow
+}
+
+test upsert-computes-generated-column-before-trigger-skips-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, g AS (abs(b)) STORED);
+    INSERT INTO t(a, b) VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO t(a, b) VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = -9223372036854775808;
+}
+expect error {
+    integer overflow
+}
