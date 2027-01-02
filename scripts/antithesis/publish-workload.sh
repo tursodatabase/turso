@@ -6,7 +6,9 @@ export DOCKER_REPO_URL=$ANTITHESIS_DOCKER_REPO
 
 export IMAGE_NAME=limbo-workload
 
-export DOCKER_IMAGE_VERSION=antithesis-latest
+# A workflow run gives its commit as the tag. Then two experiments that run at
+# the same time do not mix the images of two commits.
+export DOCKER_IMAGE_VERSION=${ANTITHESIS_IMAGE_TAG:-antithesis-latest}
 
 export DOCKER_BUILD_ARGS="--build-arg antithesis=true"
 

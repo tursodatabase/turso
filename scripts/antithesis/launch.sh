@@ -2,6 +2,8 @@
 
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 COMMIT=$(git rev-parse --short HEAD)
+# The tag that the publish scripts gave to the images.
+TAG=${ANTITHESIS_IMAGE_TAG:-antithesis-latest}
 
 if [ "$ANTITHESIS_TRIGGER" = "workflow_dispatch" ]; then
   TEST_TYPE="manual test"
@@ -31,6 +33,6 @@ curl --fail -u "$ANTITHESIS_USER:$ANTITHESIS_PASSWD" \
       \"custom.disk_fault_eio\":\"true\",
       \"custom.disk_fault_fsyncgate\":\"true\",
       \"custom.include_for_node_termination\":\"\",
-      \"antithesis.config_image\":\"$ANTITHESIS_DOCKER_REPO/limbo-config:antithesis-latest\",
-      \"antithesis.images\":\"$ANTITHESIS_DOCKER_REPO/limbo-workload:antithesis-latest\"$REPORT_RECIPIENTS
+      \"antithesis.config_image\":\"$ANTITHESIS_DOCKER_REPO/limbo-config:$TAG\",
+      \"antithesis.images\":\"$ANTITHESIS_DOCKER_REPO/limbo-workload:$TAG;$ANTITHESIS_DOCKER_REPO/limbo-stress-server:$TAG\"$REPORT_RECIPIENTS
       } }"

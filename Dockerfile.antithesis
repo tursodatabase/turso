@@ -45,9 +45,9 @@ RUN for f in sdk-kit/Cargo.toml sync/sdk-kit/Cargo.toml; do \
 RUN if [ "$antithesis" = "true" ]; then \
         cp /opt/antithesis/libvoidstar.so /usr/lib/libvoidstar.so && \
         export RUSTFLAGS="--cfg=tokio_unstable --cfg=antithesis -Ccodegen-units=1 -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-sanitizer-coverage-trace-pc-guard -Clink-args=-Wl,--build-id -L/usr/lib/ -lvoidstar" && \
-        cargo build --bin turso_stress --profile antithesis; \
+        cargo build --bin turso_stress --bin turso_stress_server --profile antithesis; \
     else \
-        cargo build --bin turso_stress --release; \
+        cargo build --bin turso_stress --bin turso_stress_server --release; \
     fi
 
 WORKDIR /app/bindings/python
@@ -56,8 +56,37 @@ RUN maturin build
 WORKDIR /app/testing/unreliable-libc
 RUN make
 
+WORKDIR /app/testing/stress-server/fault-library
+RUN make
+
 #
-# The final image.
+# The image of the stress server. It has no test template: Antithesis runs a
+# test command in each container that has the command, and the commands must
+# run only in the workload container.
+#
+
+FROM debian:bookworm-slim AS server
+# The database, the SQL log and the server process are in this container. A
+# debugging session can use only the tools that the image has.
+RUN apt-get update && apt-get install -y procps sqlite3 binutils rust-gdb && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/lib/libvoidstar.so* /usr/lib/
+# The server process loads this library, so that the `fault` command can fail
+# its calls to the C library.
+COPY --from=builder /app/testing/stress-server/fault-library/stress-faults.so /usr/lib/
+COPY --from=builder /app/target/antithesis/turso_stress_server /bin/turso_stress_server
+# Antithesis reads the symbols of an instrumented binary from the directory
+# /symbols of an image.
+COPY --from=builder /app/target/antithesis/turso_stress_server /symbols/
+COPY testing/stress-server/docker-server.sh /bin
+RUN chmod +x /bin/docker-server.sh
+
+ENV RUST_BACKTRACE=1
+
+ENTRYPOINT ["/bin/docker-server.sh"]
+
+#
+# The image of the workload. It is the last stage, so a build without a target
+# makes this image.
 #
 
 FROM debian:bookworm-slim AS runtime
@@ -69,7 +98,10 @@ EXPOSE 8080
 COPY --from=builder /usr/lib/libvoidstar.so* /usr/lib/
 COPY --from=builder /app/testing/unreliable-libc/unreliable-libc.so /usr/lib/
 COPY --from=builder /app/target/antithesis/turso_stress /bin/turso_stress
-COPY --from=builder /app/target/antithesis/turso_stress /symbols
+# The test commands of the `stress-server` template are runs of this binary.
+COPY --from=builder /app/target/antithesis/turso_stress_server /bin/turso_stress_server
+# The image has two instrumented binaries, so /symbols is a directory.
+COPY --from=builder /app/target/antithesis/turso_stress /app/target/antithesis/turso_stress_server /symbols/
 COPY testing/stress/docker-entrypoint.sh /bin
 RUN chmod +x /bin/docker-entrypoint.sh
 
@@ -89,6 +121,7 @@ COPY ./testing/antithesis/stress-mvcc /opt/antithesis/test/v1/stress-mvcc
 COPY ./testing/antithesis/stress-io_uring-mvcc /opt/antithesis/test/v1/stress-io_uring-mvcc
 COPY ./testing/antithesis/stress-unreliable /opt/antithesis/test/v1/stress-unreliable
 COPY ./testing/antithesis/stress-crash /opt/antithesis/test/v1/stress-crash
+COPY ./testing/antithesis/stress-server /opt/antithesis/test/v1/stress-server
 RUN chmod 777 -R /opt/antithesis/test/v1
 RUN chmod -x /opt/antithesis/test/v1/multiprocess/helper_*.py /opt/antithesis/test/v1/stress-composer/helper_utils.py /opt/antithesis/test/v1/stress-unreliable/helper_integrity_check.py /opt/antithesis/test/v1/stress-crash/helper_recovery_check.py
 

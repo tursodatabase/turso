@@ -13,6 +13,7 @@ This document is a quick helper to get you going.
   - [Debugging bugs](#debugging-bugs)
     - [Query execution debugging](#query-execution-debugging)
     - [Stress testing with sanitizers](#stress-testing-with-sanitizers)
+    - [Stress testing with a server and test commands](#stress-testing-with-a-server-and-test-commands)
   - [Finding things to work on](#finding-things-to-work-on)
   - [Submitting your work](#submitting-your-work)
   - [Compatibility tests](#compatibility-tests)
@@ -212,6 +213,17 @@ rustup toolchain install nightly
 rustup override set nightly
 cargo run -Zbuild-std --target x86_64-unknown-linux-gnu -p turso_stress -- --vfs syscall --nr-threads 4 --nr-iterations 1000
 ```
+
+### Stress testing with a server and test commands
+
+`turso_stress_server` is a second stress test. One server process has the database, and each test command is one short
+unit of work. Its local mode runs the server and a scheduler for the commands in one process:
+
+```console
+cargo run -p turso_stress_server -- --nr-threads 4 --nr-commands 500
+```
+
+See [`testing/stress-server/README.md`](testing/stress-server/README.md).
 
 ## Finding things to work on
 
