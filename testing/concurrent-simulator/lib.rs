@@ -1610,8 +1610,11 @@ impl Whopper {
         };
 
         // Notify properties that a restart occurred, passing persisted state.
+        let files_corrupted = self.io.take_cosmic_ray_flips() > 0;
         for prop in &self.properties {
-            prop.lock().unwrap().on_restart(&persisted_sequences)?;
+            prop.lock()
+                .unwrap()
+                .on_restart(&persisted_sequences, files_corrupted)?;
         }
 
         // Rebuild sequence state from the reopened database.

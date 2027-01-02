@@ -111,6 +111,8 @@ pub struct SimulatorIO {
     errors: Arc<IOErrorInjector>,
     /// Simulated time in microseconds, incremented on each step
     time: AtomicU64,
+    /// Number of cosmic ray bit flips since the last `take_cosmic_ray_flips`.
+    cosmic_ray_flips: AtomicU64,
     pending: PendingQueue,
 }
 
@@ -134,6 +136,7 @@ impl SimulatorIO {
             fault_config,
             errors,
             time: AtomicU64::new(0),
+            cosmic_ray_flips: AtomicU64::new(0),
             pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -146,6 +149,12 @@ impl SimulatorIO {
     /// The number of I/O errors injected so far.
     pub(crate) fn injected_io_errors(&self) -> u64 {
         self.errors.injected.load(Ordering::Relaxed)
+    }
+
+    /// Return the number of cosmic ray bit flips since the last call, and set
+    /// the count to zero.
+    pub(crate) fn take_cosmic_ray_flips(&self) -> u64 {
+        self.cosmic_ray_flips.swap(0, Ordering::Relaxed)
     }
 
     pub(crate) fn file_sizes(&self) -> Arc<Mutex<HashMap<String, u64>>> {
@@ -319,6 +328,7 @@ impl IO for SimulatorIO {
                         let mut mmap = file.mmap.lock().unwrap();
                         let old_byte = mmap[byte_offset];
                         mmap[byte_offset] ^= 1 << bit_idx;
+                        self.cosmic_ray_flips.fetch_add(1, Ordering::Relaxed);
                         println!(
                             "Cosmic ray! File: {} - Flipped bit {} at offset {} (0x{:02x} -> 0x{:02x})",
                             path, bit_idx, byte_offset, old_byte, mmap[byte_offset]

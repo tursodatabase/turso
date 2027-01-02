@@ -724,7 +724,7 @@ impl MultiprocessWhopper {
             property
                 .lock()
                 .unwrap()
-                .on_restart(&empty_persisted)
+                .on_restart(&empty_persisted, false)
                 .map_err(|err| anyhow::anyhow!("property on_restart failed: {err}"))?;
         }
         Ok(())
