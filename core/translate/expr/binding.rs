@@ -5598,7 +5598,10 @@ fn match_qualified_name_in_table(
         let Ok(column) = pick_parenthesized_join_column(candidates) else {
             return Ok(QualifiedTableMatch::Ambiguous);
         };
-        if let Some(col_idx) = column {
+        if let Some(mut col_idx) = column {
+            if dialect.facts().names.using_makes_new_column {
+                col_idx = table.merged_column_with_same_value(col_idx);
+            }
             return Ok(QualifiedTableMatch::Found(QualifiedMatch::Column {
                 col_idx,
                 is_rowid_alias: table.columns()[col_idx].is_rowid_alias(),

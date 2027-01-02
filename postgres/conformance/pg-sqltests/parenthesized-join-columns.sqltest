@@ -96,3 +96,36 @@ expect {
     1|10
     2|20
 }
+
+# `i` has the value of `pa.x`, so both result columns with the name `x` are one value.
+@setup tables
+test order-by-a-merged-column-of-a-parenthesized-join {
+    SELECT pa.x, x FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+    SELECT ca.x, x FROM pc CROSS JOIN (pa RIGHT JOIN ca USING (x)) ORDER BY x;
+    SELECT pa.*, x FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+    SELECT pa.x, x FROM pc CROSS JOIN (pc d CROSS JOIN (pa JOIN ca USING (x))) ORDER BY x;
+    SELECT DISTINCT pa.x AS z FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+}
+expect {
+    1|1
+    1|1
+    1|1
+    1|1
+    1|10|1
+    1|10|1
+    1|1
+    1|1
+    1|1
+    1|1
+    1
+}
+
+# In an inner join, `x` has the value of `pa.x` and not of `ca.x`.
+@setup tables
+test order-by-a-name-of-two-columns-of-a-parenthesized-join {
+    SELECT ca.x, x FROM pc CROSS JOIN (pa JOIN ca USING (x)) ORDER BY x;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "x" is ambiguous
+}

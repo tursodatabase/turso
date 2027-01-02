@@ -1882,6 +1882,13 @@ fn parenthesized_join_output_columns(
             if hidden_by_using(column_name) {
                 join_column.visibility = ParenthesizedJoinColumnVisibility::QualifiedOnly;
             }
+            let column_index = if using_makes_new_column {
+                source_table
+                    .table
+                    .merged_column_with_same_value(column_index)
+            } else {
+                column_index
+            };
             result_columns.push(parenthesized_join_result_column(
                 Expr::Column {
                     database: None,
@@ -3382,10 +3389,9 @@ fn expand_table_star(
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         let column_name = table.columns()[column_index].name.as_str();
-        if tables.len() == 1
-            && table.table.parenthesized_join_columns().is_some()
-            && !using_makes_new_column
-        {
+        if using_makes_new_column {
+            column_index = table.table.merged_column_with_same_value(column_index);
+        } else if tables.len() == 1 && table.table.parenthesized_join_columns().is_some() {
             // SQLite emits a bare generated name in this case. Rebinding that
             // name can find several sources, or none after a numeric suffix.
             column_index = rebind_parenthesized_star_column(table, column_name)?;

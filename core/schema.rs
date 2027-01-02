@@ -16,7 +16,7 @@ use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_co
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{IOResult, ImmutableRecord};
-use crate::util::{is_builtin_strict_type, normalize_ident};
+use crate::util::{exprs_are_equivalent, is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::CursorID;
 use crate::{turso_assert, turso_debug_assert};
@@ -5181,6 +5181,31 @@ impl Table {
             Self::FromClauseSubquery(subquery) => subquery.parenthesized_join_columns.as_deref(),
             _ => None,
         }
+    }
+
+    /// The column that USING merged in a parenthesized join, if it has the same value as the
+    /// column at `column_index`, or else `column_index`. Call it only in a dialect where USING
+    /// makes a new column ([crate::dialect::NameFacts::using_makes_new_column]).
+    /// Example: in `SELECT a.i, i FROM t CROSS JOIN (a JOIN b USING (i)) ORDER BY i`, both result
+    /// columns are `a.i`, so `i` is not ambiguous.
+    pub(crate) fn merged_column_with_same_value(&self, column_index: usize) -> usize {
+        let Self::FromClauseSubquery(subquery) = self else {
+            return column_index;
+        };
+        let (Some(join_columns), Plan::Select(select)) =
+            (&subquery.parenthesized_join_columns, &*subquery.plan)
+        else {
+            return column_index;
+        };
+        let values = &select.result_columns;
+        join_columns
+            .iter()
+            .zip(values)
+            .position(|(column, merged)| {
+                column.source.is_using()
+                    && exprs_are_equivalent(&merged.expr, &values[column_index].expr)
+            })
+            .unwrap_or(column_index)
     }
 
     pub fn columns(&self) -> &[Column] {
