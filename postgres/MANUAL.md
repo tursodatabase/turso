@@ -471,6 +471,13 @@ assignment is, so `1` is true, `0` is false, and `2` fails with `22P02`.
 A `RETURN` or a `RAISE EXCEPTION` ends the function, and the statements
 after it do not run.
 
+An expression can read the TG_ variables, which describe the trigger:
+`TG_NAME`, `TG_WHEN`, `TG_LEVEL`, `TG_OP`, `TG_RELID`, `TG_TABLE_NAME`,
+`TG_RELNAME`, `TG_TABLE_SCHEMA`, `TG_NARGS` and `TG_ARGV`. They have the
+types and the values of PostgreSQL: `TG_ARGV` is the `text[]` of the
+arguments of the trigger, with the first index 0, and `NULL` without
+arguments. A table that `ALTER TABLE` renames gives its new name.
+
 A statement that fires the trigger fails with `0A000` when it is prepared
 for these assignments, for these conditions of `IF`, and for these
 parameters and options of `RAISE EXCEPTION`:
@@ -511,10 +518,13 @@ These are errors with SQLSTATE `0A000`:
   a format, which PostgreSQL refuses with `42601` when the `RAISE` runs. A
   bare `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
-  array, to a field of a field or to a variable, such as `TG_OP`.
+  array, to a field of a field or to a variable, such as `TG_OP`. PostgreSQL
+  accepts an assignment to a TG_ variable.
+- A TG_ variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
+  TG_OP)`, where a column of a table of the query can have the same name.
 - A value of an assignment, a condition of an `IF`, or a parameter or an
   option of a `RAISE`, that reads a variable other than a field of `NEW` or
-  `OLD`, such as `TG_OP` or `FOUND`, that reads the whole row `NEW` or
+  `OLD` and a TG_ variable, such as `FOUND`, that reads the whole row `NEW` or
   `OLD`, a system column or a parameter, or that is a query with `FROM` or
   another clause, such as `NEW.b := v FROM t`. Also a query in the value
   that names a table or an alias `new` or `old` in any case, a qualifier

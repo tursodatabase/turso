@@ -119,10 +119,11 @@ impl Dialect for PostgresDialect {
                     trigger.name, function.name
                 )));
             };
+            let values = data.trigger_values(trigger, schema)?;
             return crate::plpgsql::write_trigger_body(
                 body,
                 function.definition.volatility,
-                trigger,
+                &values,
                 builder,
             );
         }

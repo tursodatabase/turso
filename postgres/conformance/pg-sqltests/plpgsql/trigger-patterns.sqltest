@@ -153,8 +153,10 @@ expect @tursopg error {
 # use one BEFORE INSERT OR UPDATE trigger for this. tursopg refuses a trigger
 # for two events (see unsupported.sqltest), so this test uses two triggers.
 # Each statement has its own now(). If the UPDATE takes the INSERT branch,
-# created_at gets the time of the UPDATE, and updated_at is not later.
-@compat-gap "syntax:plpgsql-trigger-variables"
+# created_at gets the time of the UPDATE, and updated_at is not later. In the
+# INSERT trigger, tursopg refuses the read of OLD in the ELSE branch, also
+# though no row takes the branch.
+@compat-gap "syntax:plpgsql-assignment"
 test one-function-for-insert-and-update {
     CREATE TABLE posts (id int PRIMARY KEY, title text, created_at timestamptz, updated_at timestamptz);
     CREATE FUNCTION set_timestamps() RETURNS trigger LANGUAGE plpgsql AS $$

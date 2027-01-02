@@ -93,7 +93,7 @@ pub(crate) fn quote_identifier(ident: &str, quote_all_identifiers: bool) -> Cow<
 /// `quote_literal_cstr`: `rawstr` as a string constant. A quote is written
 /// two times. When the text has a backslash, each backslash is written two
 /// times and the constant starts with `E`.
-pub(super) fn quote_literal_cstr(rawstr: &str) -> String {
+pub(crate) fn quote_literal_cstr(rawstr: &str) -> String {
     let mut result = String::with_capacity(rawstr.len() + 3);
     if rawstr.contains('\\') {
         result.push('E');
