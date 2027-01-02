@@ -36,7 +36,7 @@ use crate::{
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
-            ChildRowWrite, ChildRowsSearch,
+            ChildRowWrite, ChildRowsSearch, FkStepQueue,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -184,6 +184,8 @@ pub(super) struct InsertEmitCtx<'a> {
     /// The rows that this statement inserted or updated, when a DO UPDATE must
     /// fail on them.
     pub(super) written_rows: Option<WrittenRows>,
+    /// The foreign key steps of the rows that a DO UPDATE writes.
+    pub(super) fk_steps: FkStepQueue,
 }
 
 /// See [crate::dialect::DialectChecks::check_do_update_of_written_row].
@@ -242,6 +244,7 @@ impl<'a> InsertEmitCtx<'a> {
             namespace,
             returning_buffer: None,
             written_rows: None,
+            fk_steps: FkStepQueue::default(),
         })
     }
 }
@@ -1275,7 +1278,7 @@ pub(super) fn compile_insert(
             &upsert_actions,
             &reachable_upserts,
             &mut do_updates,
-            &ctx,
+            &mut ctx,
             &insertion,
             &table,
             connection,
@@ -1284,7 +1287,13 @@ pub(super) fn compile_insert(
         )?;
     }
 
-    emit_epilogue(program, resolver, &ctx, inserting_multiple_rows)?;
+    emit_epilogue(
+        program,
+        resolver,
+        connection,
+        &mut ctx,
+        inserting_multiple_rows,
+    )?;
 
     {
         let has_statement_conflict = ctx.statement_on_conflict.is_some();
@@ -1509,8 +1518,9 @@ fn emit_check_for_user_provided_rowid(
 
 fn emit_epilogue(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    ctx: &InsertEmitCtx,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+    ctx: &mut InsertEmitCtx,
     inserting_multiple_rows: bool,
 ) -> Result<()> {
     if inserting_multiple_rows {
@@ -1552,6 +1562,12 @@ fn emit_epilogue(
         });
     }
     program.preassign_label_to_next_insn(ctx.loop_labels.stmt_epilogue);
+    std::mem::take(&mut ctx.fk_steps).run(
+        program,
+        resolver,
+        connection,
+        ctx.namespace.database_id,
+    )?;
     if let Some(meta) = ctx.autoincrement_meta {
         emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
         program.emit_insn(Insn::Close {
@@ -1884,7 +1900,7 @@ fn resolve_upserts(
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
     reachable_upserts: &[bool],
     do_updates: &mut [Option<BoundDoUpdate>],
-    ctx: &InsertEmitCtx,
+    ctx: &mut InsertEmitCtx,
     insertion: &Insertion,
     table: &Table,
     connection: &Arc<crate::Connection>,

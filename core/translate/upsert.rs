@@ -558,7 +558,7 @@ pub(super) fn bind_do_update(
 pub(super) fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
-    ctx: &InsertEmitCtx,
+    ctx: &mut InsertEmitCtx,
     insertion: &Insertion,
     set_column_names: &[ast::Name],
     where_clause: Option<&ast::Expr>,
@@ -1511,6 +1511,7 @@ pub(super) fn emit_upsert(
                 connection,
                 upsert_namespace,
                 &affected_parent_fks,
+                &mut ctx.fk_steps,
             )?;
         }
     }

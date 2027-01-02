@@ -157,14 +157,15 @@ pub struct ForeignKeyFacts {
     /// the DELETE removes the child row and works.
     pub order: ForeignKeyOrder,
 
-    /// Whether RESTRICT looks for a child row that references the old key
-    /// before the row changes and before the action of any other key runs. The
-    /// end of the statement reports the violation, so a unique or NOT NULL
-    /// violation of a later row comes first. If not, RESTRICT is one step in
-    /// [Self::order], and fails only if a child row still references the old
-    /// key at its turn. In the example of [Self::order], the DELETE fails in
-    /// PostgreSQL.
-    pub checks_restrict_before_actions: bool,
+    /// Whether the actions and the RESTRICT checks run after the statement writes its last
+    /// row, and not directly after each row. Example: `id int PRIMARY KEY, up int REFERENCES t
+    /// (id) ON UPDATE CASCADE`, where `up` of the second row is the `id` of the first. `UPDATE t
+    /// SET id = id + 10, a = up` gives `a` the old `up` in PostgreSQL. SQLite changes `up`
+    /// before it computes `a`.
+    ///
+    /// If true, the RESTRICT checks of a row run before its actions. If not, each key applies
+    /// at its turn in [Self::order].
+    pub runs_actions_after_last_row: bool,
 
     /// Whether DROP TABLE and TRUNCATE run the foreign key actions on the rows that they remove,
     /// as DELETE does. Example: with a key that has ON DELETE CASCADE, `DROP TABLE parent`
@@ -322,7 +323,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         enforced_by_default: false,
         columns_check: ForeignKeyColumnsCheck::WhenParsed,
         order: ForeignKeyOrder::NewestFirst,
-        checks_restrict_before_actions: false,
+        runs_actions_after_last_row: false,
         table_removal_runs_actions: true,
         unchanged_child_key_check: UnchangedChildKeyCheck::Always,
     },

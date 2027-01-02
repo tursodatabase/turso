@@ -2384,6 +2384,7 @@ impl ProgramState {
                 self.fk_violations = violations;
             }
             FkCount::PendingAction => self.fk_violations.count_pending_action(),
+            FkCount::PendingRestrict => self.fk_violations.count_pending_restrict(),
             FkCount::Repair => self.fk_violations.repair(),
         }
     }
@@ -2408,6 +2409,8 @@ pub(crate) struct StmtFkViolations {
     count: isize,
     /// Earliest non-action violation among the currently open counts.
     open_violation: OpenFkViolation,
+    /// Whether a count of a RESTRICT key came before `open_violation`.
+    restrict_counted_first: bool,
     /// RESTRICT violation that `FkRestrict` kept, the one that PostgreSQL
     /// checks first (see [Self::record_restrict]).
     /// Boxed, as the error of [OpenFkViolation::First], because few
@@ -2447,6 +2450,7 @@ impl StmtFkViolations {
     fn clear(&mut self) {
         self.count = 0;
         self.open_violation = OpenFkViolation::None;
+        self.restrict_counted_first = false;
         self.restrict_violation = None;
     }
 
@@ -2470,6 +2474,13 @@ impl StmtFkViolations {
         self.count += 1;
     }
 
+    /// Counts a child row that the RESTRICT check of its key looks for again
+    /// after the last row of the statement.
+    fn count_pending_restrict(&mut self) {
+        self.restrict_counted_first |= matches!(self.open_violation, OpenFkViolation::None);
+        self.count += 1;
+    }
+
     /// Takes back one count.
     fn repair(&mut self) {
         assert!(
@@ -2480,6 +2491,7 @@ impl StmtFkViolations {
 
         if self.count == 0 {
             self.open_violation = OpenFkViolation::None;
+            self.restrict_counted_first = false;
             if let Some(restrict) = &mut self.restrict_violation {
                 restrict.preceded_by_violation = false;
             }
@@ -2506,7 +2518,8 @@ impl StmtFkViolations {
         );
         self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
             error,
-            preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
+            preceded_by_violation: !self.restrict_counted_first
+                && !matches!(self.open_violation, OpenFkViolation::None),
             subprogram_depth,
         }));
     }

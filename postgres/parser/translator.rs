@@ -7090,8 +7090,8 @@ pub fn is_system_column(name: &str) -> bool {
 /// turn. PostgreSQL 17.12 deletes the child row of
 /// `CREATE TABLE c(FOREIGN KEY (a) REFERENCES p ON DELETE CASCADE,
 /// a int REFERENCES p ON DELETE RESTRICT)` when the parent row is deleted.
-/// PostgresDialect checks RESTRICT before all actions, so in Turso the DELETE
-/// fails. The order of the keys in the text does not change this. A queue of
+/// PostgresDialect checks RESTRICT before the actions of the row, so the DELETE
+/// fails in Turso. The order of the keys in the text does not change this. A queue of
 /// trigger events for each statement would replace this.
 fn reject_restrict_reference_after_table_foreign_key_action(
     table_elts: &[pg_query::protobuf::Node],
