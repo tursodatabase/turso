@@ -40,7 +40,7 @@ COLLATE collation-name
 ```sql
 PRIMARY KEY (column-name [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...])
 UNIQUE (column-name [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...])
-CHECK (expression)
+CHECK (expression) [ON CONFLICT {ROLLBACK | ABORT | FAIL | IGNORE | REPLACE}]
 FOREIGN KEY (column-name [, column-name ...]) REFERENCES foreign-table [(column-name [, column-name ...])] [foreign-key-actions]
 ```
 
@@ -325,6 +325,8 @@ CREATE TABLE reservations (
     CHECK (end_date > start_date)
 );
 ```
+
+A table-level CHECK constraint can have an `ON CONFLICT` clause. As in SQLite, the clause has no effect: a row that violates the constraint causes an error. To skip such a row, use `INSERT OR IGNORE`. A column-level CHECK constraint cannot have this clause.
 
 ### Foreign Key Constraints
 

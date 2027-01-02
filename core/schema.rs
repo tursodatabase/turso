@@ -5287,6 +5287,9 @@ pub struct CheckConstraint {
     /// Column name if this is a column-level CHECK constraint (defined inline with the column).
     /// None if this is a table-level CHECK constraint.
     pub column: Option<String>,
+    /// The ON CONFLICT clause of a table-level CHECK constraint. As in SQLite,
+    /// it has no effect. It is kept for the stored SQL only.
+    conflict_clause: Option<ResolveType>,
     /// `expr` bound.
     pub(crate) bound: Bound<ast::Expr>,
 }
@@ -5311,12 +5314,14 @@ impl CheckConstraint {
         expr: &ast::Expr,
         source: Option<&str>,
         column: Option<&str>,
+        conflict_clause: Option<ResolveType>,
     ) -> Self {
         Self {
             name: name.map(|n| n.as_str().to_string()),
             expr: expr.clone(),
             source: source.map(|s| s.to_string()),
             column: column.map(|s| s.to_string()),
+            conflict_clause,
             bound: None,
         }
     }
@@ -5329,7 +5334,7 @@ impl CheckConstraint {
 
     /// Returns the SQL representation of this CHECK constraint (e.g. `CHECK(x > 0)`).
     pub fn sql(&self) -> String {
-        match &self.source {
+        let mut sql = match &self.source {
             // Keep the user's spelling when rebuilding SQL. Put the closing
             // paren on a new line when a line comment might otherwise swallow
             // it. Closed block comments are safe as-is.
@@ -5338,7 +5343,9 @@ impl CheckConstraint {
                 format!("CHECK({source}{newline})")
             }
             _ => format!("CHECK({})", self.expr),
-        }
+        };
+        stored_text::push_on_conflict_clause(&mut sql, self.conflict_clause);
+        sql
     }
 }
 
@@ -6517,12 +6524,18 @@ pub fn create_table(
                         fk_columns_check,
                     )?;
                     foreign_keys.try_push(Arc::new(fk))?;
-                } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
+                } else if let ast::TableConstraint::Check {
+                    expr,
+                    source,
+                    conflict_clause,
+                } = &c.constraint
+                {
                     check_constraints.try_push(CheckConstraint::new(
                         c.name.as_ref(),
                         expr,
                         source.as_deref(),
                         None,
+                        *conflict_clause,
                     ))?;
                 }
             }
@@ -6600,6 +6613,7 @@ pub fn create_table(
                                 expr,
                                 source.as_deref(),
                                 Some(&name),
+                                None,
                             ))?;
                         }
                         ast::ColumnConstraint::Generated { expr, typ, .. } => {

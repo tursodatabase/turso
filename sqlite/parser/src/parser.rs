@@ -3456,7 +3456,12 @@ impl<'a> Parser<'a> {
         let expr = self.parse_expr(0)?;
         let source = self.check_constraint_source(start);
         eat_expect!(self, TK_RP);
-        Ok(TableConstraint::Check { expr, source })
+        let conflict_clause = self.parse_on_conflict()?;
+        Ok(TableConstraint::Check {
+            expr,
+            source,
+            conflict_clause,
+        })
     }
 
     /// The text between a CHECK constraint's parens exactly as the user wrote
@@ -11773,7 +11778,7 @@ mod tests {
                 })],
             ),
             (
-                b"CREATE TEMP TABLE IF NOT EXISTS foo (bar, baz INTEGER, CHECK (1))".as_slice(),
+                b"CREATE TEMP TABLE IF NOT EXISTS foo (bar, baz INTEGER, CHECK (1) ON CONFLICT ROLLBACK)".as_slice(),
                 vec![Cmd::Stmt(Stmt::CreateTable {
                     temporary: true,
                     if_not_exists: true,
@@ -11805,6 +11810,7 @@ mod tests {
                                 constraint: TableConstraint::Check {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                     source: Some("1".to_owned()),
+                                    conflict_clause: Some(ResolveType::Rollback),
                                 },
                             },
                         ],
@@ -11869,6 +11875,7 @@ mod tests {
                                 constraint: TableConstraint::Check {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                     source: Some("1".to_owned()),
+                                    conflict_clause: None,
                                 },
                             },
                         ],

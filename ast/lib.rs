@@ -2329,6 +2329,8 @@ pub enum TableConstraint {
         /// from its own AST — or after an ALTER TABLE rewrite changed the
         /// expression out from under the captured text.
         source: Option<String>,
+        /// `ON CONFLICT` clause. It has no effect, as in SQLite.
+        conflict_clause: Option<ResolveType>,
     },
     /// `FOREIGN KEY`
     ForeignKey {

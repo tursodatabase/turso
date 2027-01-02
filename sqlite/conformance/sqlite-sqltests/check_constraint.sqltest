@@ -2211,3 +2211,56 @@ test strict-type-check-runs-after-rowid-conflict-when-no-check-runs {
 expect error {
     ^UNIQUE constraint failed: t_ck_key_gen2.id
 }
+
+# SQLite accepts an ON CONFLICT clause on a table-level CHECK constraint and
+# ignores it. The statement decides what happens to a row that violates the CHECK.
+@cross-check-integrity
+test table-check-on-conflict-accepts-each-resolution {
+    CREATE TABLE t_ck_oc (
+        x INT,
+        CHECK (x > 0) ON CONFLICT ROLLBACK,
+        CHECK (x > 1) ON CONFLICT ABORT,
+        CONSTRAINT c3 CHECK (x > 2) ON CONFLICT FAIL
+        CHECK (x > 3) ON CONFLICT IGNORE,
+        CHECK (x > 4) ON CONFLICT REPLACE
+    );
+    INSERT INTO t_ck_oc VALUES (5);
+    SELECT x FROM t_ck_oc;
+}
+expect {
+    5
+}
+
+test table-check-on-conflict-ignore-still-fails {
+    CREATE TABLE t_ck_oc (x INT, CHECK (x > 0) ON CONFLICT IGNORE);
+    INSERT INTO t_ck_oc VALUES (-1);
+}
+expect error {
+    ^CHECK constraint failed: x > 0$
+}
+
+test table-check-on-conflict-replace-still-fails {
+    CREATE TABLE t_ck_oc (x INT, CHECK (x > 0) ON CONFLICT REPLACE);
+    INSERT INTO t_ck_oc VALUES (-1);
+}
+expect error {
+    ^CHECK constraint failed: x > 0$
+}
+
+@cross-check-integrity
+test insert-or-ignore-skips-row-with-table-check-on-conflict {
+    CREATE TABLE t_ck_oc (x INT, CHECK (x <> 5) ON CONFLICT ROLLBACK);
+    INSERT OR IGNORE INTO t_ck_oc VALUES (4), (5), (6);
+    SELECT x FROM t_ck_oc ORDER BY x;
+}
+expect {
+    4
+    6
+}
+
+test column-check-on-conflict-is-a-syntax-error {
+    CREATE TABLE t_ck_oc (x INT CHECK (x > 0) ON CONFLICT IGNORE);
+}
+expect error {
+    near "ON": syntax error
+}

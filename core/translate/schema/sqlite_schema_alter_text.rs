@@ -237,6 +237,7 @@ pub(crate) fn exec_alter_table_function(
                                 if let ast::TableConstraint::Check {
                                     ref mut expr,
                                     ref mut source,
+                                    ..
                                 } = c.constraint
                                 {
                                     rewrite_check_expr_table_refs(
@@ -663,6 +664,7 @@ pub(crate) fn exec_alter_table_function(
                                     ast::TableConstraint::Check {
                                         ref mut expr,
                                         ref mut source,
+                                        ..
                                     } => {
                                         rename_identifiers(
                                             connection.ident_rules(),
