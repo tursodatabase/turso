@@ -1755,6 +1755,66 @@ fn native_modules_require_trigger_permission_for_both_table_kinds() {
     }
 }
 
+/// Each statement of a trigger refuses a virtual table whose module does not permit it, wherever
+/// the statement reads the table.
+#[test]
+fn trigger_statements_read_only_innocuous_virtual_tables() {
+    let module = RowsModule {
+        queue: Arc::new(Mutex::new(Vec::new())),
+        rows: Arc::new(Mutex::new(Vec::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+        writable: false,
+    };
+    let kind = VTabKind::VirtualTable;
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .native_module("restricted_rows", kind, module.clone())
+            .native_module("allowed_rows", kind, InnocuousModule(module)),
+    );
+    conn.execute("CREATE VIRTUAL TABLE restricted USING restricted_rows")
+        .unwrap();
+    conn.execute("CREATE VIRTUAL TABLE allowed USING allowed_rows")
+        .unwrap();
+    conn.execute("CREATE TABLE w(y)").unwrap();
+    let statements = [
+        "SELECT value FROM vt",
+        "INSERT INTO w VALUES ((SELECT count(*) FROM vt))",
+        "INSERT INTO w VALUES (1 IN vt)",
+        "INSERT INTO w VALUES ((SELECT count(*) FROM vt)), (1)",
+        "INSERT INTO w SELECT value FROM vt",
+        "UPDATE w SET y = (SELECT count(*) FROM vt)",
+        "UPDATE w SET y = 1 WHERE EXISTS (SELECT 1 FROM vt)",
+        "UPDATE w SET y = vt.value FROM vt",
+        "DELETE FROM w WHERE y = (SELECT (SELECT count(*) FROM vt))",
+        "DELETE FROM w WHERE y IN (SELECT value FROM vt UNION ALL SELECT 1)",
+    ];
+    for (index, statement) in statements.iter().enumerate() {
+        for (table, is_refused) in [("restricted", true), ("allowed", false)] {
+            let statement = statement.replace("vt", table);
+            let target = format!("t_{table}_{index}");
+            conn.execute(format!("CREATE TABLE {target}(a)")).unwrap();
+            conn.execute(format!(
+                "CREATE TRIGGER tr_{target} AFTER INSERT ON {target} BEGIN {statement}; END"
+            ))
+            .unwrap();
+            // The body of the trigger is compiled when the INSERT is prepared.
+            let error = conn
+                .prepare(format!("INSERT INTO {target} VALUES (1)"))
+                .err()
+                .map(|error| error.to_string());
+            if is_refused {
+                let error = error.unwrap_or_else(|| panic!("accepted: {statement}"));
+                assert!(
+                    error.contains("unsafe use of virtual table \"restricted\""),
+                    "{statement}: {error}"
+                );
+            } else {
+                assert_eq!(error, None, "{statement}");
+            }
+        }
+    }
+}
+
 /// A view or trigger of an attached database resolves a name without a
 /// database in its own database, as SQLite's fixer binds it there, so it does
 /// not see a virtual table of main.

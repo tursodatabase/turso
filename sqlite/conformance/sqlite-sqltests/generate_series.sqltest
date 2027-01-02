@@ -117,3 +117,19 @@ test json-each-argument-names-the-column-of-the-function-before-it {
 expect {
     3
 }
+
+test generate-series-in-the-statements-of-a-trigger {
+    CREATE TABLE u(a);
+    CREATE TABLE w(y);
+    CREATE TRIGGER tr AFTER INSERT ON u BEGIN
+        INSERT INTO w SELECT value FROM generate_series(1, 4);
+        UPDATE w SET y = y + (SELECT max(value) FROM generate_series(1, 10)) WHERE y = 1;
+        DELETE FROM w WHERE y IN (SELECT value FROM generate_series(2, 3));
+    END;
+    INSERT INTO u VALUES (7);
+    SELECT y FROM w ORDER BY y;
+}
+expect {
+    4
+    11
+}
