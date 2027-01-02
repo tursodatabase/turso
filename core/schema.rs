@@ -2003,7 +2003,7 @@ impl Schema {
     /// The table-valued functions of every namespace, each with its namespace.
     pub(crate) fn table_valued_functions(
         &self,
-    ) -> Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)> {
+    ) -> std::vec::Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)> {
         self.namespaces
             .iter()
             .flat_map(|(namespace, objects)| {
