@@ -508,7 +508,6 @@ fn named_relation(conn: &Connection, relid: Oid) -> Result<(Arc<Table>, ColumnNu
 // FIXME(pg-ruleutils): the typed tree has no SubLink node, so only FROM-less
 // `(SELECT value)` prints. A typed SubLink with its query would replace this.
 struct SubLink {
-    /// EXPR_SUBLINK `(SELECT value)`, or ANY_SUBLINK `lhs IN (SELECT value)`.
     kind: SubLinkKind,
     /// The subquery's one output value, bound and typed.
     value: Expr,
@@ -518,8 +517,12 @@ struct SubLink {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubLinkKind {
+    /// EXPR_SUBLINK: `(SELECT value)`.
     Expr,
+    /// ANY_SUBLINK: `lhs IN (SELECT value)` or `lhs < ANY (SELECT value)`.
     Any,
+    /// ALL_SUBLINK: `lhs < ALL (SELECT value)`.
+    All,
 }
 
 /// Replaces each FROM-less subquery with a [Typed::ExecParam] and records the
@@ -552,12 +555,25 @@ fn replace_sublinks(
                 }
             }
             Expr::Exists(_) => return Err(unprintable("EXISTS (subquery)")),
-            Expr::Unresolved(node) => match &**node {
-                ast::Unresolved::Quantified {
-                    right: Expr::Subquery(_),
-                    ..
+            Expr::Unresolved(node) => match &mut **node {
+                // The typer makes the ANY or ALL of one value an operator.
+                ast::Unresolved::QuantifiedSubLink {
+                    name: _,
+                    all,
+                    left,
+                    subquery,
                 } => {
-                    return Err(unprintable("a comparison with ANY or ALL of a subquery"));
+                    let Expr::Subquery(select) = subquery else {
+                        unreachable!("the right side of a quantified comparison is a subquery");
+                    };
+                    let kind = if *all {
+                        SubLinkKind::All
+                    } else {
+                        SubLinkKind::Any
+                    };
+                    replace_sublinks(analyze, table, left, sublinks, nested)?;
+                    *subquery = sublink(analyze, table, select, kind, sublinks, nested)?;
+                    return Ok(WalkControl::SkipChildren);
                 }
                 ast::Unresolved::ArraySubLink(_) => {
                     return Err(unprintable("ARRAY(subquery)"));
@@ -774,7 +790,7 @@ impl<'a> Printer<'a> {
                 assert_eq!(
                     sublink.kind,
                     SubLinkKind::Expr,
-                    "the stand-in of IN (subquery) is the operand of its test"
+                    "the stand-in of an ANY or ALL subquery is the operand of its test"
                 );
                 self.get_sublink_expr(*register, None)
             }
@@ -818,6 +834,14 @@ impl<'a> Printer<'a> {
                 self.buf
                     .push_str(&format!(" {opname} {} (", if *any { "ANY" } else { "ALL" }));
                 self.get_rule_expr_paren(array, true, node)?;
+                // `i = ANY ((SELECT ARRAY[5]))` reads back as ANY over the rows of the subquery.
+                // A cast makes it an array: `i = ANY ((SELECT ARRAY[5])::integer[])`.
+                if matches!(array, Expr::Typed(typed) if matches!(**typed, Typed::ExecParam { .. }))
+                {
+                    let (ty, modifier) = self.expr_type(array)?;
+                    let name = self.typer.format_type_with_typemod(ty, modifier)?;
+                    self.buf.push_str(&format!("::{name}"));
+                }
                 self.buf.push(')');
                 self.close_paren();
                 Ok(())
@@ -1102,8 +1126,9 @@ impl<'a> Printer<'a> {
             | Typed::CoerceViaIo { arg, .. }
             | Typed::ArrayCoerce { arg, .. } => self.is_simple_node(arg, node),
             Typed::Op { .. } => {
-                // The test of IN (subquery) is a SubLink, here and below.
-                if self.any_sublink_test(node).is_none() && self.any_sublink_test(parent).is_none()
+                // The test of an ANY or ALL SubLink is a SubLink, here and below.
+                if self.quantified_sublink_test(node).is_none()
+                    && self.quantified_sublink_test(parent).is_none()
                 {
                     if let Some(parent_args) = op_args(parent) {
                         return self.is_simple_operand(node, parent, parent_args);
@@ -1249,8 +1274,8 @@ impl<'a> Printer<'a> {
 
     /// Port of `get_oper_expr`.
     fn get_oper_expr(&mut self, node: &Expr, operator: Oid, args: &[Expr]) -> Result<()> {
-        if let Some((left, right, register)) = self.any_sublink_test(node) {
-            // The test of IN (subquery): get_sublink_expr prints the SubLink, not the operator.
+        if let Some((left, right, register)) = self.quantified_sublink_test(node) {
+            // The test of an ANY or ALL SubLink: get_sublink_expr prints the SubLink.
             let opname = self.typer.generate_operator_name(
                 operator,
                 self.expr_type(left)?.0,
@@ -1283,9 +1308,9 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// The operands and stand-in register when `node` is the test of `x IN
-    /// (subquery)`: PostgreSQL has a SubLink here. The stand-in can be under a cast.
-    fn any_sublink_test<'e>(&self, node: &'e Expr) -> Option<(&'e Expr, &'e Expr, usize)> {
+    /// The operands and stand-in register when `node` is the test of an ANY or ALL SubLink, such
+    /// as `x IN (subquery)`: PostgreSQL has a SubLink here. The stand-in can be under a cast.
+    fn quantified_sublink_test<'e>(&self, node: &'e Expr) -> Option<(&'e Expr, &'e Expr, usize)> {
         let [left, right] = op_args(node)? else {
             return None;
         };
@@ -1295,11 +1320,11 @@ impl<'a> Printer<'a> {
         let Typed::ExecParam { register, .. } = &**typed else {
             return None;
         };
-        (self.sublinks[*register].kind == SubLinkKind::Any).then_some((left, right, *register))
+        (self.sublinks[*register].kind != SubLinkKind::Expr).then_some((left, right, *register))
     }
 
-    /// `get_sublink_expr` of an EXPR or ANY SubLink over `SELECT value`. `test` is
-    /// the left operand, operator and node of an ANY test.
+    /// `get_sublink_expr` of an EXPR, ANY or ALL SubLink over `SELECT value`. `test` is
+    /// the left operand, operator and node of an ANY or ALL test.
     fn get_sublink_expr(
         &mut self,
         register: usize,
@@ -1310,11 +1335,13 @@ impl<'a> Printer<'a> {
             // PostgreSQL 18.7 uses get_rule_expr_paren here (measured). 18.4's source has
             // get_rule_expr.
             self.get_rule_expr_paren(left, true, node)?;
-            if opname == "=" {
-                self.buf.push_str(" IN (");
-            } else {
-                self.buf.push_str(&format!(" {opname} ANY ("));
-            }
+            let kind = self.sublinks[register].kind;
+            self.buf.push_str(&match kind {
+                SubLinkKind::Any if opname == "=" => " IN (".to_string(),
+                SubLinkKind::Any => format!(" {opname} ANY ("),
+                SubLinkKind::All => format!(" {opname} ALL ("),
+                SubLinkKind::Expr => unreachable!("an EXPR SubLink has no test"),
+            });
         }
         self.get_from_less_query(register)?;
         self.buf.push_str(if test.is_some() { "))" } else { ")" });
@@ -2035,6 +2062,17 @@ mod tests {
             ("team = ANY (SELECT 1)", "(team IN ( SELECT 1))"),
             // The test casts the subquery's column, and the cast does not print.
             ("team::oid IN (SELECT 1)", "((team)::oid IN ( SELECT 1))"),
+            ("team < ANY (SELECT 1)", "(team < ANY ( SELECT 1))"),
+            ("team <> ALL (SELECT 1)", "(team <> ALL ( SELECT 1))"),
+            ("team = ALL (SELECT 1)", "(team = ALL ( SELECT 1))"),
+            (
+                "team + 1 >= ALL (SELECT 1::int8)",
+                "((team + 1) >= ALL ( SELECT (1)::bigint AS int8))",
+            ),
+            (
+                "owner LIKE ANY (SELECT 'a%')",
+                "(owner ~~ ANY ( SELECT 'a%'::text))",
+            ),
             (
                 "team::oid IN (SELECT 1::int8)",
                 "((team)::oid IN ( SELECT (1)::bigint AS int8))",
@@ -2060,6 +2098,44 @@ mod tests {
         }
     }
 
+    /// Each pair is a policy condition and PostgreSQL 18's pg_get_expr text. That text is
+    /// read and printed again, as a restore of a dump does.
+    #[test]
+    fn any_and_all_of_an_array_subquery_read_back() {
+        let conn = connection();
+        conn.execute("CREATE TABLE p (team int)").unwrap();
+        let (namespace, table) = table(&conn, "p");
+        for (written, expected) in [
+            (
+                "team = ANY ((SELECT ARRAY[5])::int[])",
+                "(team = ANY (( SELECT ARRAY[5] AS \"array\")::integer[]))",
+            ),
+            (
+                "team < ALL ((SELECT ARRAY[5, 6])::int[])",
+                "(team < ALL (( SELECT ARRAY[5, 6] AS \"array\")::integer[]))",
+            ),
+            (
+                "team = ANY ((SELECT ARRAY[5::int8])::int[])",
+                "(team = ANY ((( SELECT ARRAY[(5)::bigint] AS \"array\"))::integer[]))",
+            ),
+            (
+                "team = ANY ((SELECT ARRAY[5]) || 6)",
+                "(team = ANY ((( SELECT ARRAY[5] AS \"array\") || 6)))",
+            ),
+        ] {
+            for text in [written, expected] {
+                let printed = print_stored_expression(
+                    conn.inner(),
+                    namespace,
+                    AnalyzedExpression::Policy(&table),
+                    &condition("p", text),
+                    PrintMode::PLAIN,
+                );
+                assert_eq!(printed.unwrap(), expected, "{text}");
+            }
+        }
+    }
+
     /// Any other subquery fails with 0A000.
     #[test]
     fn other_subqueries_of_a_policy_are_refused() {
@@ -2071,7 +2147,8 @@ mod tests {
             "team = (SELECT team FROM q)",
             "team IN (SELECT team FROM q)",
             "EXISTS (SELECT 1 FROM q)",
-            "team < ANY (SELECT 1)",
+            "team < ANY (SELECT team FROM q)",
+            "team < ALL (VALUES (1), (2))",
             "team = (SELECT (SELECT 1))",
         ] {
             let error = print_stored_expression(

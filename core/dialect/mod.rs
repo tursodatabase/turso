@@ -749,15 +749,14 @@ pub enum ForeignKeyComparison {
     CastChildToType { to: ast::Type },
 }
 
-/// When CREATE TABLE refuses a foreign key that has a different number of
-/// columns than the column list after `REFERENCES`.
+/// When a statement refuses a new foreign key with a column that its own table does not have, or
+/// with a different number of columns than the column list after `REFERENCES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForeignKeyColumnCountCheck {
+pub enum ForeignKeyColumnsCheck {
     /// When the foreign key is parsed, before the referenced table is
     /// looked up, as in SQLite.
     WhenParsed,
-    /// In [DialectChecks::check_new_foreign_key], after the
-    /// referenced table, its columns and its unique key are looked up, as in
+    /// In [DialectChecks::check_new_foreign_key], after the referenced table is looked up, as in
     /// PostgreSQL.
     AfterTargetLookup,
 }

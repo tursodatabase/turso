@@ -112,7 +112,6 @@ expect {
 }
 
 # Refuse to delete rows that other records must keep.
-@compat-gap "syntax:plpgsql-raise"
 test refuse-deletes {
     CREATE TABLE invoices (id int PRIMARY KEY, total int);
     INSERT INTO invoices VALUES (1, 100);
@@ -126,9 +125,6 @@ test refuse-deletes {
 @sqlstate P0001
 expect error {
     invoice 1 cannot be deleted
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # Refuse a row that breaks a rule, with the SQLSTATE of a CHECK constraint.

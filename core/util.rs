@@ -872,8 +872,25 @@ fn exprs_match(
                 SubqueryType::RowValue { column, .. } => Some(*column),
                 _ => None,
             };
+            // `a < ANY (SELECT x ..)` and `a > ANY (SELECT x ..)` differ only in their tests.
+            let same_row_comparison = match (type1, type2) {
+                (
+                    SubqueryType::In {
+                        tests: tests1,
+                        row_test: row_test1,
+                        ..
+                    },
+                    SubqueryType::In {
+                        tests: tests2,
+                        row_test: row_test2,
+                        ..
+                    },
+                ) => tests1 == tests2 && row_test1 == row_test2,
+                _ => true,
+            };
             id1 == id2
                 && column(type1) == column(type2)
+                && same_row_comparison
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {

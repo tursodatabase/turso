@@ -70,11 +70,12 @@ pub struct ValueType {
     pub collation: CollationId,
 }
 
-/// How `left IN (subquery)` compares its left side with one column of the subquery.
+/// How `left IN (subquery)` or `left op ANY (subquery)`, or ALL, compares its left side with one
+/// column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InSubqueryColumnTest {
-    /// The `=` operator.
+    /// The operator `op`. It is `=` for IN.
     pub operator: OperatorId,
     /// The function of `operator`.
     pub function: FunctionId,
@@ -371,12 +372,22 @@ pub enum Unresolved {
         left: Option<Expr>,
         right: Expr,
     },
-    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array or a subquery.
+    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array.
+    /// It can be an array that a subquery returns: `1 = ANY ((SELECT nums FROM t)::int[])`.
     Quantified {
         name: OperatorName,
         all: bool,
         left: Expr,
         right: Expr,
+    },
+    /// `left name ANY (SELECT ..)` or `left name ALL (SELECT ..)`.
+    /// It compares `left` with each row of `subquery`. In the condition of a policy, the value of
+    /// `(SELECT value)` replaces the subquery before the typer runs.
+    QuantifiedSubLink {
+        name: OperatorName,
+        all: bool,
+        left: Expr,
+        subquery: Expr,
     },
     /// `arg IS [NOT] TRUE | FALSE | UNKNOWN`.
     BooleanTest { arg: Expr, test: BooleanTest },
@@ -1601,7 +1612,8 @@ fn inlinable_call_node_mut(call: &mut Expr) -> &mut Typed {
 
 impl Unresolved {
     /// Calls `visit` on each direct sub-expression, in the order that they
-    /// are written.
+    /// are written. The exception is [Unresolved::QuantifiedSubLink]: the subquery comes before
+    /// `left`, because PostgreSQL binds it first (`transformSubLink`).
     pub fn for_each_child<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr)) {
         match self {
             Unresolved::Operator { left, right, .. } => {
@@ -1613,6 +1625,10 @@ impl Unresolved {
             Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
                 visit(left);
                 visit(right);
+            }
+            Unresolved::QuantifiedSubLink { left, subquery, .. } => {
+                visit(subquery);
+                visit(left);
             }
             Unresolved::BooleanTest { arg, .. }
             | Unresolved::FieldSelect { base: arg, .. }
@@ -1657,6 +1673,10 @@ impl Unresolved {
             Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
                 visit(left)?;
                 visit(right)?;
+            }
+            Unresolved::QuantifiedSubLink { left, subquery, .. } => {
+                visit(subquery)?;
+                visit(left)?;
             }
             Unresolved::BooleanTest { arg, .. }
             | Unresolved::FieldSelect { base: arg, .. }
@@ -1720,7 +1740,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1764,6 +1784,15 @@ mod tests {
                     test: BooleanTest::IsTrue,
                 },
                 1,
+            ),
+            (
+                Unresolved::QuantifiedSubLink {
+                    name: OperatorName::unqualified("="),
+                    all: false,
+                    left: m(2),
+                    subquery: m(1),
+                },
+                2,
             ),
             (
                 Unresolved::NullIf {
@@ -1838,6 +1867,7 @@ mod tests {
         match unresolved {
             Unresolved::Operator { .. } => "Operator",
             Unresolved::Quantified { .. } => "Quantified",
+            Unresolved::QuantifiedSubLink { .. } => "QuantifiedSubLink",
             Unresolved::BooleanTest { .. } => "BooleanTest",
             Unresolved::NullIf { .. } => "NullIf",
             Unresolved::Coalesce(_) => "Coalesce",

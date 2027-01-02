@@ -118,8 +118,9 @@ pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
 pub(crate) use typed::{
-    assert_no_untyped_nodes, emit_typed_constraint_values_output, is_untyped_node,
-    translate_checked_count, translate_ntile, translate_range_bound, with_case_test,
+    assert_no_untyped_nodes, emit_output_text, emit_typed_constraint_values_output,
+    is_untyped_node, translate_checked_count, translate_ntile, translate_range_bound,
+    with_case_test,
 };
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,

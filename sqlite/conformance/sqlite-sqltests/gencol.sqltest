@@ -3998,6 +3998,14 @@ expect error {
     cannot UPDATE generated column
 }
 
+# SQLite has no DEFAULT in UPDATE. Turso parses it, and refuses it for a generated column.
+test gencol_error_update_to_default {
+    CREATE TABLE t1(a INTEGER, b AS (a*2) STORED);
+    INSERT INTO t1(a) VALUES(5);
+    UPDATE t1 SET b = DEFAULT;
+}
+expect error {}
+
 test gencol_error_insert_virtual {
     CREATE TABLE t1(a INTEGER, b AS (a*2));
     INSERT INTO t1(a, b) VALUES(5, 10);
