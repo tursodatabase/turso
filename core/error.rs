@@ -526,7 +526,9 @@ impl LimboError {
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
             Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
-            Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
+            Self::CompletionError(
+                CompletionError::IOError(_, "open") | CompletionError::UnsupportedWalVersion { .. },
+            ) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
             Self::DatatypeMismatch => 20,
@@ -652,6 +654,8 @@ pub enum CompletionError {
         expected: usize,
         actual: usize,
     },
+    #[error("unable to open database file: WAL format version {version} is not supported")]
+    UnsupportedWalVersion { version: u32 },
     #[error("WAL frame page mismatch at frame {frame_id}: expected page {expected}, got {actual}")]
     WalFramePageMismatch {
         frame_id: u64,

@@ -232,14 +232,16 @@ mod tests {
         writer.execute("BEGIN")?;
         writer.execute("INSERT INTO t VALUES(1)")?;
 
-        let wal_file = io
-            .files
-            .borrow()
-            .iter()
-            .find(|file| file.path == wal_path)
-            .cloned()
-            .expect("WAL file must be open");
-        let pwrite_faults_before = wal_file.nr_pwrite_faults.get();
+        // An open can leave more than one handle of the WAL in `io.files`.
+        let wal_pwrite_faults = || -> usize {
+            io.files
+                .borrow()
+                .iter()
+                .filter(|file| file.path == wal_path)
+                .map(|file| file.nr_pwrite_faults.get())
+                .sum()
+        };
+        let pwrite_faults_before = wal_pwrite_faults();
 
         io.inject_fault_selective(&[(&wal_path, true)]);
         let commit_result = writer.execute("COMMIT");
@@ -253,7 +255,7 @@ mod tests {
             "expected the injected fault, got {commit_result:?}"
         );
         assert_eq!(
-            wal_file.nr_pwrite_faults.get(),
+            wal_pwrite_faults(),
             pwrite_faults_before + 1,
             "COMMIT must fail while submitting a WAL write"
         );

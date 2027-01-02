@@ -407,6 +407,8 @@ pub const WAL_FRAME_HEADER_SIZE: usize = 24;
 // counterpart is just the same number with LSB set to 1.
 pub const WAL_MAGIC_LE: u32 = 0x377f0682;
 pub const WAL_MAGIC_BE: u32 = 0x377f0683;
+/// The only WAL format version that exists. SQLite calls it `WAL_MAX_VERSION`.
+const WAL_FORMAT_VERSION: u32 = 3007000;
 
 /// The Write-Ahead Log (WAL) header.
 /// The first 32 bytes of a WAL file comprise the WAL header.
@@ -452,7 +454,7 @@ impl WalHeader {
         };
         WalHeader {
             magic,
-            file_format: 3007000,
+            file_format: WAL_FORMAT_VERSION,
             page_size: 0, // Signifies WAL header that is not persistent on disk yet.
             checkpoint_seq: 0, // TODO implement sequence number
             salt_1: 0,
@@ -460,6 +462,51 @@ impl WalHeader {
             checksum_1: 0,
             checksum_2: 0,
         }
+    }
+
+    /// Decodes the header at the start of a WAL file of `wal_size` bytes.
+    /// Returns `None` if the magic number, the page size or the checksum is
+    /// wrong: the WAL then has no valid content. Returns an error if the
+    /// header is valid but the WAL has a format version that Turso does not
+    /// know, because its frames can hold committed data.
+    pub(super) fn parse(bytes: &[u8], wal_size: u64) -> Result<Option<Self>, CompletionError> {
+        let header = WalHeader {
+            magic: read_u32(bytes, 0),
+            file_format: read_u32(bytes, 4),
+            page_size: read_u32(bytes, 8),
+            checkpoint_seq: read_u32(bytes, 12),
+            salt_1: read_u32(bytes, 16),
+            salt_2: read_u32(bytes, 20),
+            checksum_1: read_u32(bytes, 24),
+            checksum_2: read_u32(bytes, 28),
+        };
+        if !matches!(header.magic, WAL_MAGIC_LE | WAL_MAGIC_BE) {
+            return Ok(None);
+        }
+        if PageSize::new(header.page_size).is_none() {
+            return Ok(None);
+        }
+        let use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
+        let checksum = checksum_wal(
+            &bytes[..WAL_HEADER_SIZE - 8],
+            &header,
+            (0, 0),
+            use_native_endian,
+        );
+        if checksum != (header.checksum_1, header.checksum_2) {
+            return Ok(None);
+        }
+        if header.file_format != WAL_FORMAT_VERSION {
+            // SQLite does not read the header of a WAL that has only a header,
+            // so it does not refuse the version of one.
+            if wal_size <= WAL_HEADER_SIZE as u64 {
+                return Ok(None);
+            }
+            return Err(CompletionError::UnsupportedWalVersion {
+                version: header.file_format,
+            });
+        }
+        Ok(Some(header))
     }
 }
 
@@ -1696,7 +1743,6 @@ struct StreamingState {
     pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 2]>>,
     page_size: usize,
     use_native_endian: bool,
-    header_valid: bool,
 }
 
 impl StreamingWalReader {
@@ -1722,7 +1768,6 @@ impl StreamingWalReader {
                 pending_frames: FxHashMap::default(),
                 page_size: 0,
                 use_native_endian: false,
-                header_valid: false,
             }),
         }
     }
@@ -1793,60 +1838,28 @@ impl StreamingWalReader {
             });
         }
 
-        let (page_sz, c1, c2, use_native, ok) = {
-            let mut h = self.header.lock();
-            let s = buf.as_slice();
-            h.magic = u32::from_be_bytes(s[0..4].try_into().unwrap());
-            h.file_format = u32::from_be_bytes(s[4..8].try_into().unwrap());
-            h.page_size = u32::from_be_bytes(s[8..12].try_into().unwrap());
-            h.checkpoint_seq = u32::from_be_bytes(s[12..16].try_into().unwrap());
-            h.salt_1 = u32::from_be_bytes(s[16..20].try_into().unwrap());
-            h.salt_2 = u32::from_be_bytes(s[20..24].try_into().unwrap());
-            h.checksum_1 = u32::from_be_bytes(s[24..28].try_into().unwrap());
-            h.checksum_2 = u32::from_be_bytes(s[28..32].try_into().unwrap());
-            tracing::debug!("WAL header: {:?}", *h);
-
-            let use_native = cfg!(target_endian = "big") == ((h.magic & 1) != 0);
-            let calc = checksum_wal(&s[0..24], &h, (0, 0), use_native);
-            (
-                h.page_size,
-                h.checksum_1,
-                h.checksum_2,
-                use_native,
-                calc == (h.checksum_1, h.checksum_2),
-            )
+        let header = match WalHeader::parse(buf.as_slice(), self.file_size) {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                tracing::debug!("WAL_SCAN stop: the WAL header is not valid");
+                self.finalize_loading();
+                return None;
+            }
+            Err(err) => return Some(err),
         };
-        #[cfg(debug_assertions)]
-        {
-            let header = self.header.lock();
-            tracing::debug!(
-                "WAL_SCAN header page_size={} checkpoint_seq={} salts=({}, {}) checksum=({}, {}) use_native={} valid={}",
-                page_sz,
-                header.checkpoint_seq,
-                header.salt_1,
-                header.salt_2,
-                c1,
-                c2,
-                use_native,
-                ok
-            );
-        }
-        if PageSize::new(page_sz).is_none() || !ok {
-            *self.header.lock() = WalHeader::default();
-            self.finalize_loading();
-            return None;
-        }
+        tracing::debug!("WAL_SCAN header: {header:?}");
+        *self.header.lock() = header;
         {
             let mut st = self.state.write();
-            st.page_size = page_sz as usize;
-            st.use_native_endian = use_native;
-            st.cumulative_checksum = (c1, c2);
-            st.last_valid_checksum = (c1, c2);
-            st.header_valid = true;
+            st.page_size = header.page_size as usize;
+            st.use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
+            st.cumulative_checksum = (header.checksum_1, header.checksum_2);
+            st.last_valid_checksum = st.cumulative_checksum;
         }
         self.off_atomic
             .store(WAL_HEADER_SIZE as u64, Ordering::Release);
-        self.page_atomic.store(page_sz as u64, Ordering::Release);
+        self.page_atomic
+            .store(header.page_size as u64, Ordering::Release);
         None
     }
 
@@ -1993,10 +2006,9 @@ impl StreamingWalReader {
         let mut wfs = self.wal_shared.write();
         let st = self.state.read();
         tracing::debug!(
-            "WAL_SCAN finalize last_valid_frame={} pending_pages={} header_valid={}",
+            "WAL_SCAN finalize last_valid_frame={} pending_pages={}",
             st.last_valid_frame,
             st.pending_frames.len(),
-            st.header_valid
         );
 
         let max_frame = st.last_valid_frame;
@@ -2013,16 +2025,20 @@ impl StreamingWalReader {
                 header.salt_2,
                 max_frame,
             );
+            wfs.metadata.initialized.store(true, Ordering::SeqCst);
         } else {
             wfs.runtime.overflow_fallback_coverage.lock().clear();
+            // A WAL without a committed frame has no content, so its page size
+            // can differ from the page size of the database. As in SQLite, the
+            // next write writes a new header. Keep the checkpoint sequence and
+            // the salts: they show whether the shared WAL state of another
+            // process belongs to the same WAL.
+            wfs.metadata.wal_header.lock().page_size = 0;
         }
 
         wfs.metadata.max_frame.store(max_frame, Ordering::SeqCst);
         // use checksum of last valid commit frame, not necessarily the last frame
         wfs.metadata.last_checksum = st.last_valid_checksum;
-        if st.header_valid {
-            wfs.metadata.initialized.store(true, Ordering::SeqCst);
-        }
         wfs.metadata.nbackfills.store(0, Ordering::SeqCst);
         wfs.metadata.loaded.store(true, Ordering::SeqCst);
 
@@ -2657,7 +2673,7 @@ mod tests {
 
         let mut wal_header = WalHeader {
             magic: WAL_MAGIC_LE,
-            file_format: 3007000,
+            file_format: WAL_FORMAT_VERSION,
             page_size: page_size as u32,
             checkpoint_seq: 0,
             salt_1: 0x1234_5678,

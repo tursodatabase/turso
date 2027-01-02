@@ -1766,7 +1766,6 @@ impl ShmWalCoordination {
         authority_snapshot.max_frame > 0
             && local_snapshot.max_frame == 0
             && local_snapshot.checkpoint_seq == authority_snapshot.checkpoint_seq
-            && local_snapshot.page_size == authority_snapshot.page_size
             && local_snapshot.salt_1 == authority_snapshot.salt_1
             && local_snapshot.salt_2 == authority_snapshot.salt_2
     }
@@ -6252,33 +6251,7 @@ fn read_validated_wal_header_from_file(
     let Some(bytes) = read_exact_bytes_from_file(io, file, 0, WAL_HEADER_SIZE)? else {
         return Ok(None);
     };
-    let header = WalHeader {
-        magic: u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-        file_format: u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-        page_size: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
-        checkpoint_seq: u32::from_be_bytes(bytes[12..16].try_into().unwrap()),
-        salt_1: u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
-        salt_2: u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
-        checksum_1: u32::from_be_bytes(bytes[24..28].try_into().unwrap()),
-        checksum_2: u32::from_be_bytes(bytes[28..32].try_into().unwrap()),
-    };
-    if !matches!(header.magic, WAL_MAGIC_LE | WAL_MAGIC_BE) {
-        return Ok(None);
-    }
-    if PageSize::new(header.page_size).is_none() {
-        return Ok(None);
-    }
-    let use_native_endian = cfg!(target_endian = "big") == ((header.magic & 1) != 0);
-    let calc = checksum_wal(
-        &bytes[..WAL_HEADER_SIZE - 8],
-        &header,
-        (0, 0),
-        use_native_endian,
-    );
-    if calc != (header.checksum_1, header.checksum_2) {
-        return Ok(None);
-    }
-    Ok(Some(header))
+    Ok(WalHeader::parse(&bytes, file.size()?)?)
 }
 
 #[cfg(host_shared_wal)]
@@ -10195,6 +10168,46 @@ pub mod test {
 
     #[cfg(host_shared_wal)]
     #[test]
+    fn test_classify_authority_snapshot_refuses_unknown_wal_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test-unknown-version.db-wal");
+        let io = shared_wal_test_io();
+        let snapshot = write_test_wal_with_single_commit_frame(&io, &wal_path);
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        assert_eq!(
+            classify_authority_snapshot_against_wal(&io, &file, snapshot).unwrap(),
+            AuthoritySnapshotValidation::Trusted
+        );
+
+        let mut wal = std::fs::read(&wal_path).unwrap();
+        wal[4..8].copy_from_slice(&3007001u32.to_be_bytes());
+        // WalHeader::new() uses the native byte order for the checksums.
+        let (c1, c2) = sqlite3_ondisk::checksum_wal(
+            &wal[..WAL_HEADER_SIZE - 8],
+            &sqlite3_ondisk::WalHeader::new(),
+            (0, 0),
+            true,
+        );
+        wal[24..28].copy_from_slice(&c1.to_be_bytes());
+        wal[28..32].copy_from_slice(&c2.to_be_bytes());
+        std::fs::write(&wal_path, wal).unwrap();
+
+        let err = classify_authority_snapshot_against_wal(&io, &file, snapshot).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LimboError::CompletionError(CompletionError::UnsupportedWalVersion {
+                    version: 3007001
+                })
+            ),
+            "{err}"
+        );
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
     fn test_classify_authority_snapshot_marks_corrupt_header_for_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let wal_path = dir.path().join("test-corrupt-header.db-wal");
@@ -10640,6 +10653,51 @@ pub mod test {
             authority.find_frame(9, 0, authoritative.max_frame, None),
             Some(5)
         );
+    }
+
+    /// Another process can commit its first transaction after this process has
+    /// scanned a WAL that had only a header. The result of the scan must not
+    /// replace the frames that the other process published.
+    #[cfg(host_shared_wal)]
+    #[test]
+    #[cfg_attr(
+        all(target_os = "windows", not(feature = "experimental_win_iocp")),
+        ignore = "shared WAL coordination requires the experimental Windows IOCP backend"
+    )]
+    fn test_shm_coordination_scan_of_header_only_wal_keeps_later_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test.db-wal");
+        let shm_path = dir.path().join("test.db-tshm");
+        let io = shared_wal_test_io();
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+
+        let shared_a = WalFileShared::new_shared(file.clone()).unwrap();
+        let (authority, coordination_a) = make_test_shm_coordination(&shared_a, &shm_path);
+        let header = coordination_a
+            .prepare_wal_header(io.as_ref(), PageSize::new(4096).unwrap())
+            .unwrap();
+        io.wait_for_completion(
+            sqlite3_ondisk::begin_write_wal_header(file.as_ref(), &header, None).unwrap(),
+        )
+        .unwrap();
+
+        let shared_b = sqlite3_ondisk::build_shared_wal(&file, &io).unwrap();
+
+        coordination_a.cache_frame(7, 1);
+        let committed = SharedWalCoordinationHeader {
+            max_frame: 1,
+            transaction_count: 1,
+            ..authority.snapshot()
+        };
+        authority.install_snapshot(committed);
+
+        let coordination_b = ShmWalCoordination::new(shared_b, authority.clone());
+        assert_eq!(authority.snapshot(), committed);
+        assert_eq!(authority.find_frame(7, 0, 1, None), Some(1));
+        assert_eq!(coordination_b.load_snapshot().max_frame, 1);
+        assert_eq!(coordination_b.wal_header().page_size, 4096);
     }
 
     #[cfg(host_shared_wal)]

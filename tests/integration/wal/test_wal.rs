@@ -6,10 +6,13 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use turso_core::storage::sqlite3_ondisk::{PageSize, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
+use turso_core::storage::sqlite3_ondisk::{
+    checksum_wal, PageSize, WalHeader, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_BE,
+    WAL_MAGIC_LE,
+};
 use turso_core::{
     ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, LimboError,
-    OpenOptions, Result, SessionRole,
+    OpenOptions, PlatformIO, Result, SessionRole,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -499,6 +502,76 @@ fn test_wal_with_bad_header_checksum_is_ignored() -> anyhow::Result<()> {
     assert_eq!(quick_check, "ok");
     let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |row| row.get(0))?;
     assert_eq!(count, 51);
+    Ok(())
+}
+
+/// A WAL whose header has an unknown magic number must be ignored, also when
+/// all of its checksums are correct. The next write must start a new WAL that
+/// SQLite can read.
+#[test]
+fn test_wal_with_unknown_magic_number_is_ignored() -> anyhow::Result<()> {
+    for magic in [WAL_MAGIC_LE, WAL_MAGIC_BE] {
+        let (db, wal) = sqlite_files_with_wal_header(magic, 3007000)?;
+        let (_sqlite_dir, sqlite) = open_with_sqlite(&db, &wal)?;
+        assert_eq!(sqlite_table_count(&sqlite)?, 1, "{magic:#x}");
+        let dir = write_database_files(&db, &wal)?;
+        let turso = open_turso(&dir)?;
+        assert_eq!(execute_and_get_ints(&turso, TABLE_COUNT_QUERY)?, [1]);
+        assert_eq!(
+            execute_and_get_ints(&turso, "SELECT count(*) FROM t")?,
+            [2],
+            "{magic:#x}"
+        );
+    }
+
+    for magic in [0x1234_5678, 0x1234_5679, 0] {
+        let (db, wal) = sqlite_files_with_wal_header(magic, 3007000)?;
+        assert_wal_is_ignored(&format!("{magic:#x}"), &db, &wal)?;
+    }
+    Ok(())
+}
+
+/// A WAL with a valid header and an unknown format version can hold committed
+/// data that Turso cannot read. The open must fail and must not change the
+/// WAL, as in SQLite.
+#[test]
+fn test_wal_with_unknown_format_version_is_refused() -> anyhow::Result<()> {
+    for version in [0, 3006999, 3007001] {
+        let (db, wal) = sqlite_files_with_wal_header(WAL_MAGIC_LE, version)?;
+        // SQLite reads the header only if the WAL is longer than it.
+        for wal in [&wal[..], &wal[..WAL_HEADER_SIZE + 1]] {
+            let (_sqlite_dir, sqlite) = open_with_sqlite(&db, wal)?;
+            let err = sqlite_table_count(&sqlite).unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::CannotOpen)
+            );
+
+            let dir = write_database_files(&db, wal)?;
+            let err = open_turso(&dir).err().context("the open must fail")?;
+            assert_eq!(err.sqlite_result_code(), 14, "{err}");
+            assert_that!(err.to_string()).contains(version.to_string());
+            assert!(std::fs::read(dir.path().join("copy.db-wal"))? == wal);
+        }
+    }
+    Ok(())
+}
+
+/// SQLite checks the format version last, so it does not matter in a WAL that
+/// SQLite ignores: one with a wrong header checksum, one that has only a
+/// header, and one next to a database file with zero pages.
+#[test]
+fn test_unknown_format_version_of_an_ignored_wal_is_not_an_error() -> anyhow::Result<()> {
+    let (db, wal) = sqlite_files_with_wal_header(WAL_MAGIC_LE, 3007001)?;
+    let mut bad_checksum = wal.clone();
+    bad_checksum[24] ^= 1;
+    for (name, db, wal) in [
+        ("wrong header checksum", &db[..], &bad_checksum[..]),
+        ("only a header", &db[..], &wal[..WAL_HEADER_SIZE]),
+        ("empty database file", &[][..], &wal[..]),
+    ] {
+        assert_wal_is_ignored(name, db, wal)?;
+    }
     Ok(())
 }
 
@@ -1126,15 +1199,93 @@ fn open_with_sqlite(
     db: &[u8],
     wal: &[u8],
 ) -> anyhow::Result<(tempfile::TempDir, rusqlite::Connection)> {
-    let dir = tempfile::TempDir::new()?;
-    let db_path = dir.path().join("copy.db");
-    std::fs::write(&db_path, db)?;
-    std::fs::write(dir.path().join("copy.db-wal"), wal)?;
-    let conn = rusqlite::Connection::open(&db_path)?;
+    let dir = write_database_files(db, wal)?;
+    let conn = rusqlite::Connection::open(dir.path().join("copy.db"))?;
     // The copy is only read, so the checkpoint on close is wasted work.
     conn.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
     )?;
     Ok((dir, conn))
+}
+
+/// Checks that SQLite and Turso open `db` without the content of `wal`, and
+/// that the next write of Turso starts a new WAL that SQLite can read.
+fn assert_wal_is_ignored(name: &str, db: &[u8], wal: &[u8]) -> anyhow::Result<()> {
+    let (_sqlite_dir, sqlite) = open_with_sqlite(db, wal)?;
+    assert_eq!(sqlite_table_count(&sqlite)?, 0, "{name}");
+    let dir = write_database_files(db, wal)?;
+    let turso = open_turso(&dir)?;
+    assert_eq!(
+        execute_and_get_ints(&turso, TABLE_COUNT_QUERY)?,
+        [0],
+        "{name}"
+    );
+
+    turso.execute("CREATE TABLE after(x)")?;
+    let (_sqlite_dir, sqlite) = open_with_sqlite(
+        &std::fs::read(dir.path().join("copy.db"))?,
+        &std::fs::read(dir.path().join("copy.db-wal"))?,
+    )?;
+    assert_eq!(sqlite_table_count(&sqlite)?, 1, "{name}");
+    Ok(())
+}
+
+/// Opens the database that [write_database_files] wrote into `dir`.
+fn open_turso(dir: &tempfile::TempDir) -> Result<Arc<Connection>> {
+    let db_path = dir.path().join("copy.db");
+    let db = Database::open_file(
+        Arc::new(PlatformIO::new()?),
+        db_path.to_str().expect("the path is UTF-8"),
+        Arc::new(SqliteDialect),
+    )?;
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+}
+
+/// Writes `db` and its WAL `wal` into a new directory.
+fn write_database_files(db: &[u8], wal: &[u8]) -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::TempDir::new()?;
+    std::fs::write(dir.path().join("copy.db"), db)?;
+    std::fs::write(dir.path().join("copy.db-wal"), wal)?;
+    Ok(dir)
+}
+
+const TABLE_COUNT_QUERY: &str = "SELECT count(*) FROM sqlite_schema";
+
+fn sqlite_table_count(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    conn.query_row(TABLE_COUNT_QUERY, (), |row| row.get(0))
+}
+
+/// A database file without tables and its WAL, which creates the table `t`
+/// with two rows. SQLite writes both. Then the WAL header gets `magic` and
+/// `version`, and all checksums of the WAL are calculated again.
+fn sqlite_files_with_wal_header(magic: u32, version: u32) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let dir = tempfile::TempDir::new()?;
+    let db_path = dir.path().join("source.db");
+    let sqlite = rusqlite::Connection::open(&db_path)?;
+    sqlite.pragma_update(None, "journal_mode", "WAL")?;
+    sqlite.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2);")?;
+    let page_size: usize = sqlite.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    // Read the WAL before SQLite closes, because the close removes it.
+    let db = std::fs::read(&db_path)?;
+    let mut wal = std::fs::read(dir.path().join("source.db-wal"))?;
+
+    wal[0..4].copy_from_slice(&magic.to_be_bytes());
+    wal[4..8].copy_from_slice(&version.to_be_bytes());
+    let native_endian = cfg!(target_endian = "big") == (magic & 1 != 0);
+    let checksum =
+        |bytes: &[u8], seed| checksum_wal(bytes, &WalHeader::default(), seed, native_endian);
+    let store = |bytes: &mut [u8], (c1, c2): (u32, u32)| {
+        bytes[..4].copy_from_slice(&c1.to_be_bytes());
+        bytes[4..].copy_from_slice(&c2.to_be_bytes());
+    };
+    let (header, frames) = wal.split_at_mut(WAL_HEADER_SIZE);
+    let mut sum = checksum(&header[..24], (0, 0));
+    store(&mut header[24..], sum);
+    for frame in frames.chunks_exact_mut(WAL_FRAME_HEADER_SIZE + page_size) {
+        sum = checksum(&frame[..8], sum);
+        sum = checksum(&frame[WAL_FRAME_HEADER_SIZE..], sum);
+        store(&mut frame[16..WAL_FRAME_HEADER_SIZE], sum);
+    }
+    Ok((db, wal))
 }

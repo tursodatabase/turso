@@ -560,11 +560,6 @@ enum HeaderValidationState {
         pager: Arc<Pager>,
         open_mv_store: bool,
         driver: Option<storage::wal::OpenSharedWal>,
-        /// Set once the WAL of an empty database file has been thrown away
-        /// (see the orphan-WAL handling in [`Database::header_validation`]).
-        /// The WAL is reopened after that, and the reopened WAL must come
-        /// back empty, so this can only ever happen once per open.
-        discarded_orphan_wal: bool,
     },
 }
 
@@ -2375,7 +2370,6 @@ impl Database {
                             pager,
                             open_mv_store,
                             driver: None,
-                            discarded_orphan_wal: false,
                         }
                     };
                 }
@@ -2404,18 +2398,24 @@ impl Database {
                         pager,
                         open_mv_store,
                         driver: None,
-                        discarded_orphan_wal: false,
                     };
                 }
                 HeaderValidationState::OpenWal {
                     open_mv_store,
                     driver,
-                    discarded_orphan_wal,
                     ..
                 } => {
                     // Always open shared WAL and set it in the Database and Pager.
                     // MVCC currently requires a WAL open to function.
-                    let mut shared_wal = {
+                    let shared_wal = if driver.is_none()
+                        && self.discard_wal_of_empty_database()?
+                        && self.open_flags.contains(OpenFlags::ReadOnly)
+                    {
+                        // The WAL file is still there, so detach it. This is
+                        // the same state a read-only open reaches when there
+                        // is no WAL file at all.
+                        WalFileShared::new_noop()
+                    } else {
                         #[cfg(not(host_shared_wal))]
                         {
                             if driver.is_none() {
@@ -2452,52 +2452,6 @@ impl Database {
                             }
                         }
                     };
-
-                    // A WAL never belongs to a database file with zero pages:
-                    // `Pager::allocate_page1` fsyncs page 1 to the main file
-                    // before any commit can fsync WAL frames, so no crash of
-                    // ours leaves frames next to an empty database file. When
-                    // that pair shows up anyway, the database file was deleted
-                    // (a common way to reset a database is to remove the `.db`
-                    // and forget the `-wal`) or the image predates the page-1
-                    // fsync. Either way the frames describe a database that no
-                    // longer exists: replaying them would splice a dead
-                    // database's pages into this one as soon as it grows past
-                    // zero pages.
-                    //
-                    // Throw the orphan WAL away and open the database empty,
-                    // which is what SQLite does — `pagerOpenWalIfPresent()`
-                    // deletes a WAL it finds next to a zero-page database —
-                    // and what upstream tests expect.
-                    if shared_wal.read().last_checksum_and_max_frame().1 > 0
-                        && self.db_file.size()? == 0
-                    {
-                        turso_assert!(
-                            !*discarded_orphan_wal,
-                            "orphan WAL reopened with frames after being discarded"
-                        );
-                        *discarded_orphan_wal = true;
-                        tracing::warn!(
-                            "discarding WAL '{}': it holds frames but database file '{}' has no pages, so the WAL does not belong to it",
-                            self.wal_path,
-                            self.path
-                        );
-                        if self.open_flags.contains(OpenFlags::ReadOnly) {
-                            // A read-only open must not delete files, so just
-                            // detach the WAL. This is the same state a
-                            // read-only open reaches when there is no WAL file
-                            // at all.
-                            shared_wal = WalFileShared::new_noop();
-                        } else {
-                            drop(shared_wal);
-                            *driver = None;
-                            self.io.remove_file(&self.wal_path)?;
-                            // Reopen the (now absent) WAL: `open_file` recreates
-                            // it empty and recovery of a WAL shorter than its
-                            // header finishes without any IO.
-                            continue;
-                        }
-                    }
 
                     let open_mv_store = *open_mv_store;
                     let HeaderValidationState::OpenWal { mut pager, .. } = std::mem::take(st)
@@ -2539,6 +2493,53 @@ impl Database {
                 }
             }
         }
+    }
+
+    /// Deletes a WAL that is not empty if the database file has zero pages.
+    /// Returns true if there is such a WAL. A read-only open must not delete
+    /// files, so it leaves the WAL on disk and the caller must not read it.
+    ///
+    /// A WAL never belongs to a database file with zero pages:
+    /// `Pager::allocate_page1` fsyncs page 1 to the main file before any
+    /// commit writes to the WAL, so no crash of ours leaves such a pair. When
+    /// it shows up anyway, the database file was deleted (a common way to
+    /// reset a database is to remove the `.db` and forget the `-wal`) or the
+    /// image predates the page-1 fsync. Either way the WAL describes a
+    /// database that no longer exists: to replay its frames would splice a
+    /// dead database's pages into this one as soon as it grows past zero
+    /// pages, and its header can have a different page size.
+    ///
+    /// SQLite does the same: `pagerOpenWalIfPresent()` deletes a WAL next to a
+    /// zero-page database and does not look into it.
+    fn discard_wal_of_empty_database(&self) -> Result<bool> {
+        let wal_size = || match self.io.open_file(&self.wal_path, self.open_flags, false) {
+            Ok(file) => file.size(),
+            Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::NotFound,
+                _,
+            ))) if self.open_flags.contains(OpenFlags::ReadOnly) => Ok(0),
+            Err(err) => Err(err),
+        };
+        // Read the size of the WAL first. Another process can create the
+        // database at this moment, and it writes page 1 before the WAL. In the
+        // other order, this open could delete the WAL of that process.
+        if wal_size()? == 0 || self.db_file.size()? != 0 {
+            return Ok(false);
+        }
+        tracing::warn!(
+            "discarding WAL '{}': database file '{}' has no pages, so the WAL does not belong to it",
+            self.wal_path,
+            self.path
+        );
+        if !self.open_flags.contains(OpenFlags::ReadOnly) {
+            self.io.remove_file(&self.wal_path)?;
+            // Some IO backends cannot remove a file.
+            turso_assert!(
+                wal_size()? == 0,
+                "the WAL of an empty database has content after it was deleted"
+            );
+        }
+        Ok(true)
     }
 
     pub(crate) fn get_database_canonical_path(&self) -> String {
