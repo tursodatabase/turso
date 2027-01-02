@@ -937,7 +937,6 @@ expect {
     7
 }
 
-@compat-gap "syntax:catalog-dml"
 test pg-catalog-listed-last-delete-with-an-index-that-has-the-name-of-a-catalog {
     CREATE SCHEMA sp_index;
     CREATE TABLE sp_index.t (a int);
@@ -948,10 +947,6 @@ test pg-catalog-listed-last-delete-with-an-index-that-has-the-name-of-a-catalog 
 @sqlstate 42809
 expect error {
     cannot open relation "pg_am"
-}
-@sqlstate 0A000
-expect @tursopg error {
-    pg_catalog table "pg_am"
 }
 
 test pg-catalog-listed-last-comment-on-an-index-that-has-the-name-of-a-catalog {

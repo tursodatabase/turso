@@ -231,6 +231,7 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+mod relation;
 mod sqlite_trigger_data;
 pub mod stored_text;
 pub mod view;
@@ -743,6 +744,7 @@ pub struct Schema {
 /// [`Schema::user_relations`] lists. The parser defines it, because
 /// `ALTER ... OWNER TO` names a kind.
 pub use crate::ast::RelationKind;
+pub use relation::{Relation, RelationKinds, RelationObject};
 
 /// The objects of one namespace, by name.
 #[derive(Debug, Default)]
@@ -1137,22 +1139,10 @@ impl Schema {
     }
 
     /// What kind of relation `name` of `namespace` is, whichever kind has
-    /// the name: a materialized view before its backing table, then a
-    /// table, view, sequence or index. None when no relation has it.
+    /// the name. None when no relation has it.
     pub fn relation_kind(&self, namespace: NamespaceId, name: &str) -> Option<RelationKind> {
-        if self.is_materialized_view(namespace, name) {
-            Some(RelationKind::MaterializedView)
-        } else if self.get_table(namespace, name).is_some() {
-            Some(RelationKind::Table)
-        } else if self.get_view(namespace, name).is_some() {
-            Some(RelationKind::View)
-        } else if self.get_sequence(namespace, name).is_some() {
-            Some(RelationKind::Sequence)
-        } else if self.get_index_by_name(namespace, name).is_some() {
-            Some(RelationKind::Index)
-        } else {
-            None
-        }
+        self.relation_object(namespace, name, RelationKinds::all())
+            .map(|(kind, _)| kind)
     }
 
     pub fn tables(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Table>> {

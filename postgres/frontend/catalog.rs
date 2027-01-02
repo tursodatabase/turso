@@ -16,12 +16,13 @@ use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
 use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::stored_text::StoredDefinition;
-use turso_core::schema::{ColumnTyping, RelationKind};
+use turso_core::schema::{ColumnTyping, Relation, RelationKind, RelationKinds};
 use turso_core::AnalyzedExpression;
 use turso_core::{
     dialect::{
-        ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ResultAliases, ScalarFuncContext,
-        StoredNames, StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectFacts, DialectTyper, ExistsQuery, RelationScope, ResultAliases,
+        ScalarFuncContext, StoredNames, StoredRewrite, TableChange, Visibility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
@@ -376,6 +377,15 @@ impl Dialect for PostgresDialect {
 
     fn role_has_privileges_of(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool {
         schema_roles(schema).has_privileges_of(member, role)
+    }
+
+    fn resolve_relation(
+        &self,
+        scope: &RelationScope<'_>,
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<Option<Relation>> {
+        crate::classes::resolve_relation(scope, name, kinds)
     }
 
     fn relation_owner(

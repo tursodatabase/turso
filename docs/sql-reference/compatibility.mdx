@@ -217,6 +217,21 @@ a table `s.pg_class` or a type `s.xml` is found before the one of `pg_catalog`.
 The body of a built-in SQL function looks up names only in
 `pg_catalog`, whatever `search_path` is.
 
+As in PostgreSQL, a name without a schema means the first relation with that name on
+the `search_path`: a table, a view, a sequence or an index. A statement that does not
+accept that kind of relation fails with SQLSTATE `42809`, and does not take a relation
+of another kind in a later schema. With an index `a.x`, a table `b.x` and
+`SET search_path = a, b`, `DELETE FROM x` fails with `cannot open relation "x"`.
+A name with a schema is the same: `DELETE FROM a.x` fails with SQLSTATE `42809`
+when `a.x` is an index.
+The index of a PRIMARY KEY or UNIQUE constraint, such as `t_pkey`, is such a
+relation too. Turso has no index for a PRIMARY KEY of one integer column. A statement
+that accepts an index, such as `DROP INDEX t_pkey`, `GRANT ... ON t_pkey` or
+`ALTER TABLE t_pkey OWNER TO`, cannot run on the index of such a key, and fails with
+SQLSTATE `0A000`.
+`ALTER TABLE x RENAME` fails with SQLSTATE `0A000` when `x` is an index or a sequence.
+PostgreSQL renames it.
+
 `current_setting(name, true)` returns NULL for unknown parameters.
 
 Other supported parameters describe fixed engine modes. Their effective value

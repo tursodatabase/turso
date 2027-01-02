@@ -4,9 +4,10 @@ use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
+use crate::dialect::RelationScope;
 use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::Schema;
+use crate::schema::{Relation, RelationKind, RelationKinds, RelationObject, Schema, Table};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::security::roles::{RoleId, UsageRole, UsageState};
 use crate::sync::Arc;
@@ -424,20 +425,7 @@ impl<'a> CatalogContext<'a> {
     where
         F: Fn(&Schema, NamespaceId, &str) -> bool,
     {
-        // Only check the temp schema when a temp database actually exists.
-        // This avoids expensive schema construction/lookup on every table
-        // resolution when no temp objects have been created.
-        if self.has_temp_schema
-            && self.with_schema(crate::TEMP_DB_ID, |schema| {
-                namespace_has_object(schema, NamespaceId::ROOT, object_name)
-            })
-        {
-            return Some(NamespaceRef::root_of(crate::TEMP_DB_ID));
-        }
-
-        search_order
-            .iter()
-            .copied()
+        self.lookup_order(search_order)
             .find(|namespace| {
                 self.with_schema(namespace.database_id, |schema| {
                     namespace_has_object(schema, namespace.id, object_name)
@@ -446,24 +434,14 @@ impl<'a> CatalogContext<'a> {
             .or_else(|| search_order.first().copied())
     }
 
-    /// The namespace of the table, view or materialized view named
-    /// `qualified_name`.
-    pub(super) fn resolve_existing_table(
+    /// [Self::relation] for a relation that a statement reads or writes. A
+    /// relation in a database that does not exist is a missing table here, as
+    /// in SQLite's sqlite3LocateTable.
+    pub(super) fn queried_relation(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.find_existing_table(qualified_name)?.ok_or_else(|| {
-            LimboError::UndefinedTable(format!("no such object: {}", qualified_name.name.as_str()))
-        })
-    }
-
-    /// Like `resolve_existing_table`, for a table that a statement reads or
-    /// writes. A table in a database that does not exist is a missing table
-    /// here, as in SQLite's sqlite3LocateTable.
-    pub(super) fn resolve_queried_table(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
         if let Some(db_name) = &qualified_name.namespace {
             if self
                 .namespace_database_id(&normalize_ident(
@@ -478,31 +456,153 @@ impl<'a> CatalogContext<'a> {
                 )));
             }
         }
-        self.resolve_existing_table(qualified_name)
+        self.relation(qualified_name, kinds)
     }
 
-    pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
-        let namespace = self
-            .find_existing_table_named(table_name)
-            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {table_name}")))?;
-        self.check_names_engine_table(namespace, None, table_name)?;
-        Ok(namespace)
-    }
-
-    pub(super) fn find_existing_table(
+    pub(super) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        let table_name = qualified_name.name.as_str();
-        let found = match &qualified_name.namespace {
-            Some(_) => Some(self.resolve_namespace(qualified_name)?),
-            None => self.find_existing_table_named(table_name),
-        };
-        if let Some(namespace) = found {
-            let written_namespace = qualified_name.namespace.as_ref().map(ast::Name::as_str);
-            self.check_names_engine_table(namespace, written_namespace, table_name)?;
+    ) -> Result<NamespaceRef> {
+        if qualified_name.namespace.is_some() {
+            return self.resolve_namespace(qualified_name);
         }
-        Ok(found)
+
+        let trigger_name = qualified_name.name.as_str();
+        self.resolve_unqualified_existing(trigger_name, Self::namespace_has_trigger)
+    }
+
+    fn namespace_has_trigger(schema: &Schema, namespace: NamespaceId, trigger_name: &str) -> bool {
+        schema.get_trigger(namespace, trigger_name).is_some()
+    }
+
+    /// Looks up the relation that `name` means for a statement that accepts a relation of
+    /// one of `kinds`. The dialect says which relation that is
+    /// ([crate::dialect::Dialect::resolve_relation]).
+    pub(super) fn relation(
+        &self,
+        name: &ast::QualifiedName,
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        let relation_name = name.name.as_str();
+        // A statement that accepts only a sequence or an index looks the name up in the
+        // search order, with none of the rules of a table name below.
+        let names_table = kinds.intersects(RelationKinds::TABLES_AND_VIEWS);
+        let lookup = if name.namespace.is_some() {
+            let namespace = self.resolve_namespace(name)?;
+            self.lookup_relation_in(namespace, relation_name, kinds)?
+        } else if names_table {
+            self.lookup_unqualified_table(relation_name, kinds)?
+        } else {
+            let search_order = &self.search_order_without_catalog;
+            self.lookup_relation_in_order(search_order, relation_name, kinds)?
+        };
+        if names_table {
+            if let Some(namespace) = lookup.namespace() {
+                let written_namespace = name.namespace.as_ref().map(ast::Name::as_str);
+                self.check_names_engine_table(namespace, written_namespace, relation_name)?;
+            }
+        }
+        Ok(lookup)
+    }
+
+    /// Looks up a name without a qualifier for a statement that accepts a table, a view or
+    /// a materialized view.
+    fn lookup_unqualified_table(
+        &self,
+        table_name: &str,
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        // A TEMP view or trigger carries a scope (so explicit `aux.table`
+        // references still see its own database below), but the scope does
+        // not restrict unqualified names: SQLite's schema fixer skips TEMP
+        // objects entirely (`bTemp` in sqlite3FixInit, attach.c:547, checked
+        // by fixSelectCb at attach.c:495), so a TEMP view resolves names the
+        // same way a top-level query does, sqlite_schema included.
+        let own_namespace = self
+            .database_scope
+            .borrow()
+            .as_ref()
+            .filter(|ctx| ctx.restricts_db_references())
+            .map(|ctx| ctx.namespace);
+        if let Some(own_namespace) = own_namespace {
+            let lookup = self.lookup_relation_in(own_namespace, table_name, kinds)?;
+            // The virtual tables of main are found from the namespaces of
+            // main only: an attached database's view or trigger sees its
+            // own database, as SQLite's fixer binds it there.
+            if own_namespace.database_id != crate::MAIN_DB_ID {
+                return Ok(lookup);
+            }
+            return Ok(lookup.or_else(|| self.root_virtual_table(table_name, kinds)));
+        }
+
+        if let Some(namespace) = Self::namespace_of_schema_table(table_name) {
+            return self.lookup_relation_in(namespace, table_name, kinds);
+        }
+
+        let search_order = if self.dialect.is_catalog_relation(table_name) {
+            &self.search_order
+        } else {
+            &self.search_order_without_catalog
+        };
+        let lookup = self.lookup_relation_in_order(search_order, table_name, kinds)?;
+        Ok(lookup.or_else(|| self.root_virtual_table(table_name, kinds)))
+    }
+
+    /// Looks up `name` in temp and then in `search_order`.
+    fn lookup_relation_in_order(
+        &self,
+        search_order: &[NamespaceRef],
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        let relation = self.resolve_relation(self.lookup_order(search_order), name, kinds)?;
+        let missing_in = search_order.first().copied();
+        Ok(RelationLookup::of(relation, kinds, missing_in))
+    }
+
+    /// Looks up `name` in `namespace` only.
+    fn lookup_relation_in(
+        &self,
+        namespace: NamespaceRef,
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        let relation = self.resolve_relation(std::iter::once(namespace), name, kinds)?;
+        Ok(RelationLookup::of(relation, kinds, Some(namespace)))
+    }
+
+    /// The relation that `name` means in `namespaces`, as the dialect says
+    /// ([crate::dialect::Dialect::resolve_relation]).
+    fn resolve_relation(
+        &self,
+        namespaces: impl Iterator<Item = NamespaceRef> + Clone,
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<Option<Relation>> {
+        let visit = |found: &mut dyn FnMut(NamespaceRef, &Schema) -> bool| {
+            for namespace in namespaces.clone() {
+                if self.with_schema(namespace.database_id, |schema| found(namespace, schema)) {
+                    break;
+                }
+            }
+        };
+        self.dialect
+            .resolve_relation(&RelationScope::new(&visit), name, kinds)
+    }
+
+    /// The namespaces that a name without a qualifier is looked up in, in order: temp, when
+    /// the connection has a temp database, and then `search_order`.
+    fn lookup_order<'s>(
+        &self,
+        search_order: &'s [NamespaceRef],
+    ) -> impl Iterator<Item = NamespaceRef> + Clone + 's {
+        // Only look in the temp schema when a temp database actually exists.
+        // This avoids expensive schema construction/lookup on every table
+        // resolution when no temp objects have been created.
+        self.has_temp_schema
+            .then(|| NamespaceRef::root_of(crate::TEMP_DB_ID))
+            .into_iter()
+            .chain(search_order.iter().copied())
     }
 
     /// Calls the dialect's check of a table that core can own: a schema table, or a root
@@ -538,70 +638,24 @@ impl<'a> CatalogContext<'a> {
         )
     }
 
-    fn find_existing_table_named(&self, table_name: &str) -> Option<NamespaceRef> {
-        // A TEMP view or trigger carries a scope (so explicit `aux.table`
-        // references still see its own database below), but the scope does
-        // not restrict unqualified names: SQLite's schema fixer skips TEMP
-        // objects entirely (`bTemp` in sqlite3FixInit, attach.c:547, checked
-        // by fixSelectCb at attach.c:495), so a TEMP view resolves names the
-        // same way a top-level query does, sqlite_schema included.
-        if let Some(ctx) = self.database_scope.borrow().as_ref() {
-            if ctx.restricts_db_references() {
-                // The virtual tables of main are found from the namespaces of
-                // main only: an attached database's view or trigger sees its
-                // own database, as SQLite's fixer binds it there.
-                if ctx.namespace.database_id == crate::MAIN_DB_ID
-                    && !self.with_schema(ctx.namespace.database_id, |schema| {
-                        Self::namespace_has_table_like_object(schema, ctx.namespace.id, table_name)
-                    })
-                {
-                    if let Some(root) = self.root_virtual_table(table_name) {
-                        return Some(root);
-                    }
-                }
-                return Some(ctx.namespace);
-            }
+    /// The virtual table called `table_name` of the root namespace of the main
+    /// database, when `kinds` has a table. The engine's virtual tables, such as
+    /// table-valued functions and a frontend's catalog tables, exist only there
+    /// and are found from every namespace, the way PostgreSQL's `pg_catalog` is
+    /// on every search path.
+    fn root_virtual_table(&self, table_name: &str, kinds: RelationKinds) -> Option<Relation> {
+        if !kinds.accepts(RelationKind::Table) {
+            return None;
         }
-
-        if let Some(namespace) = Self::namespace_of_schema_table(table_name) {
-            return Some(namespace);
-        }
-
-        let search_order = if self.dialect.is_catalog_relation(table_name) {
-            &self.search_order
-        } else {
-            &self.search_order_without_catalog
-        };
-        let found = self.find_unqualified_existing(
-            table_name,
-            search_order,
-            Self::namespace_has_table_like_object,
-        );
-        match found {
-            Some(namespace)
-                if self.with_schema(namespace.database_id, |schema| {
-                    Self::namespace_has_table_like_object(schema, namespace.id, table_name)
-                }) =>
-            {
-                Some(namespace)
-            }
-            other => self.root_virtual_table(table_name).or(other),
-        }
-    }
-
-    /// The root namespace of the main database when it has a virtual table
-    /// called `table_name`. The engine's virtual tables, such as table-valued
-    /// functions and a frontend's catalog tables, exist only there and are
-    /// found from every namespace, the way PostgreSQL's `pg_catalog` is on
-    /// every search path.
-    fn root_virtual_table(&self, table_name: &str) -> Option<NamespaceRef> {
-        self.with_schema(crate::MAIN_DB_ID, |schema| {
-            matches!(
-                schema.get_table(NamespaceId::ROOT, table_name).as_deref(),
-                Some(crate::schema::Table::Virtual(_))
-            )
+        let namespace = NamespaceRef::root_of(crate::MAIN_DB_ID);
+        let table = self.with_schema(namespace.database_id, |schema| {
+            schema.get_table(namespace.id, table_name)
+        })?;
+        matches!(*table, Table::Virtual(_)).then_some(Relation {
+            namespace,
+            kind: RelationKind::Table,
+            object: RelationObject::Table(table),
         })
-        .then(|| NamespaceRef::root_of(crate::MAIN_DB_ID))
     }
 
     fn namespace_of_schema_table(table_name: &str) -> Option<NamespaceRef> {
@@ -618,74 +672,6 @@ impl<'a> CatalogContext<'a> {
         }
 
         None
-    }
-
-    pub(super) fn namespace_has_table_like_object(
-        schema: &Schema,
-        namespace: NamespaceId,
-        table_name: &str,
-    ) -> bool {
-        schema.get_table(namespace, table_name).is_some()
-            || schema.get_view(namespace, table_name).is_some()
-            || schema
-                .get_materialized_view(namespace, table_name)
-                .is_some()
-            || schema.get_sequence(namespace, table_name).is_some()
-    }
-
-    pub(super) fn resolve_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.find_existing_index(qualified_name)?.ok_or_else(|| {
-            LimboError::UndefinedTable(format!(
-                "no such object: {}",
-                normalize_ident(self.schema().ident_rules(), qualified_name.name.as_str())
-            ))
-        })
-    }
-
-    pub(super) fn find_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        if qualified_name.namespace.is_some() {
-            return self.resolve_namespace(qualified_name).map(Some);
-        }
-
-        Ok(self.find_unqualified_existing(
-            qualified_name.name.as_str(),
-            &self.search_order_without_catalog,
-            Self::namespace_has_index,
-        ))
-    }
-
-    fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
-        schema.get_index_by_name(namespace, index_name).is_some()
-    }
-
-    pub(super) fn resolve_existing_trigger(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        if qualified_name.namespace.is_some() {
-            return self.resolve_namespace(qualified_name);
-        }
-
-        let trigger_name = qualified_name.name.as_str();
-        self.resolve_unqualified_existing(trigger_name, Self::namespace_has_trigger)
-    }
-
-    fn namespace_has_trigger(schema: &Schema, namespace: NamespaceId, trigger_name: &str) -> bool {
-        schema.get_trigger(namespace, trigger_name).is_some()
-    }
-
-    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
-        self.find_unqualified_existing(
-            seq_name,
-            &self.search_order_without_catalog,
-            |schema, namespace, seq_name| schema.get_sequence(namespace, seq_name).is_some(),
-        )
     }
 
     /// The namespace and bare name of the sequence whose mangled name is
@@ -818,6 +804,71 @@ impl<'a> CatalogContext<'a> {
     /// else the name the namespace was added under.
     pub(super) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.qualifiers.name_of(namespace)
+    }
+}
+
+/// What the lookup of a relation name gives.
+pub(super) enum RelationLookup {
+    /// The name means this relation.
+    Found(Relation),
+    /// The name means no relation. A statement reports the name missing in this
+    /// namespace, or does nothing there for IF EXISTS: the namespace that the name is
+    /// written with, or else the first one of the lookup order. None when the lookup
+    /// order is empty.
+    Missing(Option<NamespaceRef>),
+    /// The name means a relation of this namespace that the statement does not accept,
+    /// and the dialect does not refuse the statement for it. The statement finds no
+    /// relation of its kinds in this namespace, and does not look in a later one.
+    OtherKind(NamespaceRef),
+}
+
+impl RelationLookup {
+    /// The lookup of a statement that accepts `kinds`, when the dialect says that the name
+    /// means `relation`. `missing_in` is the namespace in which a name that means no
+    /// relation is missing.
+    fn of(
+        relation: Option<Relation>,
+        kinds: RelationKinds,
+        missing_in: Option<NamespaceRef>,
+    ) -> Self {
+        match relation {
+            Some(relation) if kinds.accepts(relation.kind) => Self::Found(relation),
+            Some(relation) => Self::OtherKind(relation.namespace),
+            None => Self::Missing(missing_in),
+        }
+    }
+
+    /// The relation that the name means.
+    pub(super) fn found(self) -> Option<Relation> {
+        match self {
+            Self::Found(relation) => Some(relation),
+            Self::Missing(_) | Self::OtherKind(_) => None,
+        }
+    }
+
+    /// The namespace of the relation, or the one in which `name` is missing. Fails when
+    /// the lookup order is empty, so that no namespace has the name or can have it.
+    pub(super) fn namespace_for(&self, name: &str) -> Result<NamespaceRef> {
+        self.namespace()
+            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {name}")))
+    }
+
+    /// The namespace of the relation, or the one in which the name is missing.
+    pub(super) fn namespace(&self) -> Option<NamespaceRef> {
+        match self {
+            Self::Found(relation) => Some(relation.namespace),
+            Self::Missing(namespace) => *namespace,
+            Self::OtherKind(namespace) => Some(*namespace),
+        }
+    }
+
+    /// This lookup, or `relation` as the relation that the name means when this lookup
+    /// found none.
+    fn or_else(self, relation: impl FnOnce() -> Option<Relation>) -> Self {
+        match self {
+            Self::Found(_) | Self::OtherKind(_) => self,
+            Self::Missing(_) => relation().map_or(self, Self::Found),
+        }
     }
 }
 

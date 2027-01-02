@@ -13,6 +13,7 @@
 
 use crate::ast;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::{Relation, RelationKinds};
 use crate::sync::Arc;
 use crate::Connection;
 
@@ -22,7 +23,7 @@ use crate::security::permission::{
     RelationPermissions,
 };
 use crate::security::roles::RoleId;
-use crate::translate::catalog::CatalogContext;
+use crate::translate::catalog::RelationLookup;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
     bind_column_default, bind_stored_generated_column, bind_stored_self_reference, walk_expr,
@@ -116,7 +117,7 @@ pub(super) fn check_statement_privileges(
             // translate_create_index resolves it.
             let mut qualified = ast::QualifiedName::single(tbl_name.clone());
             qualified.namespace.clone_from(&idx_name.namespace);
-            if may_act_as_owner_of_table(resolver, connection, &qualified) {
+            if may_act_as_owner_of_relation(resolver, connection, &qualified) {
                 return check_create_in_schema(resolver, idx_name);
             } else {
                 PermissionDenied::owner(Action::Alter, Object::Table(tbl_name.as_str().to_string()))
@@ -127,7 +128,7 @@ pub(super) fn check_statement_privileges(
             Object::Table(tbl_name.name.as_str().to_string()),
         ),
         ast::Stmt::AlterTable(alter) => {
-            let owner = may_act_as_owner_of_table(resolver, connection, &alter.name);
+            let owner = may_act_as_owner_of_relation(resolver, connection, &alter.name);
             let owner_denial = || {
                 PermissionDenied::owner(
                     Action::Alter,
@@ -175,7 +176,7 @@ pub(super) fn check_statement_privileges(
         // Only the table's owner may create or drop its policies, as in
         // PostgreSQL.
         ast::Stmt::CreatePolicy(policy) => {
-            if may_act_as_owner_of_table(resolver, connection, &policy.tbl_name) {
+            if may_act_as_owner_of_relation(resolver, connection, &policy.tbl_name) {
                 return Ok(());
             }
             PermissionDenied::owner(
@@ -202,7 +203,10 @@ pub(super) fn check_statement_privileges(
             )
         }
         ast::Stmt::DropIndex { idx_name, .. } => {
-            let namespace = resolver.find_existing_index(idx_name).ok().flatten();
+            let namespace = resolver
+                .relation(idx_name, RelationKinds::INDEX)
+                .ok()
+                .and_then(|lookup| lookup.namespace());
             if may_act_as_owner(resolver, connection, namespace, idx_name.name.as_str()) {
                 return Ok(());
             }
@@ -273,32 +277,39 @@ pub(super) fn check_statement_privileges(
     Err(permission_denied(denial))
 }
 
+/// [`may_act_as_owner_of_table`] for a statement whose owner check comes before the
+/// check of the kind of the relation, as in PostgreSQL for ALTER TABLE, CREATE INDEX and
+/// CREATE POLICY. When `name` means a relation of another kind, such as an index, the
+/// role must have the privileges of the owner of that relation.
+fn may_act_as_owner_of_relation(
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    name: &ast::QualifiedName,
+) -> bool {
+    // A name that the lookup refuses is let through: translation reports it.
+    let relation = crate::translate::alter::owned_relation(resolver, name);
+    let namespace = relation.ok().flatten().map(|relation| relation.namespace);
+    may_act_as_owner(resolver, connection, namespace, name.name.as_str())
+}
+
 /// Whether the current role may run an owner-gated statement on the table or
 /// view `name` names: the role has the privileges of the owner, as the
 /// owner itself does. A relation that does not
 /// resolve is let through, so the statement fails in translation with its
-/// usual missing-relation error, as PostgreSQL orders the checks.
+/// usual missing-relation error, as PostgreSQL orders the checks. A name that
+/// means a relation of a kind that the statement does not accept, such as an
+/// index, is let through too: translation reports the kind, as PostgreSQL
+/// does first for a DROP.
 fn may_act_as_owner_of_table(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     name: &ast::QualifiedName,
 ) -> bool {
-    // find_existing_table can give the namespace that the name would be
-    // looked up in even when that namespace has no such relation. An index
-    // is a relation too, so its name does not pass as missing.
     let namespace = resolver
-        .find_existing_table(name)
+        .relation(name, RelationKinds::TABLES_AND_VIEWS)
         .ok()
-        .flatten()
-        .filter(|namespace| {
-            resolver.with_schema(namespace.database_id, |schema| {
-                let name = name.name.as_str();
-
-                CatalogContext::namespace_has_table_like_object(schema, namespace.id, name)
-                    || schema.get_index_by_name(namespace.id, name).is_some()
-            })
-        });
-
+        .and_then(RelationLookup::found)
+        .map(|relation| relation.namespace);
     may_act_as_owner(resolver, connection, namespace, name.name.as_str())
 }
 
@@ -343,7 +354,10 @@ fn settable_role(
 
 /// The role that owns the table or view `name` of the main database names.
 fn table_owner(resolver: &Resolver, name: &ast::QualifiedName) -> Option<RoleId> {
-    let namespace = resolver.find_existing_table(name).ok().flatten()?;
+    let namespace = resolver
+        .relation(name, RelationKinds::TABLE_LIKE)
+        .ok()?
+        .namespace()?;
     relation_owner(resolver, namespace, name.name.as_str())
 }
 
@@ -1140,13 +1154,9 @@ pub(super) fn translate_grant(
             resolver.schema().ident_rules(),
             qualified_name.name.as_str(),
         );
-        // A schema that does not exist is reported as such, not as a
-        // missing relation.
-        if qualified_name.namespace.is_some() {
-            resolver.resolve_namespace(qualified_name)?;
-        }
-        let Some((namespace, kind)) =
-            crate::translate::alter::owned_relation(resolver, qualified_name, &normalized_name)
+        let Some(Relation {
+            namespace, kind, ..
+        }) = crate::translate::alter::owned_relation(resolver, qualified_name)?
         else {
             bail_error!(
                 UndefinedTable,

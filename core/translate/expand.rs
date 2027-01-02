@@ -45,7 +45,7 @@ use crate::{
     incremental::view::IncrementalView,
     schema::{
         Column, FromClauseSubquery, ParenthesizedJoinColumn, ParenthesizedJoinColumnSource,
-        ParenthesizedJoinColumnVisibility, Table, View,
+        ParenthesizedJoinColumnVisibility, RelationKinds, RelationObject, Table, View,
     },
     security::policy::Command,
     util::normalize_ident,
@@ -2043,14 +2043,18 @@ fn parse_table(
         }
     }
 
-    // Resolve table using connection's with_schema method
-    let namespace = resolver.resolve_queried_table(qualified_name)?;
-    let database_id = namespace.database_id;
-    let table = resolver.with_schema(database_id, |schema| {
-        schema.get_table(namespace.id, table_name.as_str())
-    });
-    if let Some(table) = table {
-        return add_schema_table(
+    let lookup = resolver.queried_relation(qualified_name, RelationKinds::TABLE_LIKE)?;
+    let namespace = lookup.namespace_for(table_name.as_str())?;
+    let Some(relation) = lookup.found() else {
+        return unknown_table_error(
+            resolver,
+            namespace,
+            qualified_name,
+            normalized_qualified_name.as_str(),
+        );
+    };
+    match relation.object {
+        RelationObject::Table(table) => add_schema_table(
             table_references,
             resolver,
             binder,
@@ -2062,14 +2066,8 @@ fn parse_table(
             maybe_alias,
             args,
             indexed,
-        );
-    }
-
-    let regular_view = resolver.with_schema(database_id, |schema| {
-        schema.get_view(namespace.id, table_name.as_str())
-    });
-    if let Some(view) = regular_view {
-        return parse_view_table(
+        ),
+        RelationObject::View(view) => parse_view_table(
             table_references,
             resolver,
             binder,
@@ -2078,14 +2076,8 @@ fn parse_table(
             table_name,
             maybe_alias,
             connection,
-        );
-    }
-
-    let view = resolver.with_schema(database_id, |schema| {
-        schema.get_materialized_view(namespace.id, table_name.as_str())
-    });
-    if let Some(view) = view {
-        return add_materialized_view_table(
+        ),
+        RelationObject::MaterializedView(view) => add_materialized_view_table(
             table_references,
             resolver,
             binder,
@@ -2094,16 +2086,8 @@ fn parse_table(
             normalized_qualified_name,
             table_name,
             maybe_alias,
-        );
-    }
-
-    let sequence = resolver.with_schema(database_id, |schema| {
-        schema
-            .get_sequence(namespace.id, table_name.as_str())
-            .cloned()
-    });
-    if let Some(sequence) = sequence {
-        return parse_sequence_table(
+        ),
+        RelationObject::Sequence(sequence) => parse_sequence_table(
             table_references,
             resolver,
             binder,
@@ -2112,15 +2096,9 @@ fn parse_table(
             table_name,
             maybe_alias,
             connection,
-        );
+        ),
+        RelationObject::Index(_) => unreachable!("FROM does not accept an index"),
     }
-
-    unknown_table_error(
-        resolver,
-        namespace,
-        qualified_name,
-        normalized_qualified_name.as_str(),
-    )
 }
 
 /// Adds the state of `sequence` to `table_references` as the one-row relation

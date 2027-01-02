@@ -498,3 +498,70 @@ test query-only-blocks-setval-in-wal {
 expect error {
     readonly
 }
+
+# A sequence shares the names of the tables and views of its database, so a statement
+# on a table stops at it.
+test table-behind-a-temp-sequence-of-the-same-name-is-not-found {
+    CREATE TABLE main.x3(a);
+    CREATE SEQUENCE temp.x3;
+    DELETE FROM x3;
+}
+expect error {
+    no such table: x3
+}
+
+# A statement on a sequence looks among the sequences only. A table with the name in an
+# earlier database does not stop it.
+test drop-sequence-behind-a-temp-table-of-the-same-name {
+    CREATE SEQUENCE main.x4;
+    CREATE TEMP TABLE x4(a);
+    DROP SEQUENCE x4;
+    SELECT count(*) FROM temp.sqlite_schema WHERE name = 'x4';
+}
+expect {
+    1
+}
+
+test nextval-of-a-sequence-behind-a-temp-table-of-the-same-name {
+    CREATE SEQUENCE main.x5;
+    CREATE TEMP TABLE x5(a);
+    SELECT nextval('x5');
+}
+expect {
+    1
+}
+
+# A trigger of the main database finds a sequence of the temp database by its bare name.
+test trigger-calls-nextval-of-a-temp-sequence {
+    CREATE TABLE x6(a);
+    CREATE TABLE x6_log(n);
+    CREATE SEQUENCE temp.x6_seq;
+    CREATE TRIGGER x6_tr AFTER INSERT ON x6 BEGIN INSERT INTO x6_log VALUES (nextval('x6_seq')); END;
+    INSERT INTO x6 VALUES (1);
+    SELECT n FROM x6_log;
+}
+expect {
+    1
+}
+
+# A statement on a table or a view finds nothing in the database of a sequence with the
+# name, and does not go on to the next database.
+test drop-view-if-exists-behind-a-temp-sequence-of-the-same-name-does-nothing {
+    CREATE TABLE x7_t(a);
+    CREATE VIEW main.x7 AS SELECT a FROM x7_t;
+    CREATE SEQUENCE temp.x7;
+    DROP VIEW IF EXISTS x7;
+    SELECT count(*) FROM main.sqlite_schema WHERE name = 'x7';
+}
+expect {
+    1
+}
+
+test create-index-on-a-table-behind-a-temp-sequence-of-the-same-name-finds-no-table {
+    CREATE TABLE main.x8(a);
+    CREATE SEQUENCE temp.x8;
+    CREATE INDEX x8_i ON x8(a);
+}
+expect error {
+    no such table
+}

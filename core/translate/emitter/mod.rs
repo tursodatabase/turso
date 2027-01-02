@@ -1,7 +1,7 @@
 // This module contains code for emitting bytecode instructions for SQL query execution.
 // It handles translating high-level SQL operations into low-level bytecode that can be executed by the virtual machine.
 use super::{
-    catalog::{CatalogContext, DatabaseScopeContext},
+    catalog::{CatalogContext, DatabaseScopeContext, RelationLookup},
     collate::{CollationSeq, TextCollation},
     compound_select::emit_program_for_compound_select,
     emitter::{
@@ -32,8 +32,8 @@ use crate::dialect::{LimitOffsetEvaluation, NodeOp};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
-    BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
-    Table,
+    BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn,
+    RelationKinds, Schema, Table,
 };
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
@@ -798,23 +798,25 @@ impl<'a> Resolver<'a> {
             .resolve_unqualified_existing(object_name, namespace_has_object)
     }
 
-    /// The namespace of the table, view or materialized view named
-    /// `qualified_name`.
-    pub(super) fn resolve_existing_table(
+    /// The relation that `qualified_name` means for a statement that accepts a
+    /// relation of one of `kinds` ([`CatalogContext::relation`]).
+    pub(super) fn relation(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.catalog.resolve_existing_table(qualified_name)
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        self.catalog.relation(qualified_name, kinds)
     }
 
-    /// Like `resolve_existing_table`, for a table that a statement reads or
-    /// writes. A table in a database that does not exist is a missing table
+    /// [`CatalogContext::relation`] for a relation that a statement reads or
+    /// writes. A relation in a database that does not exist is a missing table
     /// here, as in SQLite's sqlite3LocateTable.
-    pub(super) fn resolve_queried_table(
+    pub(super) fn queried_relation(
         &self,
         qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.catalog.resolve_queried_table(qualified_name)
+        kinds: RelationKinds,
+    ) -> Result<RelationLookup> {
+        self.catalog.queried_relation(qualified_name, kinds)
     }
 
     /// The overlay that a statement reads where it names `table_name` of
@@ -844,31 +846,6 @@ impl<'a> Resolver<'a> {
         Some(overlay.clone())
     }
 
-    pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
-        self.catalog.resolve_existing_table_named(table_name)
-    }
-
-    pub(super) fn find_existing_table(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        self.catalog.find_existing_table(qualified_name)
-    }
-
-    pub(super) fn resolve_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<NamespaceRef> {
-        self.catalog.resolve_existing_index(qualified_name)
-    }
-
-    pub(super) fn find_existing_index(
-        &self,
-        qualified_name: &ast::QualifiedName,
-    ) -> Result<Option<NamespaceRef>> {
-        self.catalog.find_existing_index(qualified_name)
-    }
-
     pub(super) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,
@@ -880,10 +857,6 @@ impl<'a> Resolver<'a> {
     /// `mangled`.
     pub(super) fn sequence_of_mangled_name(&self, mangled: &str) -> Option<(NamespaceRef, String)> {
         self.catalog.sequence_of_mangled_name(mangled)
-    }
-
-    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
-        self.catalog.find_existing_sequence(seq_name)
     }
 
     /// `seq_name` qualified with the namespace it resolved to, for the

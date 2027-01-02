@@ -11,6 +11,7 @@
 //! statements that change them into an [`AccessStatement`] for the dialect to
 //! record.
 
+use crate::schema::{Relation, RelationKind, RelationKinds};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -786,23 +787,36 @@ pub(super) fn translate_drop_policy(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let table_exists = resolver
-        .resolve_existing_table(tbl_name)
-        .is_ok_and(|namespace| {
-            resolver.with_schema(namespace.database_id, |schema| {
-                schema
-                    .get_table(namespace.id, tbl_name.name.as_str())
-                    .is_some()
-            })
-        });
+    // As PostgreSQL does, take a sequence as the relation too. It has no policy, and the
+    // dialect says so.
+    let relation = match resolver.relation(tbl_name, RelationKinds::TABLE_LIKE) {
+        Ok(lookup) => lookup.found(),
+        // A relation of another kind has the name, so the table is not missing.
+        Err(error @ LimboError::WrongRelationKind(_)) => return Err(error),
+        Err(_) => None,
+    };
+    let sequence_namespace = relation
+        .as_ref()
+        .filter(|relation| relation.kind == RelationKind::Sequence)
+        .map(|relation| relation.namespace);
+    let table_exists = relation.and_then(Relation::into_table).is_some();
     if if_exists && !table_exists {
         return Ok(());
     }
-    let (namespace, table) = row_security_table(tbl_name, resolver)?;
+    let (namespace, name) = match sequence_namespace {
+        Some(namespace) => {
+            let rules = resolver.schema().ident_rules();
+            (namespace, normalize_ident(rules, tbl_name.name.as_str()))
+        }
+        None => {
+            let (namespace, table) = row_security_table(tbl_name, resolver)?;
+            (namespace, table.name.key())
+        }
+    };
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &table.name.key(),
+            name: &name,
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -871,7 +885,8 @@ fn row_security_table(
     qualified_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<(NamespaceRef, Arc<BTreeTable>)> {
-    let namespace = resolver.resolve_existing_table(qualified_name)?;
+    let lookup = resolver.relation(qualified_name, RelationKinds::TABLES_AND_VIEWS)?;
+    let namespace = lookup.namespace_for(qualified_name.name.as_str())?;
     let table_name = normalize_ident(
         resolver.schema().ident_rules(),
         qualified_name.name.as_str(),
@@ -879,24 +894,19 @@ fn row_security_table(
     if namespace.database_id != MAIN_DB_ID {
         bail_parse_error!("row-level security is only supported for tables in the main database");
     }
-    let schema = resolver.schema();
-    let is_view = schema.get_view(namespace.id, &table_name).is_some()
-        || schema
-            .get_materialized_view(namespace.id, &table_name)
-            .is_some();
-    if is_view {
-        bail_parse_error!("\"{table_name}\" is not a table");
-    }
-    match schema.get_btree_table(namespace.id, &table_name) {
-        Some(table) => Ok((namespace, table)),
-        None if schema.get_table(namespace.id, &table_name).is_some() => {
-            bail_parse_error!("\"{table_name}\" is not a table")
-        }
-        None => bail_error!(
+    let Some(relation) = lookup.found() else {
+        bail_error!(
             UndefinedTable,
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
-        ),
+        )
+    };
+    match (
+        relation.kind,
+        relation.into_table().and_then(|table| table.btree()),
+    ) {
+        (RelationKind::Table, Some(table)) => Ok((namespace, table)),
+        _ => bail_parse_error!("\"{table_name}\" is not a table"),
     }
 }
 

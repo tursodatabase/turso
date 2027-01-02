@@ -13,6 +13,7 @@ use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, ConstraintIndexName, CreateSchema, CreateTable,
     CreateVirtualTable, DropSchema, DropTable, ForeignKeyColumnCountCheck, Removal, TableText,
 };
+use crate::schema::{Relation, RelationKinds};
 
 use crate::sync::Arc;
 use crate::LimboError;
@@ -2030,7 +2031,8 @@ pub(super) fn translate_drop_table(
     let opts = ProgramBuilderOpts::new(4, 40, 4);
     program.extend(&opts);
 
-    let Some(namespace) = resolver.find_existing_table(&tbl_name)? else {
+    let lookup = resolver.relation(&tbl_name, RelationKinds::TABLES_AND_VIEWS)?;
+    let Some(namespace) = lookup.namespace() else {
         if if_exists {
             return Ok(());
         }
@@ -2046,7 +2048,7 @@ pub(super) fn translate_drop_table(
 
     program.begin_write_on_database(database_id, resolver)?;
 
-    let Some(table) = resolver.with_schema(database_id, |s| s.get_table(namespace.id, name)) else {
+    let Some(table) = lookup.found().and_then(Relation::into_table) else {
         if if_exists {
             return Ok(());
         }

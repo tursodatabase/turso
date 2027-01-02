@@ -155,8 +155,8 @@ pub use dialect::{
 pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE,
-    SQLITE_ERROR,
+    DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError, WrongRelationKind,
+    SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]

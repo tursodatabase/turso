@@ -8,12 +8,14 @@ use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dialect, DialectChecks,
-    DialectFacts, DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, TriggerCondition, Visibility, SQLITE_FACTS,
+    DialectFacts, DialectTyper, ExistsQuery, Refusal, RelationScope, Removal, ResultAliases,
+    ScalarFuncContext, SqliteCatalog, TriggerCondition, Visibility, SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
+use crate::schema::{
+    BTreeTable, ForeignKey, Relation, RelationKinds, Schema, SqliteTriggerData, Trigger,
+};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::{FiringEvent, TriggerBodyBuilder};
@@ -180,6 +182,15 @@ impl Dialect for DialectThatCannotParse {
 
     fn role_has_privileges_of(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool {
         member == role || self.role_is_superuser(schema, member)
+    }
+
+    fn resolve_relation(
+        &self,
+        scope: &RelationScope<'_>,
+        name: &str,
+        kinds: RelationKinds,
+    ) -> Result<Option<Relation>> {
+        Ok(scope.first_relation(name, kinds))
     }
 
     fn relation_owner(

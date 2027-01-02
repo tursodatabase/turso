@@ -9,6 +9,7 @@ use crate::dialect::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
+use crate::schema::{Relation, RelationKinds};
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::translate::stored_names::statement_with_call_schemas;
@@ -514,11 +515,12 @@ pub(super) fn translate_alter_table(
         }
         _ => {}
     }
-    let namespace = resolver.resolve_existing_table(&qualified_name)?;
+    let table_name = qualified_name.name.as_str();
+    let lookup = resolver.relation(&qualified_name, RelationKinds::TABLES_AND_VIEWS)?;
+    let namespace = lookup.namespace_for(table_name)?;
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
-    let table_name = qualified_name.name.as_str();
     let mangled_table_name = resolver.mangle_name(
         namespace,
         &normalize_ident(resolver.schema().ident_rules(), table_name),
@@ -538,8 +540,7 @@ pub(super) fn translate_alter_table(
             .collect::<Vec<_>>()
     });
 
-    let Some(table) = resolver.with_schema(database_id, |s| s.get_table(namespace.id, table_name))
-    else {
+    let Some(table) = lookup.found().and_then(Relation::into_table) else {
         return Err(LimboError::UndefinedTable(format!(
             "no such table: {}",
             crate::util::table_name_for_error(&qualified_name)
@@ -2533,8 +2534,17 @@ fn translate_alter_owner(
         resolver.schema().ident_rules(),
         qualified_name.name.as_str(),
     );
-    let Some((namespace, existing_kind)) =
-        owned_relation(resolver, qualified_name, &normalized_name)
+    // IF EXISTS passes a relation of a schema that does not exist too.
+    let has_namespace =
+        qualified_name.namespace.is_none() || resolver.resolve_namespace(qualified_name).is_ok();
+    if if_exists && !has_namespace {
+        return Ok(());
+    }
+    let Some(Relation {
+        namespace,
+        kind: existing_kind,
+        ..
+    }) = owned_relation(resolver, qualified_name)?
     else {
         if if_exists {
             return Ok(());
@@ -2572,29 +2582,15 @@ fn translate_alter_owner(
     Ok(())
 }
 
-/// The namespace and kind of the relation `qualified_name` names: a table,
-/// view, materialized view, sequence or index, whichever exists. None when
-/// none does.
+/// The relation that `qualified_name` means for ALTER ... OWNER TO and GRANT, which
+/// accept a relation of any kind: a table, a view, a materialized view, a sequence or an
+/// index. None when no relation has the name.
 pub(super) fn owned_relation(
     resolver: &Resolver,
     qualified_name: &ast::QualifiedName,
-    normalized_name: &str,
-) -> Option<(NamespaceRef, RelationKind)> {
-    let namespace = if qualified_name.namespace.is_some() {
-        resolver.resolve_namespace(qualified_name).ok()?
-    } else {
-        resolver
-            .find_existing_table(qualified_name)
-            .ok()
-            .flatten()
-            .or_else(|| resolver.find_existing_index(qualified_name).ok().flatten())
-            .or_else(|| resolver.find_existing_sequence(normalized_name))?
-    };
-    resolver
-        .with_schema(namespace.database_id, |schema| {
-            schema.relation_kind(namespace.id, normalized_name)
-        })
-        .map(|kind| (namespace, kind))
+) -> Result<Option<Relation>> {
+    let lookup = resolver.relation(qualified_name, RelationKinds::all())?;
+    Ok(lookup.found())
 }
 
 /// The declaration order of the foreign key that ALTER TABLE ADD CONSTRAINT

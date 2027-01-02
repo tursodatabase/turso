@@ -15,6 +15,7 @@ use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
     OwnerColumn,
 };
+use crate::schema::{Relation, RelationKinds};
 use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
 
@@ -1465,20 +1466,8 @@ pub(super) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let namespace = if seq_name.namespace.is_some() {
-        resolver.resolve_namespace(seq_name)?
-    } else {
-        match resolver.find_existing_sequence(seq_name.name.as_str()) {
-            Some(namespace) => namespace,
-            None => return Ok(None),
-        }
-    };
-    let exists = resolver.with_schema(namespace.database_id, |schema| {
-        schema
-            .get_sequence(namespace.id, seq_name.name.as_str())
-            .is_some()
-    });
-    Ok(exists.then_some(namespace))
+    let lookup = resolver.relation(seq_name, RelationKinds::SEQUENCE)?;
+    Ok(lookup.found().map(|relation| relation.namespace))
 }
 
 /// Translates `ALTER SEQUENCE name OWNED BY table.column`, or `OWNED BY
@@ -1506,14 +1495,13 @@ pub(super) fn translate_alter_sequence_owned_by(
         Some((table_name, column)) => {
             let normalized_table =
                 normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
-            // The lookup names a namespace even when no table has the name,
-            // so the table is looked up there before the namespace is trusted.
-            let table_namespace = resolver.find_existing_table(table_name)?;
-            let table = table_namespace.and_then(|table_namespace| {
-                resolver.with_schema(table_namespace.database_id, |schema| {
-                    schema.get_btree_table(table_namespace.id, &normalized_table)
-                })
-            });
+            let relation = resolver
+                .relation(table_name, RelationKinds::TABLES_AND_VIEWS)?
+                .found();
+            let table_namespace = relation.as_ref().map(|relation| relation.namespace);
+            let table = relation
+                .and_then(Relation::into_table)
+                .and_then(|table| table.btree());
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
                 bail_error!(
                     UndefinedTable,
@@ -1619,9 +1607,11 @@ pub(super) fn resolve_sequence_name(
         return None;
     };
     let bare_name = normalize_ident(rules, bare_name);
-    resolver
-        .sequence_of_mangled_name(&bare_name)
-        .or_else(|| Some((resolver.find_existing_sequence(&bare_name)?, bare_name)))
+    resolver.sequence_of_mangled_name(&bare_name).or_else(|| {
+        let name = ast::QualifiedName::single(ast::Name::exact(bare_name.clone()));
+        let lookup = resolver.relation(&name, RelationKinds::SEQUENCE).ok()?;
+        Some((lookup.namespace()?, bare_name))
+    })
 }
 
 /// The namespace and bare name of the sequence that `expr` calls `nextval`,

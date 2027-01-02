@@ -660,6 +660,41 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     }
 }
 
+/// The relation that `ALTER TABLE ... RENAME TO` or `ALTER TABLE ... RENAME COLUMN`
+/// names.
+pub struct RenamedRelation {
+    /// The schema, if the statement names one.
+    pub schema: Option<String>,
+    pub name: String,
+    /// Whether the statement renames a column of the relation, not the relation.
+    pub renames_column: bool,
+}
+
+/// The relation that the statement renames, or renames a column of, when the statement
+/// is an ALTER TABLE. None for other statements, and for ALTER TABLE IF EXISTS, which
+/// the translation refuses.
+pub fn renamed_relation(parse_result: &ParseResult) -> Option<RenamedRelation> {
+    use pg_query::protobuf::ObjectType;
+    let nodes = parse_result.protobuf.nodes();
+    let (pg_query::NodeRef::RenameStmt(rename), ..) = nodes.first()? else {
+        return None;
+    };
+    if rename.missing_ok {
+        return None;
+    }
+    let renames_column = match ObjectType::try_from(rename.rename_type).ok()? {
+        ObjectType::ObjectTable => false,
+        ObjectType::ObjectColumn if rename.relation_type == ObjectType::ObjectTable as i32 => true,
+        _ => return None,
+    };
+    let relation = rename.relation.as_ref()?;
+    Some(RenamedRelation {
+        schema: (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+        name: relation.relname.clone(),
+        renames_column,
+    })
+}
+
 /// The schema, if the statement names one, the table, the column and the new type of
 /// `ALTER TABLE t ALTER COLUMN c TYPE type`. None for other statements, and when the
 /// translator cannot write the type.

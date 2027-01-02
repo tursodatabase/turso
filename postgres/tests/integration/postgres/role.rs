@@ -427,11 +427,11 @@ fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
         assert_eq!(error.sqlstate, "42501", "{sql}");
     }
 
-    // PostgreSQL refuses these with 42809 (wrong object type) for every
-    // role. Turso refuses them with the owner check, so only the refusal is
-    // checked.
+    // As in PostgreSQL, these fail with 42809 (wrong object type) for every
+    // role: the name means the index, and the statements take a table.
     for sql in ["DROP TABLE IF EXISTS ti", "DROP POLICY IF EXISTS p ON ti"] {
-        assert!(conn.execute(sql).is_err(), "{sql}");
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "42809", "{sql}");
     }
 }
 

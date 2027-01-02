@@ -9,6 +9,7 @@ use crate::schema::ident::Ident;
 use crate::schema::{
     Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
 };
+use crate::schema::{Relation, RelationKinds};
 use crate::sync::Arc;
 use crate::translate::{
     catalog::CatalogContext,
@@ -136,10 +137,14 @@ pub(super) fn translate_create_index(
             original_tbl_name = bare_tbl_name;
             namespace
         }
-        None if original_idx_name.namespace.is_some() => {
-            resolver.resolve_namespace(&original_idx_name)?
+        None => {
+            // The table is in the namespace that the name of the index is written with.
+            let mut table = ast::QualifiedName::single(original_tbl_name.clone());
+            table.namespace.clone_from(&original_idx_name.namespace);
+            resolver
+                .relation(&table, RelationKinds::TABLES_AND_VIEWS)?
+                .namespace_for(original_tbl_name.as_str())?
         }
-        None => resolver.resolve_existing_table_named(original_tbl_name.as_str())?,
     };
     let database_id = namespace.database_id;
     let idx_name = normalize_ident(
@@ -1411,7 +1416,8 @@ pub(super) fn translate_drop_index(
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
 
-    let Some(namespace) = resolver.find_existing_index(qualified_name)? else {
+    let lookup = resolver.relation(qualified_name, RelationKinds::INDEX)?;
+    let Some(namespace) = lookup.namespace() else {
         if if_exists {
             return Ok(());
         }
@@ -1422,10 +1428,7 @@ pub(super) fn translate_drop_index(
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
 
-    // Find the index in Schema
-    let maybe_index = resolver.with_schema(database_id, |s| {
-        s.get_index_by_name(namespace.id, &idx_name).cloned()
-    });
+    let maybe_index = lookup.found().and_then(Relation::into_index);
 
     // If there's no index if_exist is true,
     // then return normaly, otherwise show an error.
@@ -1526,27 +1529,19 @@ pub(super) fn translate_optimize(
     if let Some(name) = idx_name {
         // Optimize a specific index
         let idx_name = normalize_ident(resolver.schema().ident_rules(), name.name.as_str());
-        let namespace = resolver.resolve_existing_index(&name)?;
-        let database_id = namespace.database_id;
-        let mut found = false;
-
-        resolver.with_schema(database_id, |schema| {
-            if let Some(idx) = schema.get_index_by_name(namespace.id, &idx_name) {
-                if idx.index_method.is_some() && !idx.is_backing_btree_index() {
-                    indexes_to_optimize.push((database_id, idx.clone()));
-                } else {
-                    // Not an index method index - nothing to optimize
-                    tracing::debug!(
-                        "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
-                        idx_name
-                    );
-                }
-                found = true;
-            }
-        });
-
-        if !found {
+        let lookup = resolver.relation(&name, RelationKinds::INDEX)?;
+        let database_id = lookup.namespace_for(&idx_name)?.database_id;
+        let Some(idx) = lookup.found().and_then(Relation::into_index) else {
             return Err(LimboError::UndefinedIndex { name: idx_name });
+        };
+        if idx.index_method.is_some() && !idx.is_backing_btree_index() {
+            indexes_to_optimize.push((database_id, idx));
+        } else {
+            // Not an index method index - nothing to optimize
+            tracing::debug!(
+                "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
+                idx_name
+            );
         }
     } else {
         // Optimize all index method indexes across all visible databases.

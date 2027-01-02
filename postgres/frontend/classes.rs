@@ -43,9 +43,11 @@ use std::sync::Arc;
 
 use turso_core::alloc::TryClone;
 use turso_core::ast;
+use turso_core::dialect::RelationScope;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{
-    is_user_relation_name, BTreeTable, RelationKind, Schema, Table, UniqueSet,
+    is_user_relation_name, BTreeTable, Relation, RelationKind, RelationKinds, Schema, Table,
+    UniqueSet,
 };
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
@@ -53,7 +55,7 @@ use turso_core::{
     AccessStatement, AnalyzedExpression, Catalog, CatalogApply, CatalogCmd, CatalogEffect,
     CmdContext, CmdOrigin, Connection, CreateIndex, CreateTable, DropColumn, GrantedPrivilege,
     Insn, LimboError, LoadStep, NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName,
-    SchemaExpression, SqliteCatalog, Value,
+    SchemaExpression, SqliteCatalog, Value, WrongRelationKind,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -928,6 +930,66 @@ pub(crate) fn hides_builtin_row(schema: &Schema, row: &[Value]) -> bool {
         .zip(row[COLUMN_OID].as_int())
         .and_then(|(catalog, oid)| catalog.get_by_oid(oid));
     class.is_none()
+}
+
+/// [`turso_core::Dialect::resolve_relation`] for the PostgreSQL frontend. As in
+/// PostgreSQL's `RangeVarGetRelid`, the name means the first relation with that name, of
+/// any kind. A statement that does not accept that kind fails, and does not get a
+/// relation of a later namespace.
+pub(crate) fn resolve_relation(
+    scope: &RelationScope<'_>,
+    name: &str,
+    kinds: RelationKinds,
+) -> turso_core::Result<Option<Relation>> {
+    // The relation of the engine, or else the kind of a relation that only pg_class has.
+    let found = scope.first(|schema, namespace| {
+        let kind = relation_kind(schema, namespace.id, name)?;
+        Some(
+            schema
+                .relation(namespace, name, RelationKinds::all())
+                .ok_or(kind),
+        )
+    });
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let kind = match &found {
+        Ok(relation) => relation.kind,
+        Err(kind) => *kind,
+    };
+    if !kinds.accepts(kind) {
+        return Err(LimboError::WrongRelationKind(Box::new(WrongRelationKind {
+            name: name.to_string(),
+            kind,
+            accepted: kinds,
+        })));
+    }
+    // FIXME(pg-catalog): PostgreSQL finds the index of each constraint in pg_class, and,
+    // for example, DROP INDEX fails because the constraint needs the index. The engine has
+    // no index for this name, so a statement that accepts an index cannot run on it.
+    found.map(Some).map_err(|_| {
+        not_supported(format!(
+            "a statement that names \"{name}\", the index of a constraint,"
+        ))
+    })
+}
+
+/// The kind of the relation named `name` in `namespace`, as a statement of PostgreSQL
+/// finds it: a relation of the engine, or else a relation that only pg_class has. The
+/// engine has no index for a PRIMARY KEY that is the row ID of its table, so only pg_class
+/// has that `t_pkey`.
+pub(crate) fn relation_kind(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> Option<RelationKind> {
+    schema.relation_kind(namespace, name).or_else(|| {
+        Some(
+            class_catalog(schema)?
+                .get_by_relname(namespace, name)?
+                .relkind,
+        )
+    })
 }
 
 /// [`turso_core::Dialect::relation_owner`] for the PostgreSQL frontend.

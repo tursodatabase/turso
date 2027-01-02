@@ -11,7 +11,7 @@ use crate::catalog_functions::{
 };
 use crate::catalog_statement::CatalogStatement;
 use crate::classes::resolve_policy_role;
-use crate::descriptions::check_table_owner;
+use crate::descriptions::{check_relation_owner, owned_relation_kind};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
     sqlstate_error_with_hint,
@@ -27,8 +27,9 @@ use crate::settings::{
 use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole, Warning};
 use turso_core::ast::{self};
+use turso_core::dialect::RelationScope;
 use turso_core::schema::ident::Ident;
-use turso_core::schema::{Schema, Table};
+use turso_core::schema::{RelationKind, RelationKinds, Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
@@ -602,6 +603,7 @@ fn translate_parsed<'a>(
     };
 
     check_statement_target(pg_conn, &parse_result)?;
+    check_renamed_relation(&pg_conn.conn, &parse_result)?;
     if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
@@ -823,7 +825,9 @@ fn check_statement_target(
         StatementTarget::FunctionCreatedIn(schema) => {
             check_create_function_in(conn, schema.as_deref())
         }
-        StatementTarget::Table(schema, name) => check_table_owner(conn, schema.as_deref(), &name),
+        StatementTarget::Table(schema, name) => {
+            check_relation_owner(conn, schema.as_deref(), &name)
+        }
         StatementTarget::Policy {
             schema,
             table,
@@ -840,8 +844,28 @@ fn check_statement_target(
             for role in &roles.roles {
                 resolve_policy_role(&current_schema, conn, role)?;
             }
-            check_table_owner(conn, schema.as_deref(), &table)
+            check_relation_owner(conn, schema.as_deref(), &table)
         }
+    }
+}
+
+/// Refuses ALTER TABLE ... RENAME of an index or a sequence. PostgreSQL renames a
+/// relation of any kind with ALTER TABLE, and a column of an index too. Core renames a
+/// table and its columns only. As in PostgreSQL, a role that does not own the relation
+/// learns that first. Core reports a name that means no relation.
+fn check_renamed_relation(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some(renamed) = turso_pg_parser::renamed_relation(parse_result) else {
+        return Ok(());
+    };
+    let kind = owned_relation_kind(conn, renamed.schema.as_deref(), &renamed.name)?;
+    match kind.map(|kind| (kind, renamed.renames_column)) {
+        Some((RelationKind::Index, false)) => Err(not_supported("ALTER INDEX ... RENAME")),
+        Some((RelationKind::Index, true)) => Err(not_supported("ALTER INDEX ... RENAME COLUMN")),
+        Some((RelationKind::Sequence, false)) => Err(not_supported("ALTER SEQUENCE ... RENAME")),
+        _ => Ok(()),
     }
 }
 
@@ -2072,6 +2096,9 @@ fn name_foreign_key_tables<'a>(
                     .qualifier(schema)
                     .ok_or_else(|| undefined_schema(schema))?;
                 check_schema_usage(conn, schema)?;
+                // As in PostgreSQL, the lookup fails when the name means an index.
+                let namespaces = std::slice::from_ref(&namespace);
+                resolve_relation(conn, namespaces, name, RelationKinds::TABLE_LIKE)?;
                 namespace
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
@@ -2450,7 +2477,6 @@ fn foreign_key_table_namespace(
     name: &str,
     created: Option<&(Qualifier, String)>,
 ) -> Result<Qualifier> {
-    let schema = conn.current_schema();
     let is_in_main = |namespace: &Qualifier| namespace.database_id() == turso_core::MAIN_DB_ID;
     for schema_name in current_schemas(conn, true) {
         match schema_name.as_str() {
@@ -2469,7 +2495,13 @@ fn foreign_key_table_namespace(
         let is_created = created.is_some_and(|(created_namespace, created_name)| {
             *created_namespace == namespace && created_name == name
         });
-        if is_created || schema.relation_kind(namespace.target.id, name).is_some() {
+        if is_created {
+            return Ok(namespace);
+        }
+        // As in PostgreSQL, the name means the first relation of any kind, and the lookup
+        // fails when that relation is an index.
+        let namespaces = std::slice::from_ref(&namespace);
+        if resolve_relation(conn, namespaces, name, RelationKinds::TABLE_LIKE)?.is_some() {
             return Ok(namespace);
         }
     }
@@ -2666,7 +2698,7 @@ fn reject_drop_of_other_relation_kind(
 ) -> Result<()> {
     let schema = view_name.namespace.as_ref().map(|name| name.as_str());
     let name = view_name.name.as_str();
-    let Some(namespace) = namespace_with_relation(conn, schema, name) else {
+    let Some(namespace) = namespace_with_relation(conn, schema, name)? else {
         return Ok(());
     };
     let kind = conn.with_schema(namespace.database_id(), |schema| {
@@ -2748,7 +2780,7 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
 
 /// Whether `name`, a relation name written without a schema, names a relation of pg_catalog.
 /// Example: with `search_path = s, pg_catalog` and a table `s.pg_class`, `pg_class` names
-/// `s.pg_class`.
+/// `s.pg_class`. A relation of any kind in an earlier schema has the name first.
 // FIXME(pg-search-path): this is core's lookup of a relation, for the checks that run before
 // core looks up the name. Checks at core's lookup of the relation replace this.
 pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
@@ -2758,8 +2790,7 @@ pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
             .search_order_with_catalog()
             .into_iter()
             .take_while(|namespace| !namespace.id.is_root())
-            .filter_map(|namespace| schema.relation_kind(namespace.id, name))
-            .any(|kind| kind != turso_core::schema::RelationKind::Index)
+            .any(|namespace| crate::classes::relation_kind(&schema, namespace.id, name).is_some())
 }
 
 /// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).
@@ -2955,7 +2986,7 @@ fn prepare_lock_table(
             if let (true, [schema_name, _]) = (checks, name.as_slice()) {
                 check_schema_usage(&conn, schema_name)?;
             }
-            match find_relation(&conn, name) {
+            match find_relation(&conn, name)? {
                 Some((namespace, relation)) => {
                     if checks && !may_lock_in_access_share_mode(&conn, namespace, &relation) {
                         return Err(LimboError::PermissionDenied(Box::new(
@@ -3782,7 +3813,16 @@ fn resolve_removal_targets(
             check_schema_usage(conn, schema_name)?;
         }
 
-        match find_relation(conn, name) {
+        let relation = match find_relation(conn, name) {
+            // The statement of an earlier name that finds nothing runs first, and fails.
+            Err(LimboError::WrongRelationKind(_))
+                if !missing.is_empty() && matches!(missing_name, MissingName::Fails) =>
+            {
+                None
+            }
+            relation => relation?,
+        };
+        match relation {
             Some(relation) => {
                 names_found += 1;
 
@@ -3830,36 +3870,68 @@ fn resolve_removal_targets(
 type Relation = (NamespaceId, String);
 
 /// The table or view of the main database that `name` names: a relation
-/// name, or a schema name and a relation name.
-fn find_relation(conn: &Arc<Connection>, name: &[String]) -> Option<Relation> {
+/// name, or a schema name and a relation name. Fails as [namespace_with_relation]
+/// does.
+fn find_relation(conn: &Arc<Connection>, name: &[String]) -> Result<Option<Relation>> {
     let (schema_name, relation) = match name {
         [relation] => (None, relation),
         [schema_name, relation] => (Some(schema_name.as_str()), relation),
-        _ => return None,
+        _ => return Ok(None),
     };
     let namespace = namespace_with_relation(conn, schema_name, relation)?;
-    (namespace.database_id() == turso_core::MAIN_DB_ID)
-        .then(|| (namespace.target.id, relation.to_string()))
+    Ok(namespace
+        .filter(|namespace| namespace.database_id() == turso_core::MAIN_DB_ID)
+        .map(|namespace| (namespace.target.id, relation.to_string())))
 }
 
-/// The first namespace that has a table, view or materialized view named
-/// `name`, of the namespaces that a relation of schema `schema` is looked up
-/// in.
+/// The namespace of the table, view or materialized view that `name` means, in the
+/// namespaces that a relation of schema `schema` is looked up in. As in PostgreSQL, the
+/// name means the first relation of any kind, so the lookup fails when that relation is
+/// a sequence or an index. A role without USAGE on `schema` learns that first. None also
+/// for a name that means a relation of pg_catalog: core finds it.
 fn namespace_with_relation(
     conn: &Arc<Connection>,
     schema: Option<&str>,
     name: &str,
-) -> Option<Qualifier> {
-    relation_lookup_namespaces(conn, schema)
-        .into_iter()
-        .find(|namespace| {
-            conn.with_schema(namespace.database_id(), |schema| {
-                let id = namespace.target.id;
-                schema.get_table(id, name).is_some()
-                    || schema.get_view(id, name).is_some()
-                    || schema.is_materialized_view(id, name)
-            })
-        })
+) -> Result<Option<Qualifier>> {
+    match schema {
+        Some(schema) => check_schema_usage(conn, schema)?,
+        None if finds_catalog_relation(conn, name) => return Ok(None),
+        None => {}
+    }
+    let namespaces = relation_lookup_namespaces(conn, schema);
+    let relation = resolve_relation(conn, &namespaces, name, RelationKinds::TABLES_AND_VIEWS)?;
+    Ok(relation.map(|(namespace, _)| namespace))
+}
+
+/// The relation that `name` means in `namespaces`, which are in the order of the lookup,
+/// for a statement that accepts a relation of one of `kinds`, with its namespace. The
+/// dialect finds it, as it does for core ([`turso_core::Dialect::resolve_relation`]).
+pub(crate) fn resolve_relation(
+    conn: &Arc<Connection>,
+    namespaces: &[Qualifier],
+    name: &str,
+    kinds: RelationKinds,
+) -> Result<Option<(Qualifier, turso_core::schema::Relation)>> {
+    let visit = |found: &mut dyn FnMut(NamespaceRef, &Schema) -> bool| {
+        for namespace in namespaces {
+            if conn.with_schema(namespace.database_id(), |schema| {
+                found(namespace.target, schema)
+            }) {
+                break;
+            }
+        }
+    };
+    let relation = conn
+        .dialect()
+        .resolve_relation(&RelationScope::new(&visit), name, kinds)?;
+    Ok(relation.map(|relation| {
+        let namespace = namespaces
+            .iter()
+            .find(|namespace| namespace.target == relation.namespace)
+            .expect("the relation is in a namespace of the scope");
+        (namespace.clone(), relation)
+    }))
 }
 
 /// `relations` in an order in which they can be dropped: each one after the
