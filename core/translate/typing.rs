@@ -456,14 +456,20 @@ impl TyperHandle {
     /// Calls [crate::translate::select::assign_insert_source].
     pub(super) fn assign_insert_source(
         &self,
-        plan: &mut Plan,
+        source: Plan,
         target_column: crate::translate::select::InsertTargetColumn<'_, '_>,
-    ) -> Result<()> {
+        subquery_id: impl FnOnce() -> ast::TableInternalId,
+        resolver: &crate::translate::emitter::Resolver,
+    ) -> Result<Plan> {
         match &self.0 {
-            Some(typing) => {
-                crate::translate::select::assign_insert_source(plan, target_column, typing)
-            }
-            None => Ok(()),
+            Some(typing) => crate::translate::select::assign_insert_source(
+                source,
+                target_column,
+                subquery_id,
+                resolver,
+                typing,
+            ),
+            None => Ok(source),
         }
     }
 
