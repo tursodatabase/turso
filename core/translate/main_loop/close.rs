@@ -6,6 +6,7 @@ use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
 use crate::translate::subquery::{emit_non_from_clause_subquery, read_subquery_output};
+use crate::HashMap;
 use compact_str::CompactString;
 
 /// Represents final step of Loop emission
@@ -288,7 +289,12 @@ fn emit_unmatched_right_rows(
     right_join: &RightJoinMetadata,
     mode: &OperationMode,
 ) -> Result<()> {
-    emit_null_rows(program, &tables.joined_tables()[..table_index], mode)?;
+    emit_null_rows(
+        program,
+        &tables.joined_tables()[..table_index],
+        &t_ctx.hash_table_contexts,
+        mode,
+    )?;
 
     let main_table = &tables.joined_tables()[table_index];
     let (table_cursor_id, main_index_cursor_id) =
@@ -734,11 +740,28 @@ fn emit_table_read_advance(
 pub(in crate::translate) fn emit_null_rows(
     program: &mut ProgramBuilder,
     tables: &[JoinedTable],
+    hash_table_contexts: &HashMap<usize, HashCtx>,
     mode: &OperationMode,
 ) -> Result<()> {
-    for table in tables {
+    for (table_idx, table) in tables.iter().enumerate() {
         let (table_cursor_id, index_cursor_id) = table.resolve_cursors(program, mode.clone())?;
         emit_null_row_for_source(program, table, table_cursor_id, index_cursor_id);
+        if let Some(hash_ctx) = hash_table_contexts.get(&table_idx) {
+            // HashProbe caches the matched build row's rowid and payload columns
+            // in registers, so NullRow on the cursor alone leaves stale values.
+            program.emit_insn(Insn::Null {
+                dest: hash_ctx.match_reg,
+                dest_end: None,
+            });
+            if let Some(payload_reg) = hash_ctx.payload_start_reg {
+                if !hash_ctx.payload_columns.is_empty() {
+                    program.emit_insn(Insn::Null {
+                        dest: payload_reg,
+                        dest_end: Some(payload_reg + hash_ctx.payload_columns.len() - 1),
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
