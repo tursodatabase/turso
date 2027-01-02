@@ -45,28 +45,24 @@ impl Rows {
 
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
-        struct Next {
-            columns: usize,
-            stmt: Statement,
+        struct Next<'a> {
+            stmt: &'a Statement,
         }
 
-        impl Future for Next {
+        impl Future for Next<'_> {
             type Output = Result<Option<Row>>;
 
             fn poll(
                 self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
             ) -> std::task::Poll<Self::Output> {
-                self.stmt.step(self.columns, cx)
+                self.stmt.step(true, cx)
             }
         }
 
-        assert_send_sync!(Next);
+        assert_send_sync!(Next<'static>);
 
-        let next = Next {
-            columns: self.inner.inner.lock().unwrap().column_count(),
-            stmt: self.inner.clone(),
-        };
+        let next = Next { stmt: &self.inner };
 
         let result = next.await;
         if !matches!(result, Ok(Some(_))) {

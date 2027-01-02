@@ -3050,3 +3050,22 @@ async fn test_datatype_mismatch_is_mismatch_error() {
         other => panic!("expected a datatype mismatch error, got {other:?}"),
     }
 }
+
+/// A step can prepare the statement again after a schema change. The rows
+/// that it returns then have the columns of the new program.
+#[tokio::test]
+async fn test_rows_have_the_columns_of_a_statement_prepared_again() {
+    let db = Builder::new_local(":memory:").build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t(a)", ()).await.unwrap();
+    conn.execute("INSERT INTO t VALUES (1)", ()).await.unwrap();
+    let mut stmt = conn.prepare("SELECT * FROM t").await.unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN b DEFAULT 2", ())
+        .await
+        .unwrap();
+
+    let mut rows = stmt.query(()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.column_count(), 2);
+    assert_eq!(row.get::<i64>(1).unwrap(), 2);
+}

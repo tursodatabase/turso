@@ -411,7 +411,7 @@ impl Future for Execute {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         loop {
-            match self.stmt.step(0, cx)? {
+            match self.stmt.step(false, cx)? {
                 Poll::Ready(Some(_)) => continue,
                 Poll::Ready(None) => {
                     let n_change = self.stmt.inner.lock().unwrap().n_change();
@@ -424,14 +424,15 @@ impl Future for Execute {
 }
 
 impl Statement {
-    fn step(&self, columns: usize, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<Row>>> {
+    /// Makes one step. The [Row] is empty when `read_row` is false, for a
+    /// caller that does not use the values.
+    fn step(&self, read_row: bool, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<Row>>> {
         let mut stmt = self.inner.lock().unwrap();
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
-                let mut values = smallvec::SmallVec::with_capacity(columns);
-                for i in 0..columns {
-                    let value = stmt.row_value(i)?;
-                    values.push(value);
+                let mut values = smallvec::SmallVec::new();
+                if read_row {
+                    stmt.row_values(|value| values.push(value))?;
                 }
                 Poll::Ready(Ok(Some(Row { values })))
             }

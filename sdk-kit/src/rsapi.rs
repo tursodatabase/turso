@@ -1749,6 +1749,24 @@ impl TursoStatement {
             .to_owned()
             .map_err(LimboError::from)?)
     }
+    /// Calls `push` with an owned copy of each value of the current row, in column order.
+    /// This locks the statement once for the row, not once for each column.
+    pub fn row_values(&self, mut push: impl FnMut(turso_core::Value)) -> Result<(), TursoError> {
+        let handle = self.handle.lock().unwrap();
+        let stmt = handle
+            .as_ref()
+            .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
+        if sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection()) {
+            return Err(sync_busy_error());
+        }
+        let Some(row) = stmt.row() else {
+            return Err(TursoError::Misuse("statement holds no row".to_string()));
+        };
+        for value in row.get_values() {
+            push(value.as_value_ref().to_owned().map_err(LimboError::from)?);
+        }
+        Ok(())
+    }
     /// returns true if the statement does not write to the database, like sqlite3_stmt_readonly
     pub fn is_readonly(&self) -> bool {
         let handle = self.handle.lock().unwrap();
