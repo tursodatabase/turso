@@ -1159,3 +1159,21 @@ test error-type-of-the-value-comes-before-the-generated-column {
 expect error {
     column "g" is of type integer but expression is of type boolean
 }
+
+test error-type-of-a-row-of-several-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t (g) VALUES (true), (false);
+}
+@sqlstate 42804
+expect error {
+    column "g" is of type integer but expression is of type boolean
+}
+
+test error-type-of-a-query-column-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t (g) SELECT true;
+}
+@sqlstate 42804
+expect error {
+    column "g" is of type integer but expression is of type boolean
+}
