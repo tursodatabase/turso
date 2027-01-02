@@ -1438,6 +1438,284 @@ fn test_accepted_commit_has_answers_that_still_hold() {
     );
 }
 
+/// An equality seek that lands on the already-loaded unique row still enforces
+/// `keep_eq_bound` on the following step (including tightening an earlier kept
+/// prefix bound and recording a UNIQUE prefix range), while an unkept in-place
+/// seek (such as `IdxDelete`) preserves an outer kept prefix bound.
+#[test]
+fn test_kept_eq_bound_holds_when_seek_stays_on_current_row() {
+    for (stored, changes) in [(&[3, 7][..], &[4][..]), (&[4][..], &[3, 7][..])] {
+        for kind in [WalkedTree::Table, WalkedTree::Index] {
+            let db = WalkedDb::new(kind, stored, changes);
+            let (conn, tx_id) = db.begin();
+            assert_eq!(
+                db.walk(
+                    &conn,
+                    tx_id,
+                    &[
+                        CursorMove::Rewind,
+                        CursorMove::Seek {
+                            key: 3,
+                            op: SeekOp::GE { eq_only: true },
+                            prefix: false,
+                            keep_bound: true,
+                        },
+                        CursorMove::Next,
+                    ],
+                ),
+                vec![
+                    (None, Some(3)),
+                    (Some(SeekResult::Found), Some(3)),
+                    (None, None),
+                ],
+                "{kind:?}, stored {stored:?}"
+            );
+
+            assert_eq!(
+                db.walk(
+                    &conn,
+                    tx_id,
+                    &[
+                        CursorMove::Rewind,
+                        CursorMove::Next,
+                        CursorMove::Seek {
+                            key: 4,
+                            op: SeekOp::LE { eq_only: true },
+                            prefix: false,
+                            keep_bound: true,
+                        },
+                        CursorMove::Prev,
+                    ],
+                ),
+                vec![
+                    (None, Some(3)),
+                    (None, Some(4)),
+                    (Some(SeekResult::Found), Some(4)),
+                    (None, None),
+                ],
+                "{kind:?}, stored {stored:?}"
+            );
+
+            assert_eq!(
+                db.walk(
+                    &conn,
+                    tx_id,
+                    &[
+                        CursorMove::Last,
+                        CursorMove::Seek {
+                            key: 7,
+                            op: SeekOp::LE { eq_only: true },
+                            prefix: false,
+                            keep_bound: true,
+                        },
+                        CursorMove::Prev,
+                    ],
+                ),
+                vec![
+                    (None, Some(7)),
+                    (Some(SeekResult::Found), Some(7)),
+                    (None, None),
+                ],
+                "{kind:?}, stored {stored:?}"
+            );
+        }
+
+        // Index keys 3 -> (1, 3), 4 -> (1, 4), 7 -> (2, 7).
+        let index_db = WalkedDb::new(WalkedTree::Index, stored, changes);
+        let (conn, tx_id) = index_db.begin();
+        // A kept full-key in-place seek tightens a prior kept prefix bound (1).
+        assert_eq!(
+            index_db.walk(
+                &conn,
+                tx_id,
+                &[
+                    CursorMove::Seek {
+                        key: 3,
+                        op: SeekOp::GE { eq_only: true },
+                        prefix: true,
+                        keep_bound: true,
+                    },
+                    CursorMove::Seek {
+                        key: 3,
+                        op: SeekOp::GE { eq_only: true },
+                        prefix: false,
+                        keep_bound: true,
+                    },
+                    CursorMove::Next,
+                ],
+            ),
+            vec![
+                (Some(SeekResult::Found), Some(3)),
+                (Some(SeekResult::Found), Some(3)),
+                (None, None),
+            ],
+        );
+
+        // An unkept full-key in-place seek (such as IdxDelete) keeps the outer
+        // prefix bound (1) intact, stopping before (2, 7).
+        assert_eq!(
+            index_db.walk(
+                &conn,
+                tx_id,
+                &[
+                    CursorMove::Seek {
+                        key: 3,
+                        op: SeekOp::GE { eq_only: true },
+                        prefix: true,
+                        keep_bound: true,
+                    },
+                    CursorMove::Seek {
+                        key: 3,
+                        op: SeekOp::GE { eq_only: true },
+                        prefix: false,
+                        keep_bound: false,
+                    },
+                    CursorMove::Next,
+                    CursorMove::Next,
+                ],
+            ),
+            vec![
+                (Some(SeekResult::Found), Some(3)),
+                (Some(SeekResult::Found), Some(3)),
+                (None, Some(4)),
+                (None, None),
+            ],
+        );
+    }
+
+    // A kept prefix seek on a UNIQUE index that stays on the current row must
+    // record the prefix [3, 3], not [3, (3, 1)].
+    let db = MvccTestDb::new();
+    let index_id = new_uncheckpointed_table_id(&db);
+    let unique_info = Arc::new(
+        IndexInfo::new(
+            std::array::from_fn::<_, 2, _>(|_| crate::types::KeyInfo {
+                sort_order: crate::ast::SortOrder::Asc,
+                collation: CollationSeq::BINARY,
+                nulls_order: None,
+            }),
+            true,
+            2,
+            true,
+        )
+        .unwrap(),
+    );
+    let pager = db.conn.pager.load().clone();
+    let writer = db.mvcc_store.begin_tx(pager.clone()).unwrap();
+
+    for key in [[3, 1], [4, 1]] {
+        let values: Vec<Value> = key.iter().map(|v| Value::from_i64(*v)).collect();
+        let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+        let sortable = Arc::new(
+            SortableIndexKey::new_from_payload_in(
+                record.get_payload(),
+                unique_info.clone(),
+                crate::alloc::TursoAllocator,
+            )
+            .unwrap(),
+        );
+
+        let row = Row::new_index_row(RowID::new(index_id, RowKey::Record(sortable)));
+        db.mvcc_store
+            .insert_to_table_or_index(writer, row, Some(index_id))
+            .unwrap();
+    }
+
+    commit_tx(db.mvcc_store.clone(), &db.conn, writer).unwrap();
+
+    let tx_id = db
+        .mvcc_store
+        .begin_tx_with_schema_generation_and_checkpoint_read_guard(
+            pager.clone(),
+            None,
+            CheckpointReadLockState::NotHeld,
+            false,
+            ReadTracking::MarkedOnly,
+        )
+        .unwrap();
+
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(index_id),
+        MvccCursorType::Index(unique_info),
+        Box::new(BTreeCursor::new(pager.clone(), -i64::from(index_id), 2)),
+        CursorMark::Check(read_set::CommitCheck::AnyChange),
+    )
+    .unwrap();
+    pager.io.block(|| cursor.rewind()).unwrap();
+    let prefix = ImmutableRecord::from_values(&[Value::from_i64(3)], 1).unwrap();
+    let found = pager
+        .io
+        .block(|| {
+            cursor.seek(
+                SeekKey::IndexKey(prefix.as_record_ref()),
+                SeekOp::GE { eq_only: true },
+            )
+        })
+        .unwrap();
+    assert_eq!(found, SeekResult::Found);
+    cursor.keep_eq_bound();
+    step_n(&mut cursor, IterationDirection::Forwards, 1);
+    assert!(!cursor.has_record());
+    drop(cursor);
+
+    let shared = db.mvcc_store.tx_shared_state(tx_id).unwrap();
+    let read_set = shared.read_set.lock();
+    let (ranges, whole_table, _) = read_set
+        .table_ranges(index_id, read_set::CommitCheck::AnyChange)
+        .unwrap();
+    assert!(!whole_table);
+    let values = |bound: &Bound<RowKey>| match bound {
+        Bound::Included(RowKey::Record(key)) => key
+            .key
+            .get_values_owned()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_int().unwrap())
+            .collect::<Vec<i64>>(),
+        Bound::Unbounded => vec![],
+        other => panic!("unexpected bound: {other:?}"),
+    };
+
+    let ranges: Vec<_> = ranges
+        .iter()
+        .map(|range| (values(&range.lo), values(&range.hi)))
+        .collect();
+    // `[Unbounded, (3, 1)]` from `Rewind` joins `[(3), (3)]` into
+    // `[Unbounded, (3)]`, widening the upper bound from `(3, 1)` to the full
+    // `(3)` prefix.
+    assert_eq!(ranges, vec![(vec![], vec![3])]);
+}
+
+/// Stepping from the opposite edge after a missed equality probe closes the
+/// probe's `[key, key]` read range before dropping `eq_bound`, rather than
+/// widening the missed probe to `[key, Unbounded]`.
+#[test]
+fn test_step_from_missed_eq_probe_closes_probed_key_range_before_edge_walk() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 5, 9]);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let missed = cursor
+        .seek(SeekKey::TableRowId(3), SeekOp::GE { eq_only: true })
+        .unwrap();
+    assert!(matches!(missed, IOResult::Done(SeekResult::NotFound)));
+    step_n(&mut cursor, IterationDirection::Backwards, 1);
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(Some(9))));
+    drop(cursor);
+
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (
+            vec![
+                (Bound::Included(3), Bound::Included(3)),
+                (Bound::Included(9), Bound::Unbounded),
+            ],
+            false,
+        )
+    );
+}
+
 /// The keys that the rows, the moves and the changes of a case use.
 const WALKED_KEYS: std::ops::RangeInclusive<i64> = 0..=10;
 

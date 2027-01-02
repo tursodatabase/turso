@@ -251,6 +251,16 @@ struct EqBound {
     kept: bool,
 }
 
+/// The bound of an `eq_only` seek that stayed on the already-loaded unique row
+/// without replacing [`MvccLazyCursor::eq_bound`], promoted only when the
+/// caller invokes [`MvccLazyCursor::keep_eq_bound`].
+#[derive(Debug, Clone)]
+enum StayedEqSeek {
+    None,
+    CurrentRowKey,
+    PrefixKey(RowKey),
+}
+
 /// The key of an MvStore entry, borrowed from the entry. The walk compares it with the keys
 /// of its heads without a copy of the key.
 #[derive(Clone, Copy)]
@@ -594,6 +604,12 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// The bound of the last equality seek. The seek ends with its bound in place, and the
     /// next step or seek drops it, unless [`Self::keep_eq_bound`] kept it.
     eq_bound: Option<EqBound>,
+
+    /// Deferred equality bound when an `eq_only` seek stayed on the current
+    /// row. Kept separate from [`Self::eq_bound`] so an unkept `IdxDelete`
+    /// seek does not drop an outer kept prefix bound.
+    stayed_eq_seek: StayedEqSeek,
+
     /// The last key of the bounded range of the MvStore iterator, if the range is bounded.
     /// The MvStore head is `SeekPast` this key when the range ends. The range can last
     /// longer than `eq_bound`.
@@ -753,6 +769,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             dual_peek: DualCursorPeek::default(),
             heads_dir: None,
             eq_bound: None,
+            stayed_eq_seek: StayedEqSeek::None,
             mvcc_range_end: None,
             index_shadow_scan: IndexShadowScan::default(),
             mvcc_peek_epoch: 0,
@@ -993,8 +1010,28 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Other equality seeks, such as the seek of IdxDelete, do not keep the bound, because a
     /// later step can continue past the key.
     pub(crate) fn keep_eq_bound(&mut self) {
-        if let Some(bound) = &mut self.eq_bound {
-            bound.kept = true;
+        match std::mem::replace(&mut self.stayed_eq_seek, StayedEqSeek::None) {
+            StayedEqSeek::CurrentRowKey => {
+                if let CursorPosition::Loaded { row_id, .. } = &self.current_pos {
+                    self.eq_bound = Some(EqBound {
+                        key: row_id.row_id.clone(),
+                        one_row: true,
+                        kept: true,
+                    });
+                }
+            }
+            StayedEqSeek::PrefixKey(key) => {
+                self.eq_bound = Some(EqBound {
+                    key,
+                    one_row: true,
+                    kept: true,
+                });
+            }
+            StayedEqSeek::None => {
+                if let Some(bound) = &mut self.eq_bound {
+                    bound.kept = true;
+                }
+            }
         }
     }
 
@@ -1109,7 +1146,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             }
             Some(state) => panic!("invalid state for a step: {state:?}"),
             None => {
-                self.drop_eq_bound_unless_kept();
+                self.stayed_eq_seek = StayedEqSeek::None;
+
                 match &self.current_pos {
                     CursorPosition::End if dir == IterationDirection::Forwards => {
                         return Ok(IOResult::Done(()));
@@ -1119,13 +1157,18 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     }
                     CursorPosition::Loaded { row_id, .. } => {
                         if self.heads_dir != Some(dir) {
+                            self.drop_eq_bound_unless_kept();
                             return self.seek_past_current_row(dir);
                         }
                         let current = row_id.row_id.clone();
+                        self.drop_eq_bound_unless_kept();
                         self.dual_peek.mvcc_peek.consume(&current);
                         self.dual_peek.btree_peek.consume(&current);
                     }
-                    // A step from the other edge starts at the first row in `dir`.
+                    // A step from the other edge starts at the first row in
+                    // `dir`. `start_at_edge` closes any open read range (which
+                    // uses an unkept `eq_bound` from a missed equality probe)
+                    // before resetting `eq_bound`.
                     _ => self.start_at_edge(dir)?,
                 }
                 self.state = Some(MvccLazyCursorState::Walk(dir));
@@ -2064,6 +2107,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.index_iterator = None;
         self.heads_dir = None;
         self.eq_bound = None;
+        self.stayed_eq_seek = StayedEqSeek::None;
         self.eq_seek_row = None;
         // The forward scan is monotonic; a reposition invalidates it.
         self.index_shadow_scan.reset();
@@ -2214,6 +2258,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         if !on_same_row {
             self.heads_dir = None;
             self.close_read_range();
+            self.eq_bound = None;
+            self.stayed_eq_seek = StayedEqSeek::None;
         }
         self.current_pos = CursorPosition::Loaded {
             row_id: row.id.clone(),
@@ -2235,6 +2281,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 .update_to_table_or_index(self.tx_id, row, maybe_index_id)
                 .inspect_err(|_| {
                     self.current_pos = CursorPosition::BeforeFirst;
+                    self.eq_bound = None;
+                    self.stayed_eq_seek = StayedEqSeek::None;
                 })?;
             turso_assert!(
                 updated,
@@ -2247,12 +2295,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 .insert_btree_resident_to_table_or_index(self.tx_id, row, maybe_index_id)
                 .inspect_err(|_| {
                     self.current_pos = CursorPosition::BeforeFirst;
+                    self.eq_bound = None;
+                    self.stayed_eq_seek = StayedEqSeek::None;
                 })?;
         } else {
             self.db
                 .insert_to_table_or_index(self.tx_id, row, maybe_index_id)
                 .inspect_err(|_| {
                     self.current_pos = CursorPosition::BeforeFirst;
+                    self.eq_bound = None;
+                    self.stayed_eq_seek = StayedEqSeek::None;
                 })?;
         }
         self.invalidate_record();
@@ -2640,7 +2692,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     self.position_mvcc_head_at_seek_key(key, &seek_key, op)?;
                 }
                 Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction)) => {
-                    if self.eq_bound.as_ref().is_some_and(|bound| bound.one_row)
+                    if op.eq_only()
+                        && self.eq_bound.as_ref().is_some_and(|bound| bound.one_row)
                         && self.land_on_visible_mvcc_head(direction)?
                     {
                         self.state = None;
@@ -2662,10 +2715,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                             // No B-tree entry has the key of an equality seek,
                             // so the B-tree is past it.
                             SeekResult::NotFound => {
-                                self.dual_peek.btree_peek = match &self.eq_bound {
-                                    Some(bound) => CursorPeek::SeekPast(bound.key.clone()),
-                                    None => CursorPeek::Exhausted,
-                                };
+                                self.dual_peek.btree_peek =
+                                    match self.eq_bound.as_ref().filter(|_| op.eq_only()) {
+                                        Some(bound) => CursorPeek::SeekPast(bound.key.clone()),
+                                        None => CursorPeek::Exhausted,
+                                    };
                             }
                         }
                     } else {
@@ -2717,6 +2771,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
         let stays_on_current_row = op.eq_only() && self.current_row_is_only_match(seek_key)?;
 
+        self.stayed_eq_seek = StayedEqSeek::None;
         self.drop_eq_bound_unless_kept();
         // Skip the seek and short-circuit to SeekResult::Found if the following
         // are true:
@@ -2756,6 +2811,22 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         //    though there are still b-tree-resident rows to delete.
         let direction = op.iteration_direction();
         let found = if stays_on_current_row {
+            let is_unique_prefix = match (seek_key, &self.mv_cursor_type) {
+                (SeekKey::IndexKey(target), MvccCursorType::Index(index_info)) => {
+                    target.column_count() < index_info.num_cols
+                }
+                _ => false,
+            };
+            self.stayed_eq_seek = if is_unique_prefix {
+                let prefix_key = match key {
+                    Some(key) => key,
+                    None => self.seek_row_key(seek_key)?,
+                };
+
+                StayedEqSeek::PrefixKey(prefix_key)
+            } else {
+                StayedEqSeek::CurrentRowKey
+            };
             // We need to clear the null flag for the table cursor before
             // seeking, because it might have been set to false by an unmatched
             // left-join row during the previous iteration on the outer loop.
@@ -2770,7 +2841,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             if op.eq_only() && self.seek_parked_btree_head(seek_key, &key, op)? {
                 true
             } else {
+                let kept_bound = (range == SeekRange::Continue)
+                    .then(|| self.eq_bound.take())
+                    .flatten();
                 self.reset_dual_peek();
+                self.eq_bound = kept_bound;
                 self.invalidate_record();
                 // We need to clear the null flag for the table cursor before
                 // seeking, because it might have been set to false by an
