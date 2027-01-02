@@ -352,12 +352,12 @@ pub(super) fn bind_insert_statement(
         &targets,
         &|num_values, position| {
             check_count(num_values)?;
-            // The row computes a generated column. The source has a NULL there, which a domain can
-            // refuse.
+            // The row computes a generated column. For DEFAULT, the source has a NULL there, which a
+            // domain can refuse. PostgreSQL converts any other value before it refuses it.
             Ok(targets
                 .get(position)
                 .and_then(|target| target.column(&table))
-                .filter(|column| !column.is_generated()))
+                .filter(|column| !column.is_generated() || !is_default(position)))
         },
         binder,
         resolver,
