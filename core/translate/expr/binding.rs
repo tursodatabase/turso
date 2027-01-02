@@ -353,7 +353,7 @@ impl SubqueryOuterReads {
 }
 
 impl<'a> BindScope<'a> {
-    /// The query of the clause, and each query around it.
+    /// Returns the query of the clause, and then each query around it.
     pub(in crate::translate) fn queries(&self) -> impl Iterator<Item = &QueryBindContext> {
         std::iter::successors(Some(self), |clause| clause.parent).filter_map(|clause| clause.query)
     }
@@ -371,9 +371,8 @@ impl<'a> BindScope<'a> {
         }
     }
 
-    /// The scope that the subqueries, views and CTEs in the FROM clause of a
-    /// query are bound in, when this is the scope of the query. As in SQLite,
-    /// it is the clause that encloses the query.
+    /// Returns the scope in which the subqueries, views and CTEs in the FROM
+    /// clause of this query are bound: the scope around the query, as in SQLite.
     pub(in crate::translate) fn for_from_clause(&self) -> BindScope<'a> {
         BindScope {
             ctes: self.ctes,
@@ -2545,7 +2544,7 @@ fn bind_typed_aggregate(
         star,
         distinct,
         args: args.into_iter().map(|arg| *arg).collect(),
-        // Each key of WITHIN GROUP is an argument, so equal keys stay.
+        // Each key of WITHIN GROUP is an argument, so keep a repeated key.
         order_by: if is_within_group {
             sort_keys_as_stored(within_group)
         } else {
@@ -2588,8 +2587,8 @@ fn bind_typed_aggregate(
     Ok(())
 }
 
-/// Writes the default direction in each sort key of a typed aggregate, as PostgreSQL's
-/// addTargetToSortList. So `ORDER BY a` and `ORDER BY a ASC` give equal nodes.
+/// Writes ASC in each sort key of an aggregate that has no direction, as PostgreSQL's
+/// addTargetToSortList. So `ORDER BY a` and `ORDER BY a ASC` are equal.
 fn sort_keys_as_stored(mut keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColumn> {
     for key in &mut keys {
         key.order.get_or_insert(ast::SortOrder::Asc);

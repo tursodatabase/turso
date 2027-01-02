@@ -1,5 +1,5 @@
-//! The type of a parameter that a statement uses in two clauses, compared with PostgreSQL 18.
-//! `parameter_types/generate.py` makes the statements and writes PostgreSQL's results.
+//! Checks the type of a parameter that a statement uses in two clauses. The expected results are
+//! from PostgreSQL 18: `parameter_types/generate.py` writes the statements and the results.
 
 use std::num::NonZero;
 
@@ -34,7 +34,7 @@ fn a_parameter_gets_the_type_that_postgres_gives_it() {
     );
 }
 
-/// The second and third field of a line of `pg18.tsv`.
+/// Returns the second and third field of a line of `pg18.tsv`.
 fn prepare_and_execute(conn: &Connection, sql: &str) -> String {
     let mut statement = match conn.prepare(sql) {
         Ok(statement) => statement,

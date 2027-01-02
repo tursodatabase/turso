@@ -595,8 +595,8 @@ pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
     kinds_can_match(expr1, expr2) && exprs_match(expr1, expr2, true, None)
 }
 
-/// Keeps the first of equal `keys`, as PostgreSQL does for the keys of ORDER BY, GROUP BY and
-/// DISTINCT ON.
+/// Removes repeated keys from `keys`. The first one stays, as in PostgreSQL's ORDER BY, GROUP BY
+/// and DISTINCT ON.
 pub(crate) fn without_repeated_keys<K>(
     keys: impl IntoIterator<Item = K>,
     is_same_key: impl Fn(&K, &K) -> bool,
@@ -932,16 +932,16 @@ fn exprs_match(
     }
 }
 
-/// Whether two nodes of one subquery read the same value of it.
+/// Whether two nodes of the same subquery read the same value.
 ///
-/// Planning gives the registers, the cursor and the other fields that this function ignores to the
-/// copies of the node that it walks. A copy that it does not walk, such as the call in an
-/// AggregateOfEnclosingQuery, still reads the same value.
+/// The ignored fields, such as registers and cursors, are set during planning. Planning does not
+/// set them in every copy of a node, for example in the call of an AggregateOfEnclosingQuery. So
+/// they can differ in two nodes that read the same value.
 fn reads_same_result(type1: &SubqueryType, type2: &SubqueryType) -> bool {
     match (type1, type2) {
         (SubqueryType::Exists { result_reg: _ }, SubqueryType::Exists { result_reg: _ })
         | (SubqueryType::Array { result_reg: _ }, SubqueryType::Array { result_reg: _ }) => true,
-        // `(a, b) = (SELECT x, y ..)` reads x and y with two nodes of one subquery.
+        // `(a, b) = (SELECT x, y ..)` has one node for x and one for y.
         (
             SubqueryType::RowValue {
                 column: column1,
@@ -956,7 +956,7 @@ fn reads_same_result(type1: &SubqueryType, type2: &SubqueryType) -> bool {
                 row_count_reg: _,
             },
         ) => column1 == column2,
-        // `a < ANY (SELECT x ..)` and `a > ANY (SELECT x ..)` differ only in their tests.
+        // `a < ANY (SELECT x ..)` and `a > ANY (SELECT x ..)` differ only in `tests`.
         (
             SubqueryType::In {
                 tests: tests1,

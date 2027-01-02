@@ -1,6 +1,6 @@
 @database :memory:
 
-# A grouped query can read only the columns of GROUP BY outside its aggregates.
+# Outside an aggregate, a grouped query can read only the columns in GROUP BY.
 
 setup t_and_u {
     CREATE TABLE t (a int PRIMARY KEY, b text);
@@ -30,7 +30,7 @@ expect {
     r|4
 }
 
-# A group has one row of t, because it has one value of its primary key.
+# GROUP BY has the primary key of t, so the query can read all columns of t.
 @setup t_and_u
 test column-of-a-table-whose-primary-key-is-grouped {
     SELECT a, b FROM t GROUP BY a ORDER BY 1;
@@ -44,8 +44,7 @@ expect {
     z|1
 }
 
-# The subquery in the select list equals the one in GROUP BY, also when one writes `u.a` and the
-# other `a`.
+# The subquery in the select list equals the one in GROUP BY. `u.a` and `a` are the same column.
 @setup t_and_u
 test same-subquery-in-group-by {
     SELECT (SELECT u.a FROM u WHERE u.a = v.a LIMIT 1), count(*) FROM u v GROUP BY (SELECT a FROM u WHERE a = v.a LIMIT 1) ORDER BY 1;
@@ -69,7 +68,7 @@ expect {
     4|2
 }
 
-# PostgreSQL compares the columns that a star selects.
+# PostgreSQL expands `*` before it compares two subqueries.
 @setup t_and_u
 test same-subquery-in-group-by-with-a-star {
     SELECT EXISTS (SELECT * FROM u x WHERE x.a = v.a) FROM u v GROUP BY EXISTS (SELECT x.a, x.b FROM u x WHERE x.a = v.a) ORDER BY 1;
@@ -83,7 +82,7 @@ expect {
     2
 }
 
-# PostgreSQL drops the second of two equal keys of a clause, also when the directions differ.
+# PostgreSQL drops a repeated key, even with another direction.
 @setup t_and_u
 test same-subquery-in-group-by-with-a-repeated-key {
     SELECT (SELECT count(*) FROM u x WHERE x.a = v.a GROUP BY x.a, x.a) FROM u v GROUP BY (SELECT count(*) FROM u x WHERE x.a = v.a GROUP BY x.a) ORDER BY 1;
@@ -413,7 +412,7 @@ expect error {
     subquery uses ungrouped column "v\.a" from outer query
 }
 
-# The plan of a subquery does not keep a window that no call uses, so the check does not see it.
+# tursopg drops a window that no call uses, so it does not check that window.
 @compat-gap "syntax:window-clause"
 @setup t_and_u
 test error-ungrouped-column-in-a-window-of-a-subquery-that-no-call-uses {
@@ -427,7 +426,7 @@ expect @tursopg {
     1|3
 }
 
-# The plan of a subquery does not keep a WITH query that nothing reads.
+# tursopg drops a CTE that no query uses, so it does not check that CTE.
 @compat-gap "syntax:with"
 @setup t_and_u
 test error-ungrouped-column-in-a-with-query-that-nothing-reads {
@@ -470,8 +469,8 @@ expect @tursopg error {
     a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
 }
 
-# The plan does not keep how a join without a condition is written. The two subqueries give the same
-# value.
+# PostgreSQL refuses this, because CROSS JOIN and a comma are written differently. tursopg does not
+# keep which one is written. The two subqueries give the same value.
 @compat-gap "syntax:cross-join"
 @setup t_and_u
 test error-ungrouped-column-cross-join-is-a-comma-in-group-by {
@@ -513,7 +512,7 @@ expect error {
     column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
 }
 
-# Binding drops the operand that does not run before the check sees it.
+# tursopg drops the operand that never runs before it looks for ungrouped columns.
 @compat-gap "syntax:constant-folding"
 @setup t_and_u
 test error-ungrouped-column-in-an-operand-that-does-not-run {
@@ -527,7 +526,7 @@ expect @tursopg {
     f|3
 }
 
-# Binding replaces the call with the body of the function before the check sees its argument.
+# tursopg inlines the SQL function before it looks for ungrouped columns.
 @compat-gap "syntax:create-function"
 @setup t_and_u
 test error-ungrouped-column-in-an-argument-that-the-function-does-not-read {
@@ -542,7 +541,7 @@ expect @tursopg {
     7|3
 }
 
-# PostgreSQL compares DISTINCT with ORDER BY before it looks for ungrouped columns.
+# PostgreSQL checks DISTINCT against ORDER BY before it looks for ungrouped columns.
 @setup t_and_u
 test error-order-by-of-distinct-comes-before-the-ungrouped-column {
     SELECT DISTINCT v.a FROM u v GROUP BY v.a ORDER BY v.b;

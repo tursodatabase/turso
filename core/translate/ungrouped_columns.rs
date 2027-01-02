@@ -1,6 +1,6 @@
-//! Finds a column that a grouped query reads outside its aggregates and that GROUP BY does not
-//! have, as PostgreSQL's check_ungrouped_columns (parse_agg.c). Such a column has no single value
-//! in a group. Example: `b` in `SELECT a, b, count(*) FROM t GROUP BY a`.
+//! Finds an ungrouped column: a column that a grouped query reads outside an aggregate, and that is
+//! not in GROUP BY. Example: `b` in `SELECT a, b, count(*) FROM t GROUP BY a`. Same job as
+//! PostgreSQL's check_ungrouped_columns (parse_agg.c).
 
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{UngroupedColumn, UngroupedColumnPlace as Place};
@@ -13,18 +13,18 @@ use crate::translate::typing::aggregate_at_level_zero;
 use crate::util::exprs_are_equivalent_as_written;
 use crate::Result;
 
-/// The parts of a bound query that decide which columns it can read after grouping.
+/// The parts of a grouped query that are needed to find an ungrouped column.
 pub(super) struct GroupedQuery<'a> {
     pub(super) tables: &'a TableReferences,
     pub(super) subqueries: BoundSubqueries<'a>,
-    /// The aggregates that the query computes, also those that a subquery calls.
+    /// The aggregates that the query computes. Some of their calls can be in a subquery.
     pub(super) aggregates: &'a [Aggregate],
     /// The expressions of GROUP BY.
     pub(super) group_exprs: &'a [Box<Expr>],
 }
 
 impl GroupedQuery<'_> {
-    /// Returns the first ungrouped column that `exprs` read. `exprs` are computed after grouping.
+    /// Returns the first ungrouped column in `exprs`, which the query computes after grouping.
     pub(super) fn find_ungrouped_column<'e>(
         &self,
         exprs: impl IntoIterator<Item = &'e Expr>,
@@ -34,14 +34,15 @@ impl GroupedQuery<'_> {
             .find_map(|expr| self.find_in_expr(expr, Place::Clause))
     }
 
-    /// `place` is where the grouped query has `expr`.
+    /// `place` says where the grouped query reads `expr`.
     fn find_in_expr(&self, expr: &Expr, place: Place) -> Option<UngroupedColumn> {
         let mut found = None;
         walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
             if found.is_some() {
                 return Ok(WalkControl::SkipChildren);
             }
-            // As in PostgreSQL, in a subquery only a column can match GROUP BY.
+            // As in PostgreSQL, only a column matches GROUP BY inside a subquery. Example: with
+            // `GROUP BY a + 1`, `(SELECT t.a + 1)` is an error.
             if place != Place::Subquery && self.is_grouped(node) {
                 return Ok(WalkControl::SkipChildren);
             }
@@ -51,7 +52,8 @@ impl GroupedQuery<'_> {
                 } = &**typed
                 {
                     if self.computes_aggregate(node) {
-                        // The direct arguments are computed one time for the group.
+                        // The direct arguments of an ordered-set aggregate are computed once for
+                        // each group, so they cannot read an ungrouped column.
                         if *within_group {
                             let place = match place {
                                 Place::Clause => Place::DirectArgument,
@@ -104,18 +106,18 @@ impl GroupedQuery<'_> {
         }
     }
 
-    /// Lists all fields of the query, so a new clause does not compile until someone decides here
-    /// whether it can read a column.
+    /// Lists all fields of the plan, without `..`. So if you add a field, this does not compile
+    /// until you decide whether it can read a column.
     fn find_in_select(&self, select: &SelectPlan) -> Option<UngroupedColumn> {
         let SelectPlan {
             table_references,
             join_order: _,
-            // [SelectPlan::written_result_columns] has them.
+            // Checked below, through [SelectPlan::written_result_columns].
             result_columns: _,
             where_clause,
             group_by,
             order_by,
-            // The aggregates and the window calls are in the clauses that call them.
+            // The clauses that call the aggregates and window functions are checked.
             aggregates: _,
             limit,
             offset,
@@ -125,7 +127,7 @@ impl GroupedQuery<'_> {
             values,
             window: _,
             constant_frame_offsets: _,
-            // The clauses read them.
+            // Checked where an expression reads them.
             non_from_clause_subqueries: _,
             input_cardinality_hint: _,
             estimated_output_rows: _,
@@ -138,16 +140,16 @@ impl GroupedQuery<'_> {
             let BoundSelectClauses {
                 sequence: _,
                 remaining_query_depth: _,
-                // [SelectPlan::distinct_on] has the keys.
+                // Checked below, through [SelectPlan::distinct_on].
                 distinctness: _,
                 order_by_errors: _,
                 order_by_codegen_error: _,
-                // FIXME(pg-window): this has only the windows that a call uses. PostgreSQL's
-                // Query keeps the whole WINDOW clause, and its check reads all of it.
+                // FIXME(pg-window): `windows` has only the windows that a call uses. PostgreSQL's
+                // Query keeps the whole WINDOW clause, and PostgreSQL checks all of it.
                 windows,
                 columns_never_evaluated: _,
                 exists_query: _,
-                // [SelectPlan::written_result_columns] has them.
+                // Checked below, through [SelectPlan::written_result_columns].
                 unevaluated_columns: _,
             } = clauses;
             windows
@@ -193,8 +195,8 @@ impl GroupedQuery<'_> {
             })
     }
 
-    /// Returns the column that `node` reads from `table` when it is an ungrouped column of the
-    /// grouped query.
+    /// If `node` is an ungrouped column of the grouped query, returns it. `table` is the table that
+    /// `node` reads.
     fn check_column(
         &self,
         node: &Expr,
@@ -236,7 +238,7 @@ impl GroupedQuery<'_> {
             .any(|group| exprs_with_subqueries_match(group, expr, &self.subqueries))
     }
 
-    /// Whether the grouped query computes the aggregate `call`, and not a subquery that has it.
+    /// Whether the grouped query computes the aggregate `call`. If not, a subquery computes it.
     fn computes_aggregate(&self, call: &Expr) -> bool {
         let call = aggregate_at_level_zero(call);
         self.aggregates.iter().any(|own| {
@@ -244,9 +246,9 @@ impl GroupedQuery<'_> {
         })
     }
 
-    /// Whether GROUP BY has each primary key column of `table`, so that a group has one row of it.
-    /// Example: `SELECT id, name FROM t GROUP BY id`. Same rule as PostgreSQL's
-    /// check_functional_grouping.
+    /// Whether the whole primary key of `table` is in GROUP BY. Then each group has one row of
+    /// `table`, so the query can read all its columns. Example: `SELECT id, name FROM t GROUP BY
+    /// id`. Same rule as PostgreSQL's check_functional_grouping.
     fn groups_by_primary_key(&self, table: &JoinedTable) -> bool {
         let key: Vec<usize> = match &table.table {
             Table::BTree(btree) => btree

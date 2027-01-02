@@ -667,7 +667,8 @@ expect error {
     window "w" does not exist
 }
 
-# Only a window makes this an aggregate query, and ORDER BY is read before the window.
+# An aggregate that is only in a window makes this an aggregate query, but ORDER BY is bound
+# before the window.
 @setup late_windows
 test aggregate-in-order-by-with-an-aggregate-only-in-a-window {
     SELECT rank() OVER (ORDER BY sum(a)) FROM lw ORDER BY max(a);

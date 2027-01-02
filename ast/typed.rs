@@ -501,9 +501,8 @@ pub enum Typed {
         parameter: Parameter,
         ty: DialectType,
         collation: CollationId,
-        /// The number that the typer gave this use of a parameter that has no type yet. None when
-        /// the parameter has a type. A stored expression does not have it, because each parameter
-        /// in it has a type.
+        /// Identifies this use of the parameter while the parameter has no type. None when it has a
+        /// type, which is always so in a stored expression.
         #[cfg_attr(feature = "serde", serde(skip))]
         untyped_use: Option<NonZeroU32>,
     },

@@ -616,8 +616,7 @@ pub(super) fn plan_bound_query(
 /// [crate::translate::window::plan_windows]), so it is planned before the
 /// query that reads it.
 ///
-/// In a statement of a trigger, a virtual table whose module is not innocuous is an error, as in
-/// SQLite.
+/// In a trigger, a virtual table whose module is not innocuous is an error, as in SQLite.
 pub(super) fn plan_from_clause_subqueries(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -1004,12 +1003,14 @@ pub(super) fn bind_subqueries_from_values(
     Ok(())
 }
 
-/// Binds one row of a VALUES clause. When an INSERT stores the row, converts each value to the type
-/// of its column.
+/// Binds one row of a VALUES list. If the row is for an INSERT, also converts each value to the
+/// type of its column.
 ///
-/// PostgreSQL types a whole row, converts it, and then types the next row. Examples:
-/// `VALUES ($1, $1)` into int and text columns fails, and `VALUES ($1, 'x'), (2, concat($1, 'y'))`
-/// works.
+/// PostgreSQL finds the types of all values in a row, then converts the row, then reads the next
+/// row. Examples for an integer and a text column:
+///
+/// VALUES ($1, $1)                       -- error: $1 cannot be an integer and text
+/// VALUES ($1, 'x'), (2, concat($1, 'y')) -- works: $1 is an integer after the first row
 pub(super) fn bind_values_row(
     row: &mut [Box<ast::Expr>],
     table_references: &mut TableReferences,
@@ -3003,9 +3004,9 @@ fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
                         .find_joined_table_by_internal_id(*table)
                         .is_some() =>
                 {
-                    // Example: `SELECT (SELECT 1 WINDOW w AS (ORDER BY percentile_cont(v.a)
-                    // WITHIN GROUP (ORDER BY v.a))) FROM u v`. The check of ungrouped columns does
-                    // not read a window that no call uses.
+                    // The check of ungrouped columns does not see a window that no call uses.
+                    // Example: `SELECT (SELECT 1 WINDOW w AS (ORDER BY percentile_cont(v.a) WITHIN
+                    // GROUP (ORDER BY v.a))) FROM u v`.
                     if plan.group_by.is_none() {
                         return Err(crate::LimboError::NotSupported(
                             "a direct argument of an ordered-set aggregate that reads a column \
@@ -3013,8 +3014,8 @@ fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
                                 .to_string(),
                         ));
                     }
-                    // PostgreSQL accepts a column that depends on a grouped primary key. Each row
-                    // of the group has the same value.
+                    // The query groups by the primary key of the table, so the column has the same
+                    // value in each row of the group.
                     saved.push(e.clone());
                     Ok(WalkControl::SkipChildren)
                 }

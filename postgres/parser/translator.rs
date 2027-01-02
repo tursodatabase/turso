@@ -2549,7 +2549,7 @@ impl PostgreSQLTranslator {
                 (ast::InsertBody::Select(select, upsert), filtered_columns)
             }
         } else {
-            // INSERT from a query. VALUES with its own WITH clause is one too.
+            // INSERT INTO t SELECT .., or INSERT INTO t WITH .. VALUES ..
             let select = self.translate_select(select_stmt)?;
             (ast::InsertBody::Select(select, upsert), columns)
         };

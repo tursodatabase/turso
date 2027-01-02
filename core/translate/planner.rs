@@ -700,13 +700,13 @@ pub(super) fn parse_where(
     Ok(())
 }
 
-/// Binds the names of the ON terms in `where_terms`. They can name the tables
+/// Binds the names of the ON terms in `where_terms`. They can read the tables
 /// of `table_references` that `scope` does not hide, and the
 /// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
 /// is the scope of the SELECT core without its aliases.
 ///
-/// Like SQLite, a term of an outer join, or of any join in a FROM clause that
-/// has a RIGHT or FULL join, cannot name a table to the right of its join.
+/// Like SQLite, a term of an outer join cannot read a table to the right of its
+/// join. If FROM has a RIGHT or FULL join, this is true for a term of each join.
 pub(super) fn bind_join_conditions(
     where_terms: &mut [WhereTerm],
     table_references: &mut TableReferences,
@@ -733,8 +733,8 @@ pub(super) fn bind_join_conditions(
             .skip(1)
             .map(|table| table.internal_id)
             .collect();
-        // LATERAL is not SQLite syntax. Like PostgreSQL, an ON term cannot
-        // read a LATERAL subquery to its right.
+        // As in PostgreSQL, an ON term cannot read a LATERAL subquery to its right.
+        // SQLite has no LATERAL.
         let lateral_tables_to_the_right = table_references
             .joined_tables()
             .iter()

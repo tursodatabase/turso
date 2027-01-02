@@ -6,25 +6,26 @@ use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
-/// A column that a grouped query reads outside its aggregates and that GROUP BY does not have.
+/// A column that a grouped query reads outside an aggregate, and that is not in GROUP BY.
+/// Example: `b` in `SELECT b, count(*) FROM t GROUP BY a`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UngroupedColumn {
-    /// The name that the query gives the table.
+    /// The table, by its name or alias in the query.
     pub table: String,
     /// `*` for the whole row.
     pub column: String,
     pub place: UngroupedColumnPlace,
 }
 
-/// Where a grouped query reads an [UngroupedColumn].
+/// Where the grouped query reads the [UngroupedColumn].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UngroupedColumnPlace {
-    /// In a clause of the grouped query. Example: `b` in `SELECT b, count(*) FROM t`.
+    /// In the query itself. Example: `b` in `SELECT b, count(*) FROM t`.
     Clause,
     /// In a direct argument of an ordered-set aggregate. Example: `b` in
     /// `percentile_cont(b) WITHIN GROUP (ORDER BY a)`.
     DirectArgument,
-    /// In a subquery of the grouped query, also in a direct argument.
+    /// In a subquery. Example: `b` in `SELECT (SELECT t.b), count(*) FROM t`.
     Subquery,
 }
 
@@ -88,11 +89,11 @@ pub trait DialectChecks {
         check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()>;
 
-    /// Checks a query that groups its rows. `find` finds a column that has no single value in a
-    /// group. A dialect that accepts such a column does not call it.
+    /// Checks a grouped query for an ungrouped column. Example: `SELECT a, b FROM t GROUP BY a`.
+    /// - PostgreSQL: an error (42803).
+    /// - SQLite: takes `b` from any row of the group.
     ///
-    /// Example: `SELECT a, b FROM t GROUP BY a`. SQLite takes `b` from any row of the group.
-    /// PostgreSQL refuses it (42803).
+    /// `find` returns the first ungrouped column. A dialect that accepts them does not call it.
     fn check_ungrouped_columns(
         &self,
         find: &dyn Fn() -> Result<Option<UngroupedColumn>>,
@@ -202,11 +203,11 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Checks the column list of the CTE `cte`, which has `names` names for the `columns` columns
-    /// of its query.
+    /// Checks a CTE that has `names` column names for the `columns` columns of its query.
     ///
-    /// Example: `WITH c(x) AS (SELECT 1, 2) SELECT * FROM c`. In PostgreSQL the other columns keep
-    /// their names, and only too many names are an error (42P10). SQLite refuses each difference.
+    /// Example: `WITH c(x) AS (SELECT 1, 2) SELECT * FROM c`. - PostgreSQL: the second column keeps
+    /// its own name. Only too many names are an error (42P10).
+    /// - SQLite: an error, because the numbers differ.
     fn check_cte_column_names(&self, cte: &str, names: usize, columns: usize) -> Result<()>;
 
     /// Checks an INSERT without a column list that has fewer values than the table has
