@@ -36,6 +36,19 @@ expect {
     {"a":"abcd"}
 }
 
+test jsonb_double_quote_in_a_single_quoted_string {
+    SELECT hex(jsonb('''a"b''')), hex(jsonb('''"\n"''')), hex(jsonb('''\n"''')), hex(jsonb('''a\"b''')),
+           hex(jsonb('''ab''')), hex(jsonb('{''k"'':1}'));
+    SELECT json_error_position(jsonb('''a"b''')), json_valid(jsonb('''a"b'''), 8);
+    SELECT json('''"\n"'''), json('''é"b'''), json('{''k"\t'':1}'), json('''"\n"''') ->> '$';
+}
+expect {
+    39612262|49225C6E22|395C6E22|48615C2262|276162|5C296B221331
+    0|1
+    "\"\n\""|"é\"b"|{"k\"\t":1}|"
+    "
+}
+
 test json5-hexadecimal-1 {
     SELECT json('{a: 0x0}')
 }
@@ -1483,6 +1496,154 @@ expect {
     6|4|2|6|2|3|6|6|4|2
 }
 
+test json_error_position_unclosed_comment {
+    SELECT json_error_position('1 /*'),
+           json_error_position('/* c'),
+           json_error_position('/*/ 1'),
+           json_error_position('[/* c ]'),
+           json_error_position('{/* c }'),
+           json_error_position('1 /**/');
+}
+expect {
+    1|1|1|2|2|0
+}
+
+test json_rejects_unclosed_comment {
+    SELECT json('[1] /*');
+}
+expect error {
+    malformed JSON
+}
+
+test jsonb_infinity_is_a_float_element {
+    SELECT hex(jsonb('Infinity')), hex(jsonb('+Infinity')), hex(jsonb('[-Infinity]'));
+}
+expect {
+    553965393939|553965393939|7B652D3965393939
+}
+
+test jsonb_number_with_a_plus_sign {
+    SELECT hex(jsonb('+1')), hex(jsonb('[+12,{"a":+0}]')), hex(jsonb('+1e5')), hex(jsonb('+1.5')),
+           hex(jsonb('+.5')), hex(jsonb('+5.')), hex(jsonb('+0x1F'));
+    SELECT json_valid(jsonb('+1'), 8), json_error_position(jsonb('[+1]')),
+           json_valid('+1'), json_valid('+1', 2), json('[+1,+1e5,+1.5,+.5]');
+}
+expect {
+    1331|8B2331324C17611330|35316535|35312E35|262E35|26352E|4430783146
+    1|0|0|1|[1,1e5,1.5,0.5]
+}
+
+test json_error_position_names {
+    SELECT json_error_position('inf'),
+           json_error_position('[INF,-inf,+Infinity]'),
+           json_error_position('[QNaN,sNaN,nan]'),
+           json_error_position('[infx]'),
+           json_error_position('[nullx]'),
+           json_error_position('[true1]'),
+           json_error_position('[NaN0]'),
+           json_error_position('[1,-ix]');
+}
+expect {
+    0|0|0|2|2|2|2|4
+}
+
+test json_error_position_name_as_unquoted_key {
+    SELECT json_error_position('{true:1}'),
+           json_error_position('{ null:1}'),
+           json_error_position('{"a":1, inf:1}'),
+           json_error_position('{nan:1}'),
+           json_error_position('{truex:1,nulls:2,info:3,NaN0:4}');
+}
+expect {
+    2|2|8|2|0
+}
+
+test jsonb_short_infinity_and_nan_names {
+    SELECT hex(jsonb('inf')), hex(jsonb('-inf')), hex(jsonb('[QNaN,SNaN]')), json_valid('inf'), json_valid('inf', 2);
+}
+expect {
+    553965393939|652D3965393939|2B0000|0|1
+}
+
+test json_error_position_leading_zero {
+    SELECT json_error_position('01'),
+           json_error_position('-01'),
+           json_error_position('[1,+00]');
+}
+expect {
+    2|2|5
+}
+
+test json_error_position_missing_separator_after_comment {
+    SELECT json_error_position('[1 /* c */ 2]'),
+           json_error_position('[1 /* c */'),
+           json_error_position('\{"a":1 /* c */ x'),
+           json_error_position('\{"a":1' || char(160)),
+           json_error_position('{"a" /* c */ 1}'),
+           json_error_position('\{"a" /* c */'),
+           json_error_position('{"a" /* c */ x}');
+}
+expect {
+    4|4|8|7|6|6|14
+}
+
+test json_error_position_blob_counts_characters {
+    SELECT json_error_position(CAST('["é",x]' AS BLOB)),
+           json_error_position(x'5B228080222C785D'),
+           json_error_position(x'5B22FF222C785D'),
+           json_error_position(CAST('["é"]' AS BLOB));
+}
+expect {
+    6|5|6|0
+}
+
+test json_text_nesting_limit {
+    WITH t(n) AS (VALUES (500), (501), (1000), (1001), (1002)),
+         j(n, x) AS (SELECT n, replace(printf('%*s', n, ''), ' ', '[') || replace(printf('%*s', n, ''), ' ', ']') FROM t)
+    SELECT n, json_error_position(x), json_valid(x), json_error_position(CAST(x AS BLOB)) FROM j;
+    SELECT json_error_position(replace(printf('%1001s', ''), ' ', '[ '));
+}
+expect {
+    500|0|1|0
+    501|0|1|0
+    1000|0|1|0
+    1001|1001|0|1001
+    1002|1001|0|1001
+    2001
+}
+
+test json_error_position_text_after_top_level_value {
+    SELECT json_error_position('1 2'),
+           json_error_position('"a""a"'),
+           json_error_position('null x'),
+           json_error_position(' [1] x'),
+           json_error_position('{"a":1}\}'),
+           json_error_position('1 /* c */ 2'),
+           json_error_position('1 /*');
+}
+expect {
+    1|1|1|1|1|1|1
+}
+
+# SQLite reports the last offset that its parser stored in the top-level value.
+test json_error_position_text_after_top_level_value_with_stored_offset {
+    SELECT json_error_position('{} {}'),
+           json_error_position('[1,]x'),
+           json_error_position('{"a":1,}x'),
+           json_error_position('{"é":[],"b":1} x'),
+           json_error_position('{a:1,bc:2} x'),
+           json_error_position('{"a"/**/:1} x'),
+           json_error_position('{"a":1 /**/ ,"b":2} x'),
+           json_error_position('{"a":1 /**/ } x'),
+           json_error_position('[1 /**/ ,2] x'),
+           json_error_position('[1' || char(160) || '] x'),
+           json_error_position('[/**/1, /**/2 ] x'),
+           json_error_position(replace(printf('%600s', ''), ' ', '[') || replace(printf('%600s', ''), ' ', ']') || ' x');
+}
+expect {
+    2|4|8|7|6|9|13|13|9|4|1|601
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),
@@ -1499,6 +1660,17 @@ test json_error_position_missing_or_non_string_object_key {
 }
 expect {
     3|3|9|9|3|3|4|10|10|2|2|8
+}
+
+test json_error_position_del_character_in_unquoted_key {
+    SELECT json_error_position('{' || char(127) || ':1}'),
+           json_error_position('{a' || char(127) || ':1}'),
+           json_error_position('{ ' || char(127) || '}'),
+           json_error_position('{' || char(128) || ':1}'),
+           json_valid('{' || char(127) || ':1}', 2);
+}
+expect {
+    2|3|3|0|0
 }
 
 test json_array_elements_need_a_comma {

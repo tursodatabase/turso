@@ -14,7 +14,6 @@ const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
 const SIZE_MARKER_32BIT: u8 = 14;
 const MAX_JSON_DEPTH: usize = 1000;
-const INFINITY_CHAR_COUNT: u8 = 5;
 /// The bytes that the parser reserves after the input length. Each container
 /// reserves the rest of the input and 3 bytes (see [Jsonb::start_container]).
 /// With this space, that reservation does not allocate for most documents. For
@@ -1784,59 +1783,26 @@ impl Jsonb {
         &mut self,
         input: &[u8],
         value_start: usize,
-        mut pos: usize,
+        pos: usize,
         depth: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
-        }
-
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", value_start));
         }
 
         match input[pos] {
-            b'{' => {
-                pos += 1; // consume '{'
-                pos = self.deserialize_obj(input, pos, depth + 1, info)?;
-            }
-            b'[' => {
-                pos += 1; // consume '['
-                pos = self.deserialize_array(input, pos, depth + 1, info)?;
-            }
-            b't' => {
-                pos = self.deserialize_true(input, pos)?;
-            }
-            b'f' => {
-                pos = self.deserialize_false(input, pos)?;
-            }
-            b'n' | b'N' => {
-                pos = self.deserialize_null_or_nan(input, pos, info)?;
-            }
-            b'"' => {
-                pos = self.deserialize_double_quoted(input, pos, info)?;
-            }
-            b'\'' => {
-                pos = self.deserialize_string(input, pos, info)?;
-            }
-            c if c.is_ascii_digit()
-                || c == b'-'
-                || c == b'+'
-                || c == b'.'
-                || c.eq_ignore_ascii_case(&b'i') =>
-            {
-                pos = self.deserialize_number(input, pos, info)?;
-            }
+            b'{' => self.deserialize_obj(input, pos + 1, depth + 1, info),
+            b'[' => self.deserialize_array(input, pos + 1, depth + 1, info),
+            b'"' => self.deserialize_double_quoted(input, pos, info),
+            b'\'' => self.deserialize_string(input, pos, info),
+            b'0'..=b'9' | b'-' | b'+' | b'.' => self.deserialize_number(input, pos, info),
+            b'a'..=b'z' | b'A'..=b'Z' => self.deserialize_literal(input, pos, info),
             b'}' | b']' | b',' | b':' if depth > 0 => {
-                return Err(parse_error("Missing value", value_start));
+                Err(parse_error("Missing value", value_start))
             }
-            _ => {
-                return Err(parse_error("Unexpected character", pos));
-            }
+            _ => Err(parse_error("Unexpected character", pos)),
         }
-
-        Ok(pos)
     }
 
     fn deserialize_obj(
@@ -1847,7 +1813,7 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
+            return Err(parse_error("Too deep", pos - 1));
         }
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", pos));
@@ -1866,6 +1832,7 @@ impl Jsonb {
             }
             let c = input[pos];
             if c == b'}' {
+                info.last_stored_offset = pos;
                 if !first {
                     info.has_json5 = true;
                 }
@@ -1873,37 +1840,40 @@ impl Jsonb {
             }
             if c == b'"' {
                 pos = self.deserialize_double_quoted(input, pos, info)?;
-            } else if c == b'\'' || c == b'\\' || is_json5_id_char(c, true) {
+            } else if c == b'\'' {
+                pos = self.deserialize_string(input, pos, info)?;
+            } else if (c == b'\\' || is_json5_id_char(c, true))
+                // A name such as `true` is a value, not an unquoted key.
+                && literal_at(&input[pos..]).is_none()
+            {
+                info.last_stored_offset = pos;
                 pos = self.deserialize_string(input, pos, info)?;
             } else if matches!(c, b']' | b',' | b':') {
                 return Err(parse_error("Missing object key", pos));
             } else {
-                self.deserialize_value(input, key_start, pos, depth + 1, info)?;
-                return Err(parse_error("Object key must be a string", key_start));
+                let msg = "Object key must be a string";
+                return Err(self.unexpected_value_error(input, key_start, pos, depth, info, msg));
             }
 
-            pos = skip_whitespace_tracking(input, pos, info);
+            let key_end;
+            (key_end, pos) = skip_whitespace_before_separator(input, pos, info);
             if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, pos, pos, depth + 1, info)?;
-                return Err(parse_error("Expected : after object key", pos));
+                let msg = "Expected : after object key";
+                return Err(self.unexpected_value_error(input, key_end, pos, depth, info, msg));
             }
             pos += 1; // consume ':'
 
             let value_start = pos;
             pos = skip_whitespace_tracking(input, pos, info);
-            pos = self.deserialize_value(input, value_start, pos, depth + 1, info)?;
+            pos = self.deserialize_value(input, value_start, pos, depth, info)?;
             first = false;
 
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b'}' => break,
-                _ => {
-                    return Err(parse_error("Should be , or }", pos));
-                }
+            let value_end;
+            (value_end, pos) = skip_whitespace_before_separator(input, pos, info);
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b'}') => break,
+                _ => return Err(parse_error("Should be , or }", value_end)),
             }
         }
 
@@ -1911,6 +1881,26 @@ impl Jsonb {
         self.finish_container(header_pos, ElementType::OBJECT)
             .map_err(|_| parse_error("Failed to write header", pos))?;
         Ok(pos)
+    }
+
+    /// Returns the error for a value at `pos` where an object needs a key or a
+    /// `:`. If the value is malformed, this is the error in the value, as in
+    /// SQLite. Otherwise it is `msg` at `value_start`.
+    #[cold]
+    #[inline(never)]
+    fn unexpected_value_error(
+        &mut self,
+        input: &[u8],
+        value_start: usize,
+        pos: usize,
+        depth: usize,
+        info: &mut ParseInfo,
+        msg: &str,
+    ) -> PError {
+        match self.deserialize_value(input, value_start, pos, depth, info) {
+            Ok(_) => parse_error(msg, value_start),
+            Err(err) => err,
+        }
     }
 
     fn deserialize_array(
@@ -1921,7 +1911,7 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
+            return Err(parse_error("Too deep", pos - 1));
         }
 
         let header_pos = self
@@ -1933,24 +1923,21 @@ impl Jsonb {
             let element_start = pos;
             pos = skip_whitespace_tracking(input, pos, info);
             if pos < input.len() && input[pos] == b']' {
+                info.last_stored_offset = pos;
                 if !first {
                     info.has_json5 = true;
                 }
                 break;
             }
-            pos = self.deserialize_value(input, element_start, pos, depth + 1, info)?;
+            pos = self.deserialize_value(input, element_start, pos, depth, info)?;
             first = false;
 
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b']' => break,
-                _ => {
-                    return Err(parse_error("Should be , or ]", pos));
-                }
+            let value_end;
+            (value_end, pos) = skip_whitespace_before_separator(input, pos, info);
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b']') => break,
+                _ => return Err(parse_error("Should be , or ]", value_end)),
             }
         }
 
@@ -2066,10 +2053,11 @@ impl Jsonb {
         }
 
         // A string with no escape and no control character ends at the first
-        // quote, and its payload is the bytes before the quote.
+        // quote, and its payload is the bytes before the quote. A `"` in a
+        // single-quoted string needs another element type.
         let rest = &input[pos..];
         let len = plain_part_len(rest, quote);
-        if rest.get(len) == Some(&quote) {
+        if rest.get(len) == Some(&quote) && (quote == b'"' || !rest[..len].contains(&b'"')) {
             let end_pos = pos + len;
             let header_pos = self.data.len();
 
@@ -2088,7 +2076,7 @@ impl Jsonb {
             return Ok(end_pos + 1); // Skip past closing quote
         }
 
-        self.deserialize_string_with_escapes(input, pos, pos + len, string_start, quote, info)
+        self.deserialize_string_with_escapes(input, pos, len, string_start, quote, info)
     }
 
     /// Parses the double-quoted string at `pos`, an object key or a value,
@@ -2124,9 +2112,9 @@ impl Jsonb {
 
     /// Parses the rest of a quoted string that [Self::deserialize_string]
     /// cannot copy as it is: a string with an escape or a control character,
-    /// or an unclosed string. `start` is the offset after `quote`, `special` is
-    /// the offset of the first byte that ends the plain part of the string, and
-    /// `string_start` is the offset of the element in the document.
+    /// a single-quoted string with a `"`, or an unclosed string. `start` is the
+    /// offset after `quote`, `plain_len` is the [plain_part_len] of the input
+    /// there, and `string_start` is the offset of the element in the document.
     ///
     /// The payload of the element is the input between the quotes, because
     /// JSONB keeps the escapes as they are. Thus the function checks the
@@ -2140,14 +2128,20 @@ impl Jsonb {
         &mut self,
         input: &[u8],
         start: usize,
-        special: usize,
+        mut plain_len: usize,
         string_start: usize,
         quote: u8,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         let mut element_type = ElementType::TEXT;
-        let mut pos = special;
+        let mut pos = start;
         loop {
+            if quote == b'\'' && input[pos..pos + plain_len].contains(&b'"') {
+                // The payload keeps the `"` with no backslash, which only
+                // TEXT5 allows.
+                element_type = ElementType::TEXT5;
+            }
+            pos += plain_len;
             let Some(&c) = input.get(pos) else {
                 return Err(parse_error("Unexpected end of input", input.len()));
             };
@@ -2217,7 +2211,7 @@ impl Jsonb {
                 element_type = ElementType::TEXT5;
                 pos += 1;
             }
-            pos += plain_part_len(&input[pos..], quote);
+            plain_len = plain_part_len(&input[pos..], quote);
         }
 
         if matches!(element_type, ElementType::TEXT5) {
@@ -2301,6 +2295,15 @@ impl Jsonb {
         mut pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
+        if let [sign @ (b'-' | b'+'), unsigned @ ..] = &input[pos..] {
+            if let Some(len) = infinity_len(unsigned) {
+                info.has_json5 = true;
+                let text: &[u8] = if *sign == b'-' { b"-9e999" } else { b"9e999" };
+                self.push_infinity(text, unsigned.len() - len)?;
+                return Ok(pos + 1 + len);
+            }
+        }
+
         let num_start = self.len();
         let text_start = pos;
         let mut len = 0;
@@ -2320,7 +2323,8 @@ impl Jsonb {
         // Handle sign
         if pos < input.len() && (input[pos] == b'-' || input[pos] == b'+') {
             if input[pos] == b'+' {
-                is_json5 = true;
+                // The payload has no '+', so the element type does not depend on it.
+                info.has_json5 = true;
                 pos += 1;
             } else {
                 self.data.push(input[pos]);
@@ -2377,55 +2381,9 @@ impl Jsonb {
                 // Leading zero followed by digit is not allowed in standard JSON
                 return Err(PError::Message {
                     msg: "Leading zero is not allowed".to_string(),
-                    location: Some(pos),
+                    location: Some(text_start + 1),
                 });
             }
-        }
-
-        // Check for Infinity
-        if pos < input.len() && (input[pos] == b'I' || input[pos] == b'i') {
-            // Try to match "Infinity"
-            let infinity = b"infinity";
-            let mut i = 0;
-
-            while i < infinity.len() && pos + i < input.len() {
-                if input[pos + i].to_ascii_lowercase() != infinity[i] {
-                    return Err(PError::Message {
-                        msg: "Invalid number".to_string(),
-                        location: Some(pos),
-                    });
-                }
-                i += 1;
-            }
-
-            if i < infinity.len() {
-                return Err(PError::Message {
-                    msg: "incomplete infinity".to_string(),
-                    location: Some(pos),
-                });
-            }
-
-            pos += infinity.len();
-
-            info.has_json5 = true;
-
-            // Store Infinity as the payload text 9e999, like SQLite. A
-            // leading-plus number such as +9e999 stores the same
-            // payload; both meanings render as 9e999 and extract as an
-            // infinite REAL, so they never need to be told apart.
-            self.data.extend_from_slice(b"9e999");
-            self.write_element_header(
-                num_start,
-                ElementType::FLOAT5,
-                len + INFINITY_CHAR_COUNT as usize,
-                false,
-            )
-            .map_err(|_| PError::Message {
-                msg: "Failed to write header".to_string(),
-                location: Some(pos),
-            })?;
-
-            return Ok(pos);
         }
 
         // Regular number parsing
@@ -2535,82 +2493,42 @@ impl Jsonb {
         Ok(pos)
     }
 
-    fn deserialize_true(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let true_lit = b"true";
-        for i in 0..true_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != true_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected true".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += true_lit.len();
-        self.data.push(ElementType::TRUE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_false(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let false_lit = b"false";
-        for i in 0..false_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != false_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected false".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += false_lit.len();
-        self.data.push(ElementType::FALSE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_null_or_nan(
+    /// Parses a value that is a name, such as `true` or `Infinity`.
+    fn deserialize_literal(
         &mut self,
         input: &[u8],
-        mut pos: usize,
+        pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        // First check if we have enough bytes remaining for "nan" (minimum 3 bytes)
-        if pos + 3 > input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected end of input".to_string(),
-                location: Some(pos),
-            });
-        }
-
-        // Fast path for "null"
-        if pos + 4 <= input.len()
-            && input[pos] == b'n'
-            && input[pos + 1] == b'u'
-            && input[pos + 2] == b'l'
-            && input[pos + 3] == b'l'
-        {
-            pos += 4;
-            self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
-        }
-
-        // Fast path for "nan"
-        if pos + 3 <= input.len()
-            && (input[pos] == b'n' || input[pos] == b'N')
-            && (input[pos + 1] == b'a' || input[pos + 1] == b'A')
-            && (input[pos + 2] == b'n' || input[pos + 2] == b'N')
-        {
-            pos += 3;
+        let Some((element_type, len)) = literal_at(&input[pos..]) else {
+            return Err(parse_error("Unexpected character", pos));
+        };
+        let end = pos + len;
+        if element_type == ElementType::FLOAT {
             info.has_json5 = true;
-            self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
+            self.push_infinity(b"9e999", input.len() - end)?;
+            return Ok(end);
         }
+        if element_type == ElementType::NULL && &input[pos..end] != b"null" {
+            info.has_json5 = true;
+        }
+        self.data.push(element_type as u8);
+        Ok(end)
+    }
 
-        Err(PError::Message {
-            msg: "Expected null or nan".to_string(),
-            location: Some(pos),
-        })
+    /// Appends an infinity as the number `text`, like SQLite. `text` can be
+    /// longer than its input, so the function reserves space again for the
+    /// `remaining` input bytes, which the parser pushes with no check of the
+    /// capacity (see [Self::start_container]).
+    #[inline(never)]
+    fn push_infinity(&mut self, text: &[u8], remaining: usize) -> PResult<()> {
+        self.data
+            .try_reserve(1 + text.len() + remaining + PARSE_CAPACITY_SLACK)
+            .map_err(TryReserveError::from)?;
+        self.data
+            .push(ElementType::FLOAT as u8 | ((text.len() as u8) << 4));
+        self.data.extend_from_slice(text);
+        Ok(())
     }
 
     fn write_element_header(
@@ -2670,12 +2588,12 @@ impl Jsonb {
     }
 
     fn from_str(input: &str) -> PResult<Self> {
-        Ok(Self::from_str_tracking(input)?.0)
+        Ok(Self::from_str_tracking(input.as_bytes())?.0)
     }
 
-    pub(super) fn from_str_tracking(input: &str) -> PResult<(Self, ParseInfo)> {
+    pub(super) fn from_str_tracking(input: &[u8]) -> PResult<(Self, ParseInfo)> {
         let mut result = Self::new(input.len() + PARSE_CAPACITY_SLACK)?;
-        let info = result.parse_reserved(input.as_bytes())?;
+        let info = result.parse_reserved(input)?;
         Ok((result, info))
     }
 
@@ -2707,10 +2625,10 @@ impl Jsonb {
 
         // Check for any non-whitespace characters after the JSON value
         if pos < input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected input after json".to_string(),
-                location: Some(pos),
-            });
+            return Err(parse_error(
+                "Unexpected input after json",
+                info.last_stored_offset,
+            ));
         }
 
         Ok(info)
@@ -4858,6 +4776,46 @@ pub(super) fn unescape_string(input: &str) -> String {
 #[derive(Debug, Default)]
 pub(super) struct ParseInfo {
     pub(super) has_json5: bool,
+    /// The last offset that SQLite's parser stores in JsonParse.iErr while it
+    /// reads a valid value, or 0. SQLite reports it as the error position when
+    /// text follows the top-level value. The parser stores the offset of an
+    /// unquoted key, of the bracket that closes an empty container or follows a
+    /// trailing comma, and of a separator or bracket after a comment or JSON5
+    /// whitespace.
+    last_stored_offset: usize,
+}
+
+/// The element type and the length of the name at the start of `input`, if it
+/// is a JSON literal or one of the names that SQLite reads as NULL or as an
+/// infinity. No letter or digit can follow the name.
+#[inline(always)]
+fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
+    let (element_type, len) = match input {
+        [b't', b'r', b'u', b'e', ..] => (ElementType::TRUE, 4),
+        [b'f', b'a', b'l', b's', b'e', ..] => (ElementType::FALSE, 5),
+        [b'n', b'u', b'l', b'l', ..] => (ElementType::NULL, 4),
+        [b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => (ElementType::NULL, 3),
+        // QNaN and SNaN
+        [b'q' | b'Q' | b's' | b'S', b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => {
+            (ElementType::NULL, 4)
+        }
+        [b'i' | b'I', ..] => (ElementType::FLOAT, infinity_len(input)?),
+        _ => return None,
+    };
+    let ends = !input.get(len).is_some_and(u8::is_ascii_alphanumeric);
+    ends.then_some((element_type, len))
+}
+
+/// The length of `inf` or `infinity`, in any case, at the start of `input`.
+#[inline(always)]
+fn infinity_len(input: &[u8]) -> Option<usize> {
+    let [b'i' | b'I', b'n' | b'N', b'f' | b'F', rest @ ..] = input else {
+        return None;
+    };
+    let is_long = rest
+        .get(..5)
+        .is_some_and(|rest| rest.eq_ignore_ascii_case(b"inity"));
+    Some(if is_long { 8 } else { 3 })
 }
 
 fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
@@ -4874,7 +4832,7 @@ fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
 /// continue one, and every non-ASCII byte is accepted without decoding
 /// the character.
 fn is_json5_id_char(b: u8, first: bool) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x7f || (!first && b.is_ascii_digit())
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80 || (!first && b.is_ascii_digit())
 }
 
 /// Length of the JSON5-only whitespace sequence at the start of
@@ -4895,6 +4853,30 @@ fn json5_whitespace_len(input: &[u8]) -> usize {
         [0xef, 0xbb, 0xbf, ..] => 3,
         _ => 0,
     }
+}
+
+/// Skips the whitespace between a key or value and the `:`, `,` or bracket
+/// after it. Returns the offset after the whitespace that plain JSON allows,
+/// at which SQLite reports a missing separator, and the offset after comments
+/// and JSON5 whitespace too.
+#[inline(always)]
+fn skip_whitespace_before_separator(
+    input: &[u8],
+    mut pos: usize,
+    info: &mut ParseInfo,
+) -> (usize, usize) {
+    // Fast path for non-whitespace, non-comment
+    if pos >= input.len() || WS_TABLE[input[pos] as usize] == 0 {
+        return (pos, pos);
+    }
+    while pos < input.len() && WS_TABLE[input[pos] as usize] & 1 != 0 {
+        pos += 1;
+    }
+    let separator = skip_whitespace_tracking(input, pos, info);
+    if separator != pos {
+        info.last_stored_offset = separator;
+    }
+    (pos, separator)
 }
 
 /// The common case is no whitespace at all, so the check for it must
@@ -4947,15 +4929,14 @@ fn skip_whitespace_and_comments(input: &[u8], mut pos: usize, info: &mut ParseIn
                 }
                 b'*' => {
                     // Block comment - skip until "*/"
+                    let Some(comment_len) =
+                        input[pos + 2..].windows(2).position(|end| end == b"*/")
+                    else {
+                        // The caller reports the slash as an error.
+                        break;
+                    };
                     info.has_json5 = true;
-                    pos += 2;
-                    while pos + 1 < len {
-                        if input[pos] == b'*' && input[pos + 1] == b'/' {
-                            pos += 2;
-                            break;
-                        }
-                        pos += 1;
-                    }
+                    pos += 2 + comment_len + 2;
                 }
                 _ => {
                     // Not a comment
@@ -5002,7 +4983,7 @@ mod tests {
     use super::*;
 
     fn parse_has_json5(input: &str) -> bool {
-        let (_, info) = Jsonb::from_str_tracking(input).unwrap();
+        let (_, info) = Jsonb::from_str_tracking(input.as_bytes()).unwrap();
         info.has_json5
     }
 
@@ -5308,6 +5289,15 @@ mod tests {
     }
 
     #[test]
+    fn infinity_longer_than_its_input_keeps_space_for_the_rest() {
+        // The input is short, so that the growth of the buffer leaves no
+        // space that hides a missing reservation.
+        let json = Jsonb::from_str("[inf,-inf,1]").unwrap();
+        assert!(json.data.capacity() - json.len() >= PARSE_CAPACITY_SLACK);
+        assert_eq!(json.to_string().unwrap(), "[9e999,-9e999,1]");
+    }
+
+    #[test]
     fn parsed_containers_fit_in_the_reserved_capacity() {
         // Each of these documents has at least as many JSONB bytes as input
         // bytes while it is parsed, before a container header shrinks. The
@@ -5327,7 +5317,7 @@ mod tests {
             "[{\"a\":1},{\"a\":2}]",
         ];
         for input in inputs {
-            let (jsonb, _) = Jsonb::from_str_tracking(input).unwrap();
+            let (jsonb, _) = Jsonb::from_str_tracking(input.as_bytes()).unwrap();
             assert_eq!(
                 jsonb.data.capacity(),
                 input.len() + PARSE_CAPACITY_SLACK,
@@ -5788,7 +5778,7 @@ mod tests {
 
         // Verify correct type
         let header = JsonbHeader::from_slice(0, &parsed.data).unwrap().0;
-        assert!(matches!(header.0, ElementType::FLOAT5));
+        assert!(matches!(header.0, ElementType::FLOAT));
     }
 
     #[test]
@@ -6007,6 +5997,34 @@ world""#,
 
         // Should fail due to exceeding depth limit
         assert!(Jsonb::from_str(&deep_json).is_err());
+    }
+
+    #[test]
+    fn text_nests_as_many_containers_as_sqlite() {
+        // Rendering 1000 levels in a debug build needs more stack than a test
+        // thread has.
+        let check = || {
+            for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+                let nested = |n: usize| open.repeat(n) + "1" + &close.repeat(n);
+                let deepest = nested(MAX_JSON_DEPTH);
+                let jsonb = Jsonb::from_str(&deepest).unwrap();
+                assert_eq!(jsonb.to_string().unwrap(), deepest);
+
+                // SQLite reports the bracket of the first container that is too deep.
+                let Err(PError::Message { location, .. }) =
+                    Jsonb::from_str(&nested(MAX_JSON_DEPTH + 1))
+                else {
+                    panic!("{open} is too deep");
+                };
+                assert_eq!(location, Some(open.len() * MAX_JSON_DEPTH));
+            }
+        };
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
