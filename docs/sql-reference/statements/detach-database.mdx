@@ -16,7 +16,7 @@ DETACH [DATABASE] schema-name;
 
 ## Description
 
-DETACH closes the connection to the attached database identified by `schema-name` and frees its resources. Any subsequent references to `schema-name.table-name` will fail.
+DETACH closes the connection to the attached database identified by `schema-name` and frees its resources. Any subsequent references to `schema-name.table-name` will fail. If no other connection uses the database, DETACH also checkpoints its WAL into the database file.
 
 ### Clauses
 

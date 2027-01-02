@@ -47,7 +47,7 @@ use crate::{
     Buffer, BufferPool, CipherMode, Completion, CompletionError, Connection, DatabaseStorage,
     Dialect, EncryptionKey, IOResult, InternalVirtualTable, LimboError, MemoryIO, MvStore,
     OpenFlags, PageCodec, PageCodecId, PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode,
-    SyscallIO, VirtualTable, Wal, WalFile, WalFileShared, IO,
+    SyscallIO, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
 };
 use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap as HashMap;
@@ -3011,6 +3011,38 @@ impl Database {
         self.open_flags.contains(OpenFlags::ReadOnly)
     }
 
+    /// Lowers the count of connections that use this database. When the
+    /// caller was the last one, checkpoints the WAL through `pager`, as SQLite
+    /// does when the last connection to a database closes it.
+    /// `auto_actions` is the caller's setting of automatic WAL actions.
+    pub(crate) fn release_connection(
+        &self,
+        pager: &Pager,
+        auto_actions: WalAutoActions,
+        sync_mode: SyncMode,
+    ) -> Result<()> {
+        // For MVCC the shutdown checkpoint only fsyncs the WAL, which is needed only while
+        // the WAL holds frames that are not yet copied into the database file.
+        let should_checkpoint_on_close = pager.wal.as_ref().is_none_or(|wal| {
+            wal.should_checkpoint_on_close()
+                && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
+        });
+        if self.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
+            && !self.is_readonly()
+            && !self.is_in_memory_db()
+            && should_checkpoint_on_close
+        {
+            // The MVCC checkpoint state machine drives the WAL of an MVCC database.
+            let auto_actions = if self.mvcc_enabled() {
+                WalAutoActions::empty()
+            } else {
+                auto_actions
+            };
+            pager.checkpoint_shutdown(auto_actions, sync_mode)?;
+        };
+        Ok(())
+    }
+
     /// Non-blocking read of the 512-byte database file header (page 1's
     /// header region). Yields the read completion via the supplied state until
     /// it finishes. The header may not be complete, in which case a
@@ -4084,10 +4116,37 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
     }
 }
 
+/// A database that a connection attached. It counts as one connection of
+/// `db` until it is released or dropped.
 pub(crate) struct AttachedDatabase {
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
+    /// Set by [`Self::release`], so that the drop does not lower the count a
+    /// second time.
+    released: bool,
+}
+
+impl AttachedDatabase {
+    /// Lowers the connection count of the database, and checkpoints its WAL
+    /// when this was the last connection that used it. DETACH and close call
+    /// this. `auto_actions` is the connection's setting of automatic WAL actions.
+    pub(crate) fn release(&mut self, auto_actions: WalAutoActions) -> Result<()> {
+        turso_assert!(!self.released, "attached database released twice");
+        self.released = true;
+        self.db
+            .release_connection(&self.pager, auto_actions, self.sync_mode)
+    }
+}
+
+impl Drop for AttachedDatabase {
+    fn drop(&mut self) {
+        // Like the drop of a connection that was not closed, this does not
+        // checkpoint.
+        if !self.released {
+            self.db.n_connections.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The databases of a connection other than main and temp, by database id.
@@ -4119,22 +4178,24 @@ impl DatabaseCatalog {
 
     pub(crate) fn insert(&mut self, db: Arc<Database>, pager: Arc<Pager>) -> usize {
         let idx = self.allocate_index();
+        db.n_connections.fetch_add(1, Ordering::SeqCst);
         self.index_to_data.insert(
             idx,
             AttachedDatabase {
                 db,
                 pager,
                 sync_mode: SyncMode::Full,
+                released: false,
             },
         );
         idx
     }
 
-    pub(crate) fn remove(&mut self, index: usize) {
+    pub(crate) fn remove(&mut self, index: usize) -> Option<AttachedDatabase> {
         // Should be impossible to remove main or temp.
         turso_assert_greater_than_or_equal!(index, 2);
         self.deallocate_index(index);
-        self.index_to_data.remove(&index);
+        self.index_to_data.remove(&index)
     }
 
     #[inline(always)]
