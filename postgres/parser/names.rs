@@ -48,13 +48,10 @@ pub fn schema_qualifier(schema: &str) -> Result<&str, ParseError> {
             format!("schema \"{schema}\" does not exist"),
         ));
     }
-    Ok(map_schema_name(schema))
-}
-
-/// Maps a PostgreSQL schema name to the Turso schema that holds its tables.
-fn map_schema_name(schema: &str) -> &str {
-    match schema {
-        "pg_catalog" | "information_schema" => "main",
-        _ => schema,
-    }
+    // The engine keeps the tables of pg_catalog in its main schema.
+    Ok(if is_pg_catalog(schema) {
+        "main"
+    } else {
+        schema
+    })
 }

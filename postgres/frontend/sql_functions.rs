@@ -365,8 +365,7 @@ pub(crate) fn creation_namespace(
     what: &str,
 ) -> turso_core::Result<(String, NamespaceId)> {
     let schema = crate::session::schema_to_create_in(conn, schema)?;
-    // PostgreSQL lets a superuser make the object in these schemas. tursopg keeps no objects of
-    // users in them.
+    // PostgreSQL lets a superuser make the object in these schemas.
     if crate::catalog::BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
         check_schema_privilege(conn, &schema, ast::Privilege::Create)?;
         return Err(not_supported(format!("{what} in the schema {schema}")));

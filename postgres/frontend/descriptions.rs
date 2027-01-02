@@ -215,13 +215,13 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             })
         }
         PgCommentObject::Schema(name) => {
+            if crate::catalog::BUILTIN_SCHEMA_NAMES.contains(&name.as_str()) {
+                return Err(not_supported(format!("COMMENT ON SCHEMA {name}")));
+            }
             let Some(namespace) = conn
                 .qualifier(name)
                 .filter(|namespace| !namespace.is_database())
             else {
-                if crate::catalog::namespace_exists(conn, name) {
-                    return Err(not_supported(format!("COMMENT ON SCHEMA {name}")));
-                }
                 return Err(crate::session::undefined_schema(name));
             };
             if !conn.current_role_is_superuser() {
@@ -328,7 +328,6 @@ fn lookup_relation<'a>(
         check_schema_usage(conn, schema_name)?;
     }
     let namespaces = match schema_name {
-        Some("information_schema") => return Ok(Some(NamedRelation::Catalog)),
         Some("pg_catalog") => vec![NamespaceRef::root_of(MAIN_DB_ID)],
         Some(schema_name) => conn
             .qualifier(schema_name)
@@ -349,9 +348,15 @@ fn lookup_relation<'a>(
             if namespace.id.is_root() {
                 return is_catalog_relation_name(name).then_some(NamedRelation::Catalog);
             }
-            classes?
+            let class = classes?
                 .get_by_relname(namespace.id, name)
-                .map(NamedRelation::Class)
+                .map(NamedRelation::Class);
+            // A view of information_schema has no class row.
+            class.or_else(|| {
+                schema
+                    .has_table(namespace.id, name)
+                    .then_some(NamedRelation::Catalog)
+            })
         }))
 }
 

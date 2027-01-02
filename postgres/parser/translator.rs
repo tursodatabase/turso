@@ -165,14 +165,7 @@ impl PostgreSQLTranslator {
         if !range_var.catalogname.is_empty() {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
-        let is_information_schema_view = range_var.schemaname == "information_schema"
-            && is_information_schema_view(&range_var.relname);
-        let mapped_name = if is_information_schema_view {
-            format!("pg_information_schema_{}", range_var.relname)
-        } else {
-            range_var.relname.clone()
-        };
-        let name = exact_name(mapped_name);
+        let name = exact_name(&range_var.relname);
         let alias = range_var
             .alias
             .as_ref()
@@ -6016,18 +6009,6 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_tables"
             | "pg_indexes"
             | "pg_policies"
-    )
-}
-
-/// Whether `name` is a view of information_schema that tursopg has.
-///
-/// FIXME(pg-catalog): This hand-codes the information_schema views that
-/// tursopg implements. A lookup of the name in pg_class, in the
-/// information_schema namespace, would replace it.
-pub fn is_information_schema_view(name: &str) -> bool {
-    matches!(
-        name,
-        "schemata" | "tables" | "columns" | "column_privileges"
     )
 }
 
@@ -12186,23 +12167,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_quoted_information_schema_name_in_another_case_is_not_the_information_schema() {
-        for sql in [
-            "SELECT * FROM \"INFORMATION_SCHEMA\".tables",
-            "SELECT * FROM information_schema.\"Tables\"",
-        ] {
-            let parsed = crate::parse(sql).unwrap();
-            let translated = PostgreSQLTranslator::new()
-                .translate_with_prereqs(&parsed)
-                .unwrap();
-            assert!(
-                !format!("{translated:?}").contains("pg_information_schema_"),
-                "{sql}: {translated:?}"
-            );
-        }
-    }
-
     fn assert_translates(sql: &str) {
         let parsed = crate::parse(sql).unwrap();
         if let Err(err) = PostgreSQLTranslator::new().translate_with_prereqs(&parsed) {
@@ -13534,11 +13498,7 @@ mod tests {
             names(
                 "GRANT SELECT ON pg_class, pg_catalog.pg_roles, information_schema.schemata TO r"
             ),
-            vec![
-                "pg_class",
-                "main.pg_roles",
-                "main.pg_information_schema_schemata"
-            ]
+            vec!["pg_class", "main.pg_roles", "information_schema.schemata"]
         );
     }
 
