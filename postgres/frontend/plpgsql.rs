@@ -15,7 +15,7 @@
 use serde_json::Value;
 use turso_core::ast::{self, TriggerEvent, TriggerTime};
 use turso_core::schema::{BTreeTable, Column, Trigger};
-use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::trigger_body::{is_row_qualifier, TriggerBodyBuilder};
 use turso_core::{LimboError, Result};
 use turso_pg_parser::errcodes::ERRCODE_UNDEFINED_COLUMN;
 use turso_pg_parser::pg_query::protobuf::node::Node;
@@ -603,12 +603,6 @@ fn column_names(column_ref: &Value) -> Vec<String> {
 /// OLD (see [is_row_qualifier]).
 fn is_row_name(name: &Value) -> bool {
     name.as_str().is_some_and(is_row_qualifier)
-}
-
-/// Whether core reads the qualifier `name` as the row NEW or OLD: new or old
-/// in any case of its ASCII letters.
-fn is_row_qualifier(name: &str) -> bool {
-    name.eq_ignore_ascii_case("new") || name.eq_ignore_ascii_case("old")
 }
 
 /// The row that `stmt` returns, None for a RETURN of another value. The
