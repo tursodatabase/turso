@@ -170,6 +170,11 @@ path = "record_recycling.rs"
 harness = false
 
 [[bench]]
+name = "read_path_benchmark"
+path = "read_path_benchmark.rs"
+harness = false
+
+[[bench]]
 name = "seek_benchmark"
 path = "seek_benchmark.rs"
 harness = false
