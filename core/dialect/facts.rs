@@ -118,10 +118,6 @@ pub struct QueryFacts {
     /// When the arguments of a window function are computed. Example: with 0, 1 and 2 in `a`,
     /// `last_value(1 / a) OVER ()` divides by zero only if it is computed for each row.
     pub window_argument_evaluation: WindowArgumentEvaluation,
-
-    /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
-    /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
-    pub rejects_scalar_subquery_with_several_rows: bool,
 }
 
 /// What values exist, and when they are computed.
@@ -201,12 +197,6 @@ pub struct WriteFacts {
     /// Example: `UPDATE t SET a = count(*) FROM u` works in SQLite. PostgreSQL fails: aggregate
     /// functions are not allowed in UPDATE.
     pub update_from_set_computes_aggregates: bool,
-
-    /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the same statement already inserted
-    /// or updated the conflicting row. Example: `INSERT INTO t VALUES (1, 5), (1, 6)
-    /// ON CONFLICT (a) DO UPDATE SET b = excluded.b` fails in PostgreSQL. SQLite updates the row
-    /// again.
-    pub upsert_rejects_row_written_by_same_statement: bool,
 
     /// Whether an ON CONFLICT target names a unique index when the targets and
     /// the index keys are the same set. PostgreSQL compares the sets, as
@@ -326,7 +316,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
         frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
         window_argument_evaluation: WindowArgumentEvaluation::EachRow,
-        rejects_scalar_subquery_with_several_rows: false,
     },
     values: ValueFacts {
         nan_is_a_value: false,
@@ -348,7 +337,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Returning,
         ],
         update_from_set_computes_aggregates: true,
-        upsert_rejects_row_written_by_same_statement: false,
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,

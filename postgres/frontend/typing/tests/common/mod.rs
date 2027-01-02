@@ -978,7 +978,15 @@ fn render_typed(node: &Typed) -> String {
         } => {
             // The port computes no sort operator for an aggregate's ORDER BY (core picks it),
             // so the line has the sort keys and not their direction.
-            let order: Vec<Expr> = order_by.iter().map(|term| (*term.expr).clone()).collect();
+            // The typer also adds a key for DISTINCT, with NULLS LAST and no direction. PostgreSQL
+            // keeps it in aggdistinct, which the line does not have.
+            let order: Vec<Expr> = order_by
+                .iter()
+                .filter(|term| {
+                    term.order.is_some() || term.nulls != Some(turso_ast::NullsOrder::Last)
+                })
+                .map(|term| (*term.expr).clone())
+                .collect();
             // PostgreSQL keeps WITHIN GROUP's direct arguments apart. Its aggregated arguments
             // are the sort keys.
             let (direct, aggregated): (&[Expr], &[Expr]) = if *within_group {

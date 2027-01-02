@@ -14,7 +14,7 @@ use crate::translate::plan::{update_changes_key, ColumnMask};
 use crate::translate::stmt_journal::any_effective_replace;
 use crate::{
     ast, emit_explain,
-    error::SQLITE_CONSTRAINT_NOTNULL,
+    error::ErrorAction,
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Index,
         EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
@@ -58,7 +58,7 @@ use crate::{
     vdbe::{
         builder::{CursorKey, DmlColumnContext},
         insn::{
-            to_u32, CmpInsFlags, ConstraintInfo, HaltAction, IdxInsertFlags, InsertFlags, Insn,
+            to_u32, CmpInsFlags, ConstraintInfo, HaltError, IdxInsertFlags, InsertFlags, Insn,
             RegisterOrLiteral,
         },
         BranchOffset,
@@ -658,7 +658,6 @@ fn emit_notnull_constraint_check(
     skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || compact_str::format_compact!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
@@ -691,16 +690,14 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(
+        program.emit_halt_err_if_null(
+            target_reg,
+            HaltError::not_null(
                 table_name,
                 &table_column.name,
-            ))),
-            target_reg,
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: description(),
-            on_error: crate::error::ErrorAction::from_resolve_type(or_conflict),
-        });
+                ErrorAction::from_resolve_type(or_conflict),
+            ),
+        );
     }
     Ok(())
 }
@@ -2815,13 +2812,10 @@ fn emit_unique_conflict_halt(
         idx_start_reg..idx_start_reg + num_cols,
     );
     emit_typed_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
-    let err_code = constraint_info.kind.sqlite_extended_result_code();
-    program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(constraint_info)),
-        err_code,
+    program.emit_halt_err(HaltError::Constraint {
+        info: constraint_info,
         description: format_unique_violation_desc(btree_table, index),
-        on_error: HaltAction::Error(crate::error::ErrorAction::from_resolve_type(on_conflict)),
-        description_reg: None,
+        action: ErrorAction::from_resolve_type(on_conflict),
     });
     Ok(())
 }

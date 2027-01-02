@@ -49,7 +49,8 @@
 
 use turso_core::schema::Schema;
 use turso_core::{
-    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
+    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, RemovalScope,
+    Result, Value,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgExtension, PgNamespace, PgOperator,
@@ -61,13 +62,12 @@ use std::sync::Arc;
 use turso_core::CatalogApply;
 
 use turso_core::Connection;
-use turso_pg_parser::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
 use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_int_new_reg, emit_skip_row_unless_equal, CatalogWriter};
 use crate::classes::RelationClass;
-use crate::error::dialect_error;
+use crate::error::several_dropped_objects_have_dependents;
 use crate::functions::lsyscache::TypeLookup as _;
 use crate::functions::lsyscache::{REGCLASSOID, REGPROCEDUREOID, REGPROCOID, REGTYPEOID};
 use crate::functions::CatalogLookup as _;
@@ -746,30 +746,26 @@ fn add_reasons(objects: &mut [DroppedObject], object: Address, reasons: DropReas
     is_present
 }
 
-/// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
-/// CASCADE of `dropped`, each such as `type d`, when `dependents` has a normal
-/// dependent. PostgreSQL names the object when the DROP has one, and says
-/// `desired object(s)` when it has several.
+/// Fails as PostgreSQL's `reportDependentObjects` does for a DROP of
+/// `targets` without CASCADE, when `dependents` has a normal dependent.
+/// PostgreSQL names the dropped object only when there is one.
 pub(crate) fn refuse_drop_with_dependents(
     conn: &Connection,
     state: &SchemaState,
-    dropped: &[String],
+    targets: &[Address],
     dependents: &Dependents,
 ) -> Result<()> {
     if dependents.normal.is_empty() {
         return Ok(());
     }
     let lines = dependent_lines(conn, state, dependents)?;
-    let message = match dropped {
-        [only] => format!("cannot drop {only} because other objects depend on it"),
-        _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
-    };
-    Err(dialect_error(
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        message,
-        Some(lines.join("\n")),
-        Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-    ))
+    Err(match targets {
+        [target] => LimboError::dependent_objects(object_description(conn, state, *target)?, lines),
+        _ => several_dropped_objects_have_dependents(LimboError::dependent_objects(
+            String::new(),
+            lines,
+        )),
+    })
 }
 
 /// The DETAIL lines of PostgreSQL's `reportDependentObjects`, such as
@@ -913,6 +909,92 @@ pub(crate) fn object_description(
             let extension = state.extensions.by_oid(oid).ok_or_else(missing)?;
             Ok(format!("extension {}", extension.name))
         }
+        _ => Err(missing()),
+    }
+}
+
+/// Takes the objects that the running statement removes too out of `dependents`, because they do
+/// not stop the removal. Example: DROP SCHEMA ... CASCADE drops a table before a domain of the same
+/// schema whose default uses the sequence of the table.
+pub(crate) fn ignore_objects_of_removal_scope(
+    conn: &Connection,
+    state: &SchemaState,
+    dependents: &mut Dependents,
+) -> Result<()> {
+    let Some(scope) = conn.removal_scope() else {
+        return Ok(());
+    };
+    let mut remaining = Vec::new();
+    for (object, referenced) in std::mem::take(&mut dependents.normal) {
+        let removed = match &scope {
+            RemovalScope::Namespace(namespace) => {
+                object_namespace_oid(state, object)? == crate::namespace::namespace_oid(*namespace)
+            }
+            RemovalScope::Relations(_) => object_relation(state, object)
+                .is_some_and(|class| scope.removes(class.relnamespace, &class.relname)),
+        };
+        if !removed {
+            remaining.push((object, referenced));
+        }
+    }
+    dependents.normal = remaining;
+    Ok(())
+}
+
+/// The oid of the schema of `object`, an object that pg_depend names as a
+/// dependent: for a part of a table, the schema of the table.
+fn object_namespace_oid(state: &SchemaState, object: Address) -> Result<i64> {
+    let missing =
+        || LimboError::InternalError(format!("pg_depend names {object:?}, which does not exist"));
+    let catalog = u32::try_from(object.catalog_oid).map_err(|_| missing())?;
+    let oid = object.oid;
+    let table_namespace = |table_oid: i64| {
+        state
+            .classes
+            .get_by_oid(table_oid)
+            .map(|class| crate::namespace::namespace_oid(class.relnamespace))
+            .ok_or_else(missing)
+    };
+    match catalog {
+        PgClass::OID => table_namespace(oid),
+        PgAttrdef::OID => table_namespace(state.defaults.get(oid).ok_or_else(missing)?.table_oid),
+        PgConstraint::OID => {
+            if let Some(constraint) = state.constraints.get(oid) {
+                return Ok(constraint.namespace_oid);
+            }
+            // A constraint of a domain.
+            state
+                .types
+                .domains_with_constraints()
+                .find(|(_, constraints)| {
+                    constraints
+                        .iter()
+                        .any(|constraint| i64::from(constraint.oid) == oid)
+                })
+                .map(|(domain, _)| i64::from(domain.typnamespace))
+                .ok_or_else(missing)
+        }
+        PgPolicy::OID => Ok(crate::namespace::namespace_oid(
+            policy_table(state, oid).ok_or_else(missing)?.relnamespace,
+        )),
+        PgType::OID => state
+            .types
+            .by_oid(typing_oid(oid).ok_or_else(missing)?)
+            .map(|stored| i64::from(stored.typnamespace))
+            .ok_or_else(missing),
+        PgProc::OID => state
+            .functions
+            .by_oid(typing_oid(oid).ok_or_else(missing)?)
+            .map(|function| crate::namespace::namespace_oid(function.namespace()))
+            .ok_or_else(missing),
+        PgTrigger::OID => crate::triggers::trigger_by_oid(&state.classes, oid)
+            .map(|(class, ..)| crate::namespace::namespace_oid(class.relnamespace))
+            .ok_or_else(missing),
+        PgExtension::OID => state
+            .extensions
+            .by_oid(oid)
+            .map(|extension| crate::namespace::namespace_oid(extension.namespace))
+            .ok_or_else(missing),
         _ => Err(missing()),
     }
 }

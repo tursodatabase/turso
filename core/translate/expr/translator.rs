@@ -614,15 +614,13 @@ fn translate_subquery_result_expr(
                 ));
             }
             if let Some(row_count_reg) = *row_count_reg {
-                program.emit_insn(Insn::HaltIfNull {
-                    constraint_info: None,
-                    target_reg: row_count_reg,
-                    err_code: SQLITE_ERROR,
-                    description: CompactString::const_new(
-                        "more than one row returned by a subquery used as an expression",
-                    ),
-                    on_error: crate::error::ErrorAction::Abort,
-                });
+                let error = resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_second_row_of_scalar_subquery()
+                    .expect_err("core counts the rows only if the dialect refuses a second one");
+                program.emit_halt_err_if_null(row_count_reg, error);
             }
             program.emit_insn(Insn::Copy {
                 src_reg: result_reg_start + column,
@@ -2496,33 +2494,24 @@ fn translate_raise_expr(
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
 
-            let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);
-            let err_code = if in_trigger {
-                SQLITE_CONSTRAINT_TRIGGER
-            } else {
-                SQLITE_ERROR
-            };
+            let action = ErrorAction::from_resolve_type(*resolve_type);
             match msg_expr {
                 Some(e) => match e.as_ref() {
                     ast::Expr::Literal(ast::Literal::String(s)) => {
-                        program.emit_insn(Insn::Halt {
-                            constraint_info: None,
-                            err_code,
-                            description: sanitize_string(s).into(),
-                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: None,
-                        });
+                        program.emit_halt_err(LimboError::raise(
+                            sanitize_string(s),
+                            action,
+                            in_trigger,
+                        ));
                     }
                     _ => {
                         // Expression-based error message: evaluate at runtime
                         let reg = program.alloc_register();
                         translate_expr(program, referenced_tables, e, reg, resolver)?;
-                        program.emit_insn(Insn::Halt {
-                            constraint_info: None,
-                            err_code,
-                            description: CompactString::default(),
-                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: Some(crate::vdbe::insn::to_u32(reg)),
+                        program.emit_halt_err(HaltError::Raise {
+                            message_reg: crate::vdbe::insn::to_u32(reg),
+                            action,
+                            in_trigger,
                         });
                     }
                 },
