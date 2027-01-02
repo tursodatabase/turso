@@ -2646,12 +2646,14 @@ fn bind_insert_source(
     }
 }
 
-/// Returns true if the values already have a type before the INSERT converts them. Examples:
+/// Returns true if the values already have a type before the INSERT converts them. Examples in
+/// PostgreSQL:
 ///
 /// INSERT INTO t (int_col) SELECT '9';                  -- false: '9' becomes the integer 9
 /// INSERT INTO t (int_col) SELECT '9' UNION SELECT '8'; -- true: '9' is already text, an error
 ///
 /// It is true for UNION, INTERSECT, EXCEPT and DISTINCT, and in PostgreSQL for WITH .. VALUES.
+/// SQLite has no such error: it stores 9 in both cases.
 fn source_is_already_typed(source: &ast::Select, resolver: &Resolver) -> bool {
     !source.body.compounds.is_empty()
         || match &source.body.select {
@@ -3008,12 +3010,12 @@ impl InsertColumns {
         })
     }
 
-    /// Returns how many columns at the start of the table get no value from the source. None if the
-    /// source gives other columns than the last ones of the table, or gives them in another order.
-    /// Example for `t(a, b, c)`: `INSERT INTO t (b, c) ..` returns 1.
+    /// Returns how many columns at the start of the table get no value from the source. Example for
+    /// `t(a, b, c)`: `INSERT INTO t (b, c) ..` returns 1.
     ///
-    /// A DEFAULT for a generated column is a NULL in the source, so the source does not give that
-    /// column. The INSERT computes it.
+    /// Returns None if the source does not give the last columns of the table in table order, as in
+    /// `INSERT INTO t (c, b) ..`. Also None if one of them is a generated column: the source has
+    /// only a NULL for it, and the INSERT computes the value.
     fn num_omitted_leading_columns(&self, columns: &[Column]) -> Option<usize> {
         let first = columns.len().checked_sub(self.targets.len())?;
         self.targets

@@ -182,7 +182,8 @@ expect error {
     INSERT has more target columns than expressions
 }
 
-# In PostgreSQL, WITH .. VALUES is a query. So '9' is text, and DEFAULT is an error.
+# In WITH .. VALUES, the values get their types before the INSERT sees them. So '9' is text, which
+# an int column refuses, and DEFAULT is an error.
 setup default_and_text {
     CREATE TABLE e (a int DEFAULT 42, b text);
 }
@@ -229,7 +230,8 @@ expect {
     42|outer
 }
 
-# UNION, EXCEPT and DISTINCT compare the values before the INSERT converts them.
+# UNION, EXCEPT and DISTINCT run before the INSERT converts the values. So 1.4 and 1.2 are two
+# different rows, and the int column gets 1 two times.
 setup numbers {
     CREATE TABLE s (x numeric, y text);
     INSERT INTO s VALUES (1.4, 'p'), (1.2, 'q'), (1.2, 'q'), (7.6, NULL);
