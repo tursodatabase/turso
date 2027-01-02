@@ -154,7 +154,10 @@ pub(super) fn assign_insert_source(
         {
             select
         }
-        source => select_all_from(source, subquery_id(), resolver)?,
+        mut source => {
+            assign_distinct_on_constants(&mut source, target_column, typing)?;
+            select_all_from(source, subquery_id(), resolver)?
+        }
     };
     let SelectPlan {
         values,
@@ -179,6 +182,42 @@ pub(super) fn assign_insert_source(
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
     Ok(Plan::Select(select))
+}
+
+/// Converts the constants and parameters in the select list of a DISTINCT ON query to the types
+/// of their target columns. They can have no type yet, and a column of a FROM subquery needs one.
+/// Example: `INSERT INTO t (int_col) SELECT DISTINCT ON (x) '9' FROM s` stores the integer 9.
+fn assign_distinct_on_constants(
+    source: &mut Plan,
+    target_column: InsertTargetColumn<'_, '_>,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    let Plan::Select(select) = source else {
+        return Ok(());
+    };
+    if !select.bound_clauses.as_ref().is_some_and(|clauses| {
+        matches!(
+            clauses.distinctness,
+            Some(ast::SelectDistinctness::DistinctOn(_))
+        )
+    }) {
+        return Ok(());
+    }
+    let num_columns = select.result_columns.len();
+    for (position, column) in select.result_columns.iter_mut().enumerate() {
+        let is_constant = matches!(
+            &column.expr,
+            ast::Expr::Typed(typed)
+                if matches!(**typed, ast::Typed::Const { .. } | ast::Typed::Param { .. })
+        );
+        if is_constant {
+            let tables = Some(&select.table_references);
+            let target = target_column(num_columns, position)?;
+            typing.assign_insert_value(&mut column.expr, target, tables)?;
+            column.value_type = Some(typing.value_type(&column.expr, tables));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `SELECT * FROM (source)`.
@@ -410,6 +449,13 @@ pub(super) fn bind_select_arms(
     connection: &Arc<crate::Connection>,
     query_use: QueryUse<'_, '_>,
 ) -> Result<Plan> {
+    // PostgreSQL types VALUES with its own WITH clause as any other query, and converts it later.
+    let values_use = match query_use {
+        QueryUse::InsertSource(_) if !insert_types_each_value(with.as_ref(), resolver) => {
+            QueryUse::Query
+        }
+        query_use => query_use,
+    };
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
@@ -436,7 +482,7 @@ pub(super) fn bind_select_arms(
             outer_query_refs,
             query_destination,
             connection,
-            query_use,
+            values_use,
         )?;
         // A VALUES list already has its column types.
         if select.values.is_empty() {
@@ -499,7 +545,8 @@ pub(super) fn bind_select_arms(
         )?
     };
     // [bind_values_row] already converted the rows of a VALUES list.
-    let is_converted = matches!(&plan, Plan::Select(select) if !select.values.is_empty());
+    let is_converted = matches!(values_use, QueryUse::InsertSource(_))
+        && matches!(&plan, Plan::Select(select) if !select.values.is_empty());
     if let (QueryUse::InsertSource(target_column), false) = (query_use, is_converted) {
         plan = resolver.typing.assign_insert_source(
             plan,
@@ -509,6 +556,12 @@ pub(super) fn bind_select_arms(
         )?;
     }
     Ok(plan)
+}
+
+/// Whether an INSERT gives each value of its VALUES list the type of its column.
+/// - `with`: the WITH clause of the VALUES list.
+pub(super) fn insert_types_each_value(with: Option<&ast::With>, resolver: &Resolver) -> bool {
+    with.is_none() || !resolver.facts().writes.insert_types_values_with_ctes_first
 }
 
 /// Binds the first arm of a compound SELECT. The arm can hold the nested FROM
@@ -1155,6 +1208,20 @@ fn bind_select_clauses(
                     resolver,
                     binder,
                     connection,
+                )?;
+            }
+        }
+
+        // DISTINCT compares the columns, so PostgreSQL makes a column without a type text here,
+        // before it binds LIMIT. So `INSERT INTO t (int_col) SELECT DISTINCT '9'` is an error.
+        if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
+            && !columns_never_evaluated
+        {
+            for column in &mut plan.result_columns {
+                resolver.typing.finish(
+                    &mut column.expr,
+                    crate::dialect::ExprClauseKind::SortOrGroup,
+                    Some(&plan.table_references),
                 )?;
             }
         }
