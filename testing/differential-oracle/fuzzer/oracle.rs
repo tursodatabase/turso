@@ -853,14 +853,16 @@ fn refusal_of_one_engine(
     };
     match (&turso_result, &sqlite_result) {
         (QueryResult::Error(_), QueryResult::Error(_)) => None,
-        (QueryResult::Error(error), _) => Some(Failure::new(
+        (QueryResult::Error(error), _) => Some(Failure::refusal(
             Divergence::TursoRefusal(error_class(error)),
+            error,
             format!(
                 "Turso refuses the statement and SQLite runs it:\n  SQL: {stmt}\n  Error: {error}"
             ),
         )),
-        (_, QueryResult::Error(error)) => Some(Failure::new(
+        (_, QueryResult::Error(error)) => Some(Failure::refusal(
             Divergence::ReferenceRefusal(error_class(error)),
+            error,
             format!(
                 "SQLite refuses the statement and Turso runs it:\n  SQL: {stmt}\n  Error: {error}"
             ),

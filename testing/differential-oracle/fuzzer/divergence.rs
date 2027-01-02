@@ -172,6 +172,10 @@ impl fmt::Display for Divergence {
 pub struct Failure {
     pub(crate) divergence: Divergence,
     pub(crate) reason: String,
+    /// The error with which one engine refuses the statement, as the engine
+    /// wrote it: with the names of the run. `None` for a failure that is
+    /// not a refusal.
+    pub(crate) refusal: Option<String>,
 }
 
 impl Failure {
@@ -179,6 +183,17 @@ impl Failure {
         Self {
             divergence,
             reason: reason.into(),
+            refusal: None,
+        }
+    }
+
+    /// The failure of a statement that one engine refuses with `error`.
+    pub(crate) fn refusal(divergence: Divergence, error: &str, reason: impl Into<String>) -> Self {
+        assert!(divergence.is_refusal(), "{divergence} is not a refusal");
+        Self {
+            divergence,
+            reason: reason.into(),
+            refusal: Some(error.to_string()),
         }
     }
 }
