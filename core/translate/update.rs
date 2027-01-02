@@ -1202,12 +1202,11 @@ fn collect_update_set_clauses(
 
             let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", col_name.as_str())?;
-                    col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, resolver)?;
-                    }
+                    let column = &table.columns()[*idx];
+                    let Some(value) = set_value(column, col_name.as_str(), expr, resolver)? else {
+                        continue;
+                    };
+                    expr = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
@@ -1229,6 +1228,42 @@ fn collect_update_set_clauses(
     }
 
     Ok(set_clauses)
+}
+
+/// The value that a SET item writes to `column`: `value`, or the default of the
+/// column for DEFAULT. Refuses a value that the column cannot take.
+/// None when the item sets a generated column to DEFAULT: the statement
+/// computes that column, so the item writes nothing.
+/// - `written_name`: the column name as the SET item writes it.
+pub(super) fn set_value(
+    column: &Column,
+    written_name: &str,
+    value: Box<Expr>,
+    resolver: &Resolver,
+) -> crate::Result<Option<Box<Expr>>> {
+    let is_default = matches!(value.as_ref(), Expr::Default);
+    if column.is_generated() {
+        // PostgreSQL's rewriteTargetListIU also removes the item.
+        if is_default
+            && resolver
+                .facts()
+                .writes
+                .update_sets_generated_columns_to_default
+        {
+            return Ok(None);
+        }
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::UpdateOfGeneratedColumn {
+                column: written_name,
+            }));
+    }
+    column.ensure_update_value_allowed(&value, written_name)?;
+    if is_default {
+        return column_default_expr(column, resolver).map(Some);
+    }
+    Ok(Some(value))
 }
 
 pub(super) fn rowid_name_column_index(

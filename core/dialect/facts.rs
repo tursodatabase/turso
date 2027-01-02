@@ -214,6 +214,12 @@ pub struct WriteFacts {
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
 
+    /// Whether an UPDATE or an ON CONFLICT DO UPDATE can set a generated column to DEFAULT,
+    /// such as `UPDATE t SET g = DEFAULT`. PostgreSQL takes it and computes the column as for
+    /// any other UPDATE. SQLite has no DEFAULT in UPDATE, and Turso refuses each SET item of a
+    /// generated column in SQLite.
+    pub update_sets_generated_columns_to_default: bool,
+
     /// Whether a statement converts the new values of a row to the types of their columns before
     /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
     /// the check. SQLite checks NOT NULL first, unless the table is STRICT and has generated
@@ -330,6 +336,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
+        update_sets_generated_columns_to_default: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,

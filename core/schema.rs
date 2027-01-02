@@ -7791,15 +7791,6 @@ impl Column {
         self.explicit_notnull
     }
 
-    /// Returns an error if this column is a generated column.
-    /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
-    pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
-        if !matches!(self.generated_type(), GeneratedType::NotGenerated) {
-            bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
-        }
-        Ok(())
-    }
-
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.
     pub(crate) fn ensure_insert_value_allowed(&self) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) {

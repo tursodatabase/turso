@@ -242,6 +242,11 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             format!("cannot insert a non-DEFAULT value into column \"{column}\""),
             Some(format!("Column \"{column}\" is a generated column.")),
         ),
+        Refusal::UpdateOfGeneratedColumn { column } => sqlstate_error(
+            ERRCODE_GENERATED_ALWAYS,
+            format!("column \"{column}\" can only be updated to DEFAULT"),
+            Some(format!("Column \"{column}\" is a generated column.")),
+        ),
         Refusal::DropOfConstraintIndex {
             index,
             table,

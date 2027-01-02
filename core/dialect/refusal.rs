@@ -107,6 +107,10 @@ pub enum Refusal<'a> {
     },
     /// An INSERT gives the generated column `column` a value other than DEFAULT.
     InsertIntoGeneratedColumn { column: &'a str },
+    /// An UPDATE or an ON CONFLICT DO UPDATE sets the generated column `column`, to a value
+    /// other than DEFAULT when the dialect takes DEFAULT there
+    /// ([super::WriteFacts::update_sets_generated_columns_to_default]).
+    UpdateOfGeneratedColumn { column: &'a str },
     /// ALTER TABLE DROP COLUMN of a column that core cannot remove from the table, because
     /// of `reason`. PostgreSQL drops the column, and the constraints and indexes that use
     /// it. Turso fails with 0A000.
@@ -201,6 +205,7 @@ impl Refusal<'_> {
             | Self::ReservedObjectName { .. }
             | Self::InsertValueCount { .. }
             | Self::InsertIntoGeneratedColumn { .. }
+            | Self::UpdateOfGeneratedColumn { .. }
             | Self::DuplicateWindow { .. }
             | Self::WindowOverride { .. }
             | Self::WindowCallNotAllowed { .. } => LimboError::ParseError,
@@ -322,6 +327,9 @@ impl Refusal<'_> {
             ),
             Self::InsertIntoGeneratedColumn { column } => {
                 format!("cannot INSERT into generated column \"{column}\"")
+            }
+            Self::UpdateOfGeneratedColumn { column } => {
+                format!("cannot UPDATE generated column \"{column}\"")
             }
             Self::DropOfConstraintIndex { .. } => {
                 "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
