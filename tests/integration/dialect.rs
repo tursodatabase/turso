@@ -23,6 +23,7 @@ use turso_core::ConnectOpts;
 use turso_core::Connection;
 use turso_core::Database;
 use turso_core::DatabaseOpts;
+use turso_core::DialectErrorType;
 use turso_core::Func;
 use turso_core::IOResult;
 use turso_core::LimboError;
@@ -1941,6 +1942,77 @@ fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
     }
 }
 
+/// A dialect that computes the generated columns of a new row only after the BEFORE triggers, as
+/// PostgreSQL does.
+struct DialectThatComputesGeneratedColumnsAfterTriggers;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for DialectThatComputesGeneratedColumnsAfterTriggers {
+    fn name(&self) -> &'static str {
+        "generated-after-triggers-test"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            writes: WriteFacts {
+                computes_generated_columns_before_triggers: false,
+                ..SQLITE_FACTS.writes
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
+    }
+}
+
+/// When the dialect computes the generated columns only after the BEFORE triggers, NEW holds
+/// NULL for them in the triggers of INSERT, UPDATE and ON CONFLICT DO UPDATE, also for a row
+/// after the first. The row gets the values that the statement computes after the triggers,
+/// also for a constant.
+#[test]
+fn before_triggers_read_null_generated_columns_when_the_dialect_computes_them_after() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(DialectThatComputesGeneratedColumnsAfterTriggers))
+        .build();
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, g AS (b * 10) STORED, c AS (7) STORED, v AS (b + 1))",
+        "CREATE TABLE log (event TEXT, g, c, v)",
+        "CREATE TRIGGER ti BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('insert', NEW.g, NEW.c, NEW.v); END",
+        "CREATE TRIGGER tu BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES ('update', NEW.g, NEW.c, NEW.v); END",
+        "INSERT INTO t (a, b) VALUES (1, 1), (2, 2)",
+        "UPDATE t SET b = b + 1",
+        "INSERT INTO t (a, b) VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 7",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let texts = |rows: &[&'static str]| {
+        rows.iter()
+            .map(|row| Value::build_text(*row))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT event || ' ' || quote(g) || ' ' || quote(c) || ' ' || quote(v) FROM log ORDER BY rowid",
+        ),
+        texts(&[
+            "insert NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+            "update NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+        ])
+    );
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT a || ' ' || b || ' ' || g || ' ' || c || ' ' || v FROM t ORDER BY a",
+        ),
+        texts(&["1 7 70 7 8", "2 3 30 7 4"])
+    );
+}
+
 /// A typed test dialect whose rules differ from SQLite's, so a test sees when the engine
 /// falls back to a SQLite rule. Each code fails the test when it gets a value that is not
 /// in its type's stored form.
@@ -1952,7 +2024,6 @@ mod typing {
         self, CollationId, ColumnTypes, Datum, DialectType, FunctionId, Literal, Operator,
         OperatorId, TypeId, Typed, ValueType,
     };
-    use turso_core::DialectError;
 
     const UNKNOWN: TypeId = TypeId(705);
     /// Stored as an integer in the range of 4 bytes.
@@ -2099,13 +2170,25 @@ mod typing {
         LimboError::ParseError(message)
     }
 
+    /// An error that the code of this dialect raises.
+    #[derive(Debug)]
+    pub(super) struct TestError {
+        pub(super) code: &'static str,
+        message: String,
+    }
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for TestError {}
+
+    impl DialectErrorType for TestError {}
+
     fn dialect_error(code: &'static str, message: String) -> LimboError {
-        LimboError::Dialect(Box::new(DialectError {
-            code,
-            message,
-            detail: None,
-            hint: None,
-        }))
+        TestError { code, message }.encode()
     }
 
     fn integer(value: i64) -> Value {
@@ -6404,7 +6487,7 @@ fn typer_runs_window_frames_with_offsets() {
             .unwrap();
         match statement.run_collect_rows() {
             Err(LimboError::Dialect(error)) => {
-                assert_eq!(error.message, "wrong frame offset", "{sql}")
+                assert_eq!(error.to_string(), "wrong frame offset", "{sql}")
             }
             other => panic!("{sql}: {other:?}"),
         }
@@ -6527,6 +6610,14 @@ fn typed_error(conn: &Arc<Connection>, sql: &str) -> LimboError {
             .run_collect_rows()
             .expect_err(&format!("{sql} must fail")),
     }
+}
+
+/// The code of `error`, if the code of the test dialect raised it.
+fn dialect_code(error: &LimboError) -> Option<&'static str> {
+    let LimboError::Dialect(error) = error else {
+        return None;
+    };
+    Some(typing::TestError::decode(error).code)
 }
 
 /// Checks that preparing `sql` fails with SQLSTATE 0A000 and a message that has `message`.
@@ -6766,15 +6857,10 @@ fn typer_runs_a_function_as_often_as_its_volatility_says() {
 #[test]
 fn typer_passes_the_errors_of_the_code_on() {
     let (_dialect, _db, conn) = typed_table_db("typer_passes_the_errors_of_the_code_on.db");
-    let check = |sql: &str, code: &str, message: &str| match typed_error(&conn, sql) {
-        LimboError::Dialect(error) => {
-            assert_eq!(
-                (error.code, error.message.as_str()),
-                (code, message),
-                "{sql}"
-            );
-        }
-        other => panic!("{sql}: {other:?}"),
+    let check = |sql: &str, code: &str, message: &str| {
+        let error = typed_error(&conn, sql);
+        assert_eq!(dialect_code(&error), Some(code), "{sql}: {error:?}");
+        assert_eq!(error.to_string(), message, "{sql}");
     };
     check("SELECT fail(a) FROM t", "P0001", "fail(1)");
     check("SELECT a FROM t WHERE fail(a + 1) = 1", "P0001", "fail(2)");
@@ -7671,7 +7757,7 @@ fn typer_tests_the_count_of_limit_and_offset() {
         }
         match statement.run_collect_rows() {
             Err(LimboError::Dialect(error)) => {
-                assert_eq!(error.message, format!("negative {clause}"), "{sql}")
+                assert_eq!(error.to_string(), format!("negative {clause}"), "{sql}")
             }
             other => panic!("{sql}: {other:?}"),
         }
@@ -8655,10 +8741,7 @@ fn typer_passes_the_errors_of_the_comparison_on() {
         "SELECT list(b ORDER BY b) FROM k",
     ] {
         let error = typed_error(&conn, sql);
-        assert!(
-            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-            "{sql}: {error:?}"
-        );
+        assert!(dialect_code(&error) == Some("22000"), "{sql}: {error:?}");
     }
     // The key is compared with no other key.
     assert_eq!(
@@ -8711,10 +8794,7 @@ fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     conn.execute("INSERT INTO big VALUES (600, 600, '!')")
         .unwrap();
     let error = typed_error(&conn, "SELECT n FROM big ORDER BY b");
-    assert!(
-        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-        "{error:?}"
-    );
+    assert!(dialect_code(&error) == Some("22000"), "{error:?}");
 }
 
 /// A type with no order and no equality gets the dialect's error.
@@ -8886,10 +8966,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
         );
         // A comparison function's error is the statement's error.
         let error = typed_error(&conn, "INSERT INTO k VALUES (6, 6, '!')");
-        assert!(
-            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-            "{error:?}"
-        );
+        assert!(dialect_code(&error) == Some("22000"), "{error:?}");
         assert_eq!(
             typed_rows(&conn, "SELECT a, n, b FROM k ORDER BY a"),
             ["2|-2|'c'", "3|NULL|'a'", "4|NULL|'x'", "60|-3|'q'"]
@@ -9110,10 +9187,7 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     );
     // A comparison function's error is the statement's error.
     let error = typed_error(&conn, "SELECT a FROM k WHERE b = '!'");
-    assert!(
-        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-        "{error:?}"
-    );
+    assert!(dialect_code(&error) == Some("22000"), "{error:?}");
 }
 
 /// An MVCC database keeps a key whose comparison is total, and uses the index as a WAL
@@ -10380,14 +10454,15 @@ impl Dialect for AssignsNewDialect {
         SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
         builder.append_new_row_assignment(
             &turso_core::ast::Name::exact("a".to_string()),
-            text_literal_7(),
+            sqlite_expression("'7'"),
         )
     }
 }
 
-/// The expression `'7'`, a text literal.
-fn text_literal_7() -> Expr {
-    let mut parser = turso_parser::parser::Parser::new(b"SELECT '7'");
+/// The expression of the SQLite text `text`, such as `'7'`.
+fn sqlite_expression(text: &str) -> Expr {
+    let sql = format!("SELECT {text}");
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
     let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
         panic!("a SELECT parses to a SELECT");
     };
@@ -10436,6 +10511,219 @@ fn typed_before_update_trigger_sets_new() {
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
+}
+
+/// The SQLite dialect, whose triggers also set `NEW.column` to the value of the SQLite text
+/// `value`: before their commands when `first` is true, else after them. A dialect writes such
+/// an assignment with the builder of the body, as PL/pgSQL `NEW.column := value` does.
+struct AssignsDialect {
+    column: &'static str,
+    value: &'static str,
+    first: bool,
+}
+
+#[turso_macros::delegate(to = SqliteDialect)]
+impl Dialect for AssignsDialect {
+    fn compile_trigger_body(
+        &self,
+        schema: &turso_core::schema::Schema,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let column = turso_core::ast::Name::exact(self.column.to_string());
+        if self.first {
+            builder.append_new_row_assignment(&column, sqlite_expression(self.value))?;
+        }
+        SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
+        if !self.first {
+            builder.append_new_row_assignment(&column, sqlite_expression(self.value))?;
+        }
+        Ok(())
+    }
+}
+
+/// An assignment makes the statement that fires the trigger need a statement journal only
+/// when its value can abort, as a SELECT does. Each part of the body counts, before and after
+/// the commands of the trigger. `t` has no constraints, so the trigger decides.
+#[test]
+fn assignment_decides_statement_journal() {
+    for (value, first, commands, can_abort) in [
+        ("NEW.a * 10", true, "SELECT 1;", false),
+        ("abs(NEW.a)", true, "SELECT 1;", true),
+        ("abs(NEW.a)", false, "SELECT 1;", true),
+        ("1", true, "INSERT INTO log VALUES (NEW.a);", false),
+        ("1", true, "INSERT INTO strict_log VALUES (NEW.a);", true),
+        ("1", false, "INSERT INTO strict_log VALUES (NEW.a);", true),
+        ("abs(NEW.a)", true, "INSERT INTO log VALUES (NEW.a);", true),
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(AssignsDialect {
+                column: "b",
+                value,
+                first,
+            }))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(x);
+             CREATE TABLE strict_log(x NOT NULL);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN {commands} END;"
+        ))
+        .unwrap();
+        assert_eq!(
+            crate::stmt_journal::needs_stmt_journal(&conn, "INSERT INTO t VALUES (1, 2), (3, 4)"),
+            can_abort,
+            "NEW.b := {value}, first: {first}, commands: {commands}"
+        );
+    }
+}
+
+/// The builder refuses an assignment that core cannot run: in an AFTER or a DELETE trigger, to
+/// the rowid, and to a column that the table does not have. The statement that fires the
+/// trigger fails before it changes a row.
+#[test]
+fn trigger_body_refuses_unsupported_assignments() {
+    let not_before = "only a BEFORE INSERT or UPDATE trigger can set NEW.a";
+    let rowid = "a trigger cannot set the rowid NEW.id";
+    for (column, trigger, statement, message) in [
+        (
+            "a",
+            "AFTER INSERT",
+            "INSERT INTO t(a) VALUES (1)",
+            not_before,
+        ),
+        ("a", "AFTER UPDATE", "UPDATE t SET a = 1", not_before),
+        ("a", "BEFORE DELETE", "DELETE FROM t", not_before),
+        ("id", "BEFORE INSERT", "INSERT INTO t(a) VALUES (1)", rowid),
+        ("id", "BEFORE UPDATE", "UPDATE t SET a = 1", rowid),
+        (
+            "nope",
+            "BEFORE INSERT",
+            "INSERT INTO t(a) VALUES (1)",
+            "no such column: NEW.nope",
+        ),
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(AssignsDialect {
+                column,
+                value: "1",
+                first: true,
+            }))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+             INSERT INTO t(a) VALUES (0);
+             CREATE TRIGGER tr {trigger} ON t BEGIN SELECT 1; END;"
+        ))
+        .unwrap();
+        let error = typed_error(&conn, statement).to_string();
+        assert!(error.contains(message), "{trigger}: {statement}: {error}");
+        assert_eq!(
+            typed_rows(&conn, "SELECT id, a FROM t"),
+            ["1|0"],
+            "{trigger}"
+        );
+    }
+}
+
+/// Change data capture records the value that an assignment sets as a change of its column,
+/// also when SET does not change the column.
+#[test]
+fn change_data_capture_records_assigned_column() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(AssignsDialect {
+            column: "b",
+            value: "NEW.a * 10",
+            first: true,
+        }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT 1; END;
+         PRAGMA capture_data_changes_conn('full');
+         UPDATE t SET a = 2;",
+    )
+    .unwrap();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT bin_record_json_object(table_columns_json_array('t'), after), \
+                    bin_record_json_object('[\"a_changed\", \"b_changed\", \"a\", \"b\"]', updates) \
+             FROM turso_cdc WHERE change_type = 0"
+        ),
+        [r#"'{"a":2,"b":20}'|'{"a_changed":1,"b_changed":1,"a":2,"b":20}'"#]
+    );
+}
+
+/// The SQLite dialect, whose triggers run the SQLite statement in the field in place of their
+/// commands.
+struct RunsStatementDialect(&'static str);
+
+#[turso_macros::delegate(to = SqliteDialect)]
+impl Dialect for RunsStatementDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let mut parser = turso_parser::parser::Parser::new(self.0.as_bytes());
+        let Some(Cmd::Stmt(statement)) = parser.next_cmd()? else {
+            panic!("{} is a statement", self.0);
+        };
+        builder.append_statement(Box::new(statement))
+    }
+}
+
+/// A trigger body runs only INSERT, UPDATE, DELETE and SELECT. The grammar of SQLite keeps the
+/// other statements out of a trigger, but a dialect can give one to the body.
+#[test]
+fn trigger_body_runs_only_insert_update_delete_and_select() {
+    for statement in [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "VACUUM",
+        "DROP TRIGGER tr",
+        "CREATE TABLE u(b)",
+        "PRAGMA user_version = 1",
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(RunsStatementDialect(statement)))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a); CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        let message = conn
+            .execute("INSERT INTO t VALUES (1)")
+            .expect_err(statement)
+            .to_string();
+        assert!(
+            message.contains(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+            "{statement}: {message}"
+        );
+    }
+}
+
+/// A typed statement names each of its result columns. The body of a trigger reads NEW.b in
+/// a subquery as a parameter, and the subquery names its column by the name as written.
+#[test]
+fn typed_trigger_body_names_a_column_that_reads_new() {
+    let conn = assigning_db("names-a-column-of-new.db");
+    conn.execute("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT (SELECT NEW.b); END")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
 }
 
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]

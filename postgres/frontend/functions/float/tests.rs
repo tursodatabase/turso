@@ -11,11 +11,12 @@
 //! and others) are compared only where the C libraries of Linux and of
 //! macOS agree.
 
-use turso_core::{LimboError, Value};
+use turso_core::Value;
 
 use turso_pg_catalog::{PgProc, PG_AGGREGATE, PG_PROC};
 
 use super::{check_float8_array, float8in_internal, FLOAT8OID};
+use crate::error::PgError;
 use crate::functions::arrayfuncs::tests::{array, out};
 use crate::functions::arrayfuncs::{construct_array, ArrayType};
 use crate::functions::call::{oid_function_call, Site};
@@ -58,8 +59,10 @@ fn eval(symbol: &str, args: &[&str]) -> String {
         .collect();
     match call(symbol, &args) {
         Ok(value) => output(row.prorettype, &value),
-        Err(LimboError::Dialect(error)) => format!("{}: {}", error.code, error.message),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(&error);
+            format!("{}: {}", error.code, error.message)
+        }
     }
 }
 
@@ -367,7 +370,10 @@ fn float8in_internal_gives_the_rest_of_the_text() {
 fn error(num: &'static str, orig_string: &str) -> String {
     let mut rest = "";
     match float8in_internal(num, Some(&mut rest), "point", orig_string) {
-        Err(LimboError::Dialect(error)) => format!("{}: {}", error.code, error.message),
+        Err(error) => {
+            let error = PgError::expect(&error);
+            format!("{}: {}", error.code, error.message)
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -381,7 +387,8 @@ fn check_float8_array_refuses_an_array_of_another_form() {
     let [n, sx, sxx] = check_float8_array::<3>(array, "float8_accum").unwrap();
     assert_eq!((n, sx, sxx.to_bits()), (1.0, 2.5, (-0.0f64).to_bits()));
     match check_float8_array::<6>(array, "float8_regr_accum") {
-        Err(LimboError::Dialect(error)) => {
+        Err(error) => {
+            let error = PgError::expect(&error);
             assert_eq!(error.code, "XX000");
             assert_eq!(
                 error.message,

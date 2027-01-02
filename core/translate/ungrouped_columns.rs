@@ -3,11 +3,11 @@
 //! in a group. Example: `b` in `SELECT a, b, count(*) FROM t GROUP BY a`.
 
 use crate::ast::{self, Expr, TableInternalId};
-use crate::dialect::UngroupedColumn;
+use crate::dialect::{UngroupedColumn, UngroupedColumnPlace as Place};
 use crate::schema::Table;
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{Aggregate, JoinedTable, Plan, SelectPlan, TableReferences};
-use crate::translate::plan_eq::{exprs_with_subqueries_match, BoundSubqueries};
+use crate::translate::plan_eq::{exprs_with_subqueries_match, table_id_of_node, BoundSubqueries};
 use crate::translate::select::BoundSelectClauses;
 use crate::translate::typing::aggregate_at_level_zero;
 use crate::util::exprs_are_equivalent_as_written;
@@ -31,58 +31,47 @@ impl GroupedQuery<'_> {
     ) -> Option<UngroupedColumn> {
         exprs
             .into_iter()
-            .find_map(|expr| self.find_in_expr(expr, false))
+            .find_map(|expr| self.find_in_expr(expr, Place::Clause))
     }
 
-    /// `in_subquery` is whether a subquery of the grouped query has `expr`.
-    fn find_in_expr(&self, expr: &Expr, in_subquery: bool) -> Option<UngroupedColumn> {
+    /// `place` is where the grouped query has `expr`.
+    fn find_in_expr(&self, expr: &Expr, place: Place) -> Option<UngroupedColumn> {
         let mut found = None;
         walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
             if found.is_some() {
                 return Ok(WalkControl::SkipChildren);
             }
             // As in PostgreSQL, in a subquery only a column can match GROUP BY.
-            if !in_subquery && self.is_grouped(node) {
+            if place != Place::Subquery && self.is_grouped(node) {
                 return Ok(WalkControl::SkipChildren);
             }
-            match node {
-                Expr::Column {
-                    database: _database,
-                    table,
-                    column,
-                    is_rowid_alias: _is_rowid_alias,
-                } => found = self.check_column(node, *table, Some(*column), in_subquery),
-                Expr::RowId {
-                    database: _database,
-                    table,
-                } => found = self.check_column(node, *table, None, in_subquery),
-                Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: _lhs,
-                    not_in: _not_in,
-                    query_type: _query_type,
-                } => found = self.find_in_plan(self.subqueries.plan(*subquery_id)),
-                Expr::Typed(typed) => match &**typed {
-                    ast::Typed::Aggregate {
-                        within_group, args, ..
-                    } if self.computes_aggregate(node) => {
+            if let Expr::Typed(typed) = node {
+                if let ast::Typed::Aggregate {
+                    within_group, args, ..
+                } = &**typed
+                {
+                    if self.computes_aggregate(node) {
                         // The direct arguments are computed one time for the group.
                         if *within_group {
-                            found = args
-                                .iter()
-                                .find_map(|arg| self.find_in_expr(arg, in_subquery));
+                            let place = match place {
+                                Place::Clause => Place::DirectArgument,
+                                Place::DirectArgument | Place::Subquery => place,
+                            };
+                            found = args.iter().find_map(|arg| self.find_in_expr(arg, place));
                         }
                         return Ok(WalkControl::SkipChildren);
                     }
-                    ast::Typed::WholeRow { table, .. } => {
-                        found = self.check_column(node, *table, None, in_subquery);
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    _ => {}
-                },
-                _ => {}
+                }
             }
-            Ok(WalkControl::Continue)
+            let Some(id) = table_id_of_node(node) else {
+                return Ok(WalkControl::Continue);
+            };
+            if matches!(node, Expr::SubqueryResult { .. }) {
+                found = self.find_in_plan(self.subqueries.plan(id));
+                return Ok(WalkControl::Continue);
+            }
+            found = self.check_column(node, id, place);
+            Ok(WalkControl::SkipChildren)
         })
         .expect("the visitor does not fail");
         found
@@ -106,7 +95,7 @@ impl GroupedQuery<'_> {
                     limit
                         .iter()
                         .chain(offset)
-                        .find_map(|expr| self.find_in_expr(expr, true))
+                        .find_map(|expr| self.find_in_expr(expr, Place::Subquery))
                 }),
             Plan::RecursiveCte(cte) => self
                 .find_in_plan(&cte.initial_query)
@@ -193,7 +182,7 @@ impl GroupedQuery<'_> {
             .chain(limit.as_deref())
             .chain(offset.as_deref());
         exprs
-            .find_map(|expr| self.find_in_expr(expr, true))
+            .find_map(|expr| self.find_in_expr(expr, Place::Subquery))
             .or_else(|| {
                 table_references.joined_tables().iter().find_map(|table| {
                     let Table::FromClauseSubquery(subquery) = &table.table else {
@@ -204,33 +193,40 @@ impl GroupedQuery<'_> {
             })
     }
 
-    /// Returns the column `node` when it is an ungrouped column of the grouped query. `column` is
-    /// its position, or None for the row and the row ID.
+    /// Returns the column that `node` reads from `table` when it is an ungrouped column of the
+    /// grouped query.
     fn check_column(
         &self,
         node: &Expr,
         table: TableInternalId,
-        column: Option<usize>,
-        in_subquery: bool,
+        place: Place,
     ) -> Option<UngroupedColumn> {
         let table = self.tables.find_joined_table_by_internal_id(table)?;
         if self.is_grouped(node) || self.groups_by_primary_key(table) {
             return None;
         }
-        let column = match (column, node) {
-            (Some(column), _) => table
+        let column = match node {
+            Expr::Column {
+                database: _database,
+                table: _table,
+                column,
+                is_rowid_alias: _is_rowid_alias,
+            } => table
                 .table
-                .get_column_at(column)
+                .get_column_at(*column)
                 .expect("binding found the column in the table")
                 .name
                 .clone(),
-            (None, Expr::RowId { .. }) => "ctid".to_string(),
-            (None, _) => "*".to_string(),
+            Expr::RowId {
+                database: _database,
+                table: _table,
+            } => "ctid".to_string(),
+            _ => "*".to_string(),
         };
         Some(UngroupedColumn {
             table: table.identifier.to_string(),
             column,
-            in_subquery,
+            place,
         })
     }
 

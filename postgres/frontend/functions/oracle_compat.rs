@@ -260,6 +260,7 @@ fn dobyteatrim<'a>(string: &'a [u8], set: &[u8], doltrim: bool, dortrim: bool) -
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use crate::functions::varlena::testing::*;
 
     #[test]
@@ -1175,9 +1176,7 @@ mod tests {
             err_full(symbol, 0, &[t("Ab")], "42P22", &message, None, hint);
             for collation in [EN_US, UND_X_ICU] {
                 let result = call(symbol, collation, &[t("Ab")]);
-                assert!(
-                    matches!(result, Err(turso_core::LimboError::Dialect(error)) if error.code == "0A000")
-                );
+                assert_eq!(PgError::expect(&result.unwrap_err()).code, "0A000");
             }
         }
     }

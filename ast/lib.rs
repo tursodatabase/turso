@@ -431,6 +431,11 @@ pub struct TableInternalId(usize);
 impl TableInternalId {
     /// used in generated columns to signify "the table that the column belongs to"
     pub const SELF_TABLE: Self = Self(0);
+    /// The OLD row in the typed WHEN condition of a trigger, which reads no other table than the
+    /// OLD and NEW rows.
+    pub const OLD_ROW: Self = Self(1);
+    /// The NEW row in the typed WHEN condition of a trigger.
+    pub const NEW_ROW: Self = Self(2);
 
     pub const fn is_self_table(&self) -> bool {
         self.0 == 0
@@ -1400,9 +1405,10 @@ pub enum As {
     ImplicitColumnName(Name),
     /// The name, as written, of a column reference that a rewrite replaced
     /// before planning, such as a trigger's `NEW.x` or `OLD.x` (not
-    /// serialized to SQL). A FROM subquery or a CTE names its column by it,
-    /// as it names a column reference by its name as written. It is not an
-    /// alias: ORDER BY terms do not match it.
+    /// serialized to SQL). A FROM subquery and a CTE name their column by
+    /// it, as they name a column reference by its name as written, and a
+    /// typed statement names its result column by it. It is not an alias:
+    /// ORDER BY terms do not match it.
     ReplacedColumnName(Name),
 }
 

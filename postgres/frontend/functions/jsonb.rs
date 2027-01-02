@@ -1353,6 +1353,7 @@ fn jsonb_float8(call: &Call<'_>) -> Result<Value> {
 mod tests {
     use super::test_values::CASES;
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::json::tests::{
         aggregate, call_typed, error_typed, jsonb, num, t, BOOL, BPCHAR, BYTEA, CHAR, FLOAT4,
@@ -1361,7 +1362,7 @@ mod tests {
     };
     use crate::functions::rowtypes::heap_form_tuple;
     use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
-    use crate::functions::tests::{error_of, i, run};
+    use crate::functions::tests::{error_of, i, run, Raised};
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -1510,15 +1511,12 @@ mod tests {
         assert_eq!(run_deep(arrays(300)).unwrap(), 600);
         let objects = format!("{}1{}", "{\"a\":".repeat(300), "}".repeat(300));
         assert_eq!(run_deep(objects).unwrap(), 2101);
-        match run_deep(arrays(1_000_000)).unwrap_err() {
-            LimboError::Dialect(error) => {
-                assert_eq!(
-                    (error.code, error.message.as_str()),
-                    ("54001", "stack depth limit exceeded")
-                );
-            }
-            other => panic!("{other:?}"),
-        }
+        let error = run_deep(arrays(1_000_000)).unwrap_err();
+        let error = PgError::expect(&error);
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            ("54001", "stack depth limit exceeded")
+        );
     }
 
     /// `select to_jsonb(1::int4), to_jsonb(-5::int2), ..`.
@@ -1561,7 +1559,11 @@ mod tests {
         }
         let error = error_typed("to_jsonb", &[(JSON, t("{\"a\":"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.detail.as_deref()),
+            (
+                error.code.as_str(),
+                error.message.as_str(),
+                error.detail.as_deref()
+            ),
             (
                 "22P02",
                 "invalid input syntax for type json",
@@ -1596,7 +1598,7 @@ mod tests {
         assert_eq!(error_typed("to_jsonb", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_jsonb", &[(INVALID_OID, i(0))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine input data type")
         );
     }
@@ -1660,7 +1662,7 @@ mod tests {
     fn jsonb_build_object_refuses_a_bad_key() {
         let error = error_typed("jsonb_build_object", &[(UNKNOWN, t("a"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.hint.as_deref()),
+            (error.code.as_str(), error.message.as_str(), error.hint.as_deref()),
             (
                 "22023",
                 "argument list must have even number of elements",
@@ -1679,7 +1681,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "argument 3: key must not be null")
         );
         for (oid, key) in [
@@ -1689,7 +1691,7 @@ mod tests {
         ] {
             let error = error_typed("jsonb_build_object", &[(oid, key), (INT4, i(1))]);
             assert_eq!(
-                (error.code, error.message.as_str()),
+                (error.code.as_str(), error.message.as_str()),
                 (
                     "22023",
                     "key value must be scalar, not array, composite, or json"
@@ -1720,11 +1722,10 @@ mod tests {
         final_function: &str,
         types: &[Oid],
         rows: &[&[Value]],
-    ) -> (&'static str, String) {
-        match aggregate(transition, final_function, types, rows).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    ) -> Raised {
+        aggregate(transition, final_function, types, rows)
+            .unwrap_err()
+            .into()
     }
 
     /// `select jsonb_agg(x) from (values (1),(null),(3)) v(x)` and the

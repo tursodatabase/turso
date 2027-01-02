@@ -1,6 +1,7 @@
 use crate::attributes::{index_column_type, index_expression_type, AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
+use crate::classes::ClassKind;
 use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
@@ -112,20 +113,49 @@ impl Dialect for PostgresDialect {
             let function = data.function(schema)?;
             // CREATE TRIGGER takes only a trigger function, and CREATE OR REPLACE
             // FUNCTION keeps the return type of a function.
-            let Some(returned) = function.definition.trigger_body() else {
+            let Some(body) = function.definition.trigger_body() else {
                 return Err(LimboError::Corrupt(format!(
                     "trigger \"{}\" executes function {}, which is not a trigger function",
                     trigger.name, function.name
                 )));
             };
-            return crate::plpgsql::write_trigger_body(returned, trigger, builder);
+            return crate::plpgsql::write_trigger_body(
+                body,
+                function.definition.volatility,
+                trigger,
+                builder,
+            );
         }
-        // tursopg creates no trigger in sqlite_schema, so such a trigger comes
-        // from another frontend. Its commands are SQLite commands.
-        Err(LimboError::NotSupported(
-            "triggers are not supported".to_string(),
-        ))
+        Err(sqlite_trigger_error())
     }
+
+    fn trigger_condition(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        trigger: &turso_core::schema::Trigger,
+    ) -> Result<Option<turso_core::dialect::TriggerCondition>> {
+        let Some(data) = crate::triggers::PgTriggerData::of(trigger) else {
+            return Err(sqlite_trigger_error());
+        };
+        let Some(when) = &data.when else {
+            return Ok(None);
+        };
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table.name.as_str()))
+            .expect("the table of a trigger of pg_trigger has a class row");
+        // The load of the schema state checks that the table has the columns.
+        // The trigger depends on them, so the table keeps them while it has
+        // the trigger.
+        let condition = when
+            .analyzed(&class.columns)
+            .expect("the table has the columns that the WHEN condition reads");
+        Ok(Some(turso_core::dialect::TriggerCondition::Analyzed(
+            condition,
+        )))
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -304,7 +334,7 @@ impl Dialect for PostgresDialect {
     ) -> LimboError {
         // FIXME(pg-engine-errors): `sqlstate` falls back to XX000 for some variants. Match
         // on `LimboError` variants once it has no default.
-        if crate::error::sqlstate(cause).starts_with("XX") {
+        if crate::error::sqlstate(cause).as_str().starts_with("XX") {
             return malformed;
         }
         let malformed = match malformed {
@@ -435,16 +465,16 @@ impl Dialect for PostgresDialect {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+        event: &turso_core::trigger_body::FiringEvent<'_>,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
         // The triggers of pg_trigger, and the triggers of sqlite_schema, which
         // compile_trigger_body refuses: a statement does not skip them.
-        let class = crate::classes::class_catalog(schema)
-            .and_then(|classes| classes.get_by_name(namespace, table));
-        class
-            .into_iter()
-            .flat_map(|class| class.reltriggers.iter())
-            .map(|(trigger, _)| Arc::clone(trigger))
-            .chain(schema.get_triggers_for_table(namespace, table).cloned())
+        let of_sqlite_schema = schema
+            .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event));
+        crate::triggers::fired_triggers(schema, namespace, table, event)
+            .chain(of_sqlite_schema)
+            .cloned()
             .collect()
     }
 
@@ -763,6 +793,13 @@ impl PostgresDialect {
     }
 }
 
+/// The error of a statement that fires a trigger of `sqlite_schema`. tursopg
+/// creates no such trigger, so it comes from another frontend, and its WHEN
+/// condition and its commands are in the SQL of SQLite.
+fn sqlite_trigger_error() -> LimboError {
+    LimboError::NotSupported("triggers are not supported".to_string())
+}
+
 impl DialectChecks for PostgresDialect {
     // transformColumnRef reads a name that is no column and names a table of the query as the
     // row of the table (transformWholeRowRef).
@@ -880,23 +917,29 @@ impl DialectChecks for PostgresDialect {
         let Some(turso_core::dialect::UngroupedColumn {
             table,
             column,
-            in_subquery,
+            place,
         }) = find()?
         else {
             return Ok(());
         };
-        Err(sqlstate_error(
-            ERRCODE_GROUPING_ERROR,
-            if in_subquery {
-                format!("subquery uses ungrouped column \"{table}.{column}\" from outer query")
-            } else {
+        use turso_core::dialect::UngroupedColumnPlace as Place;
+        let (message, detail) = match place {
+            Place::Clause | Place::DirectArgument => (
                 format!(
                     "column \"{table}.{column}\" must appear in the GROUP BY clause or be used in \
                      an aggregate function"
-                )
-            },
-            None,
-        ))
+                ),
+                (place == Place::DirectArgument).then(|| {
+                    "Direct arguments of an ordered-set aggregate must use only grouped columns."
+                        .to_string()
+                }),
+            ),
+            Place::Subquery => (
+                format!("subquery uses ungrouped column \"{table}.{column}\" from outer query"),
+                None,
+            ),
+        };
+        Err(sqlstate_error(ERRCODE_GROUPING_ERROR, message, detail))
     }
 
     fn check_new_foreign_key(
@@ -1471,11 +1514,11 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
                 // As in pg_class, the query of CREATE TABLE ... AS does not
                 // see the table that its statement creates, which the
                 // schema does not have yet.
-                RelationKind::Table => {
+                ClassKind::Table => {
                     schema.get_btree_table(class.relnamespace, &class.relname)?;
                     false
                 }
-                RelationKind::View => true,
+                ClassKind::View => true,
                 _ => return None,
             };
             let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
@@ -3366,31 +3409,9 @@ fn push_check_column_numbers(
     .expect("collecting the columns of a CHECK expression does not fail");
 }
 
-/// The name of relation `name` of `namespace` as PostgreSQL writes it in
-/// definitions and messages: bare when the search path finds this relation
-/// by that name, and qualified with its schema otherwise, each part quoted
-/// where needed. A table is named as it was created, as pg_class shows it.
-pub(crate) fn relation_name(
-    conn: &Connection,
-    schema: &Schema,
-    namespace: NamespaceId,
-    name: &str,
-) -> String {
-    let class = crate::classes::class_catalog(schema)
-        .and_then(|catalog| catalog.get_by_name(namespace, name));
-    if let Some(class) = class {
-        return class_name(conn, schema, class);
-    }
-
-    format!(
-        "{}.{}",
-        quote_identifier(schema_name_of(schema, namespace)),
-        quote_identifier(&declared_relation_name(schema, namespace, name))
-    )
-}
-
-/// The name of the relation of the pg_class row `class`, as
-/// [relation_name] writes it.
+/// The name of the relation of the pg_class row `class` as PostgreSQL writes it in definitions
+/// and messages: bare when the search path finds this relation by that name, and qualified with
+/// its schema otherwise, each part quoted where needed.
 pub(crate) fn class_name(
     conn: &Connection,
     schema: &Schema,
@@ -3406,19 +3427,6 @@ pub(crate) fn class_name(
         quote_identifier(schema_name_of(schema, class.relnamespace)),
         quote_identifier(&class.relname)
     )
-}
-
-/// The bare name of relation `name` of `namespace`, as it was declared.
-fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -> String {
-    crate::classes::class_catalog(schema)
-        .and_then(|catalog| catalog.get_by_name(namespace, name))
-        .map(|class| class.relname.clone())
-        .or_else(|| {
-            schema
-                .get_btree_table(namespace, name)
-                .map(|table| table.name.as_str().to_string())
-        })
-        .unwrap_or_else(|| name.to_string())
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
@@ -3734,7 +3742,7 @@ fn catalog_indexes(schema: &Schema) -> Vec<CatalogIndex> {
 fn catalog_index_by_oid(schema: &Schema, oid: i64) -> Option<CatalogIndex> {
     let classes = crate::classes::class_catalog(schema)?;
     let class = classes.get_by_oid(oid)?;
-    if class.relkind != RelationKind::Index {
+    if class.relkind != ClassKind::Index {
         return None;
     }
     let table_class = classes.get_by_oid(class.relindrelid)?;

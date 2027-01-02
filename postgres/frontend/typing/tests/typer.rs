@@ -5,6 +5,7 @@
 //! `Unresolved` node yet.
 
 use super::common;
+use crate::error::PgError;
 
 use common::*;
 use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
@@ -2109,7 +2110,7 @@ fn refusals() {
         let error = t
             .typer_only(expr)
             .expect_err("the typer refuses the expression");
-        let error = dialect_error(&error);
+        let error = PgError::expect(&error);
         assert_eq!(
             error.code,
             errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -2627,7 +2628,7 @@ fn catalog_lookups() {
     );
     // PostgreSQL casts to the polymorphic type anyarray here, which the typer cannot do.
     assert_eq!(
-        dialect_error(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
+        PgError::expect(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
         errcodes::ERRCODE_FEATURE_NOT_SUPPORTED
     );
     // The server's default search_path, "$user", public, gives pg_catalog and public.

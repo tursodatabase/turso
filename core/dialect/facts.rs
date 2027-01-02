@@ -84,6 +84,15 @@ pub struct NameFacts {
     /// (ORDER BY nosuch)`, `WINDOW w AS (), w AS ()`, and `WINDOW w AS (nosuch)`. For `SELECT
     /// count(*) OVER (ORDER BY nope2) FROM t WHERE nope1 = 1`, PostgreSQL reports `nope1`.
     pub checks_window_clause: bool,
+
+    /// Whether the body of a trigger looks up a table as a statement of the session does: a name
+    /// without a qualifier by the search path, and each name with the USAGE checks of the role
+    /// that fires the trigger. If not, the body finds a table without a qualifier in the database
+    /// of the trigger, and checks no USAGE, as the body of a stored view. Example: a trigger on
+    /// `s.t` whose function reads `u` reads `public.u` in PostgreSQL with the default search
+    /// path, and reads `p.u` only when the role has USAGE on `p`. In SQLite, a trigger of an
+    /// attached database reads the `u` of that database.
+    pub trigger_body_looks_up_tables_as_statement: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -246,6 +255,17 @@ pub struct WriteFacts {
     /// names. Example: after `CREATE TRIGGER a` and `CREATE TRIGGER b` on one table, PostgreSQL
     /// runs `a` first. SQLite runs the newest trigger first, so `b`.
     pub fires_triggers_in_name_order: bool,
+
+    /// Whether a statement computes the generated columns of the new row before its BEFORE
+    /// triggers, so that the triggers read their values in NEW. SQLite does, and computes them
+    /// again after the triggers. PostgreSQL computes them only after the BEFORE triggers, and
+    /// before the NOT NULL and CHECK constraints. Its triggers read NULL for them in NEW, and
+    /// the expressions read the values that the triggers set, and do not run for a row that a
+    /// trigger skips. Example: with `g int GENERATED ALWAYS AS (10 / b) STORED`, a BEFORE
+    /// INSERT trigger that returns NULL skips `INSERT INTO t VALUES (1, 0)` in PostgreSQL. In
+    /// SQLite, `g AS (abs(b))` fails with integer overflow for `b = -9223372036854775808`, also
+    /// when a trigger skips the row.
+    pub computes_generated_columns_before_triggers: bool,
 }
 
 /// What a database contains, and how its schema is loaded.
@@ -304,6 +324,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
         checks_window_clause: false,
+        trigger_body_looks_up_tables_as_statement: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
@@ -342,6 +363,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
+        computes_generated_columns_before_triggers: true,
     },
     schema: SchemaFacts {
         supports_namespaces: false,

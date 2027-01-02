@@ -1,12 +1,14 @@
 //! The CREATE TRIGGER and DROP TRIGGER statements that the frontend runs.
 //!
 //! tursopg supports a BEFORE trigger FOR EACH ROW on one of the events
-//! INSERT, UPDATE and DELETE, which executes a trigger function. A statement
-//! with another form gets an error with SQLSTATE 0A000 that names the form,
-//! before the frontend makes the checks of PostgreSQL.
+//! INSERT, UPDATE, UPDATE OF a list of columns and DELETE, with or without a
+//! WHEN condition, which executes a trigger function. A statement with
+//! another form gets an error with SQLSTATE 0A000 that names the form, before
+//! the frontend makes the checks of PostgreSQL.
 
 use crate::names::extract_key_columns;
 use crate::pg_query;
+use crate::translator::PostgreSQLTranslator;
 use crate::ParseError;
 use pg_query::protobuf::{node::Node, CreateTrigStmt, ObjectType};
 use pg_query::ParseResult;
@@ -31,8 +33,12 @@ pub type WrittenName = (Option<String>, String);
 #[derive(Debug, Clone)]
 pub struct PgCreateTriggerStmt {
     pub name: String,
+    /// The event. For `UPDATE OF`, the columns are the names that the
+    /// statement writes, in its order.
     pub event: ast::TriggerEvent,
     pub table: WrittenName,
+    /// The WHEN condition as the statement writes it.
+    pub when: Option<ast::Expr>,
     pub function: WrittenName,
     /// The arguments that the trigger gives the function, as text.
     pub arguments: Vec<String>,
@@ -71,10 +77,16 @@ pub(crate) fn try_extract_create_trigger(
         return Err(ParseError::not_supported("a cross-database reference"));
     }
     let schema = (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone());
+    let when = stmt
+        .when_clause
+        .as_deref()
+        .map(|when| PostgreSQLTranslator::new().translate_expr(when))
+        .transpose()?;
     Ok(Some(PgCreateTriggerStmt {
         name: stmt.trigname.clone(),
         event,
         table: (schema, relation.relname.clone()),
+        when,
         function,
         arguments: extract_key_columns(&stmt.args)?,
         sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
@@ -99,10 +111,6 @@ fn supported_event(stmt: &CreateTrigStmt) -> Result<ast::TriggerEvent, ParseErro
         Some("a TRUNCATE trigger")
     } else if stmt.events.count_ones() != 1 {
         Some("a trigger for more than one event")
-    } else if !stmt.columns.is_empty() {
-        Some("UPDATE OF in a trigger")
-    } else if stmt.when_clause.is_some() {
-        Some("a WHEN condition of a trigger")
     } else if !stmt.transition_rels.is_empty() {
         Some("REFERENCING in a trigger")
     } else {
@@ -111,13 +119,18 @@ fn supported_event(stmt: &CreateTrigStmt) -> Result<ast::TriggerEvent, ParseErro
     if let Some(form) = unsupported {
         return Err(ParseError::not_supported(form));
     }
-    Ok(match stmt.events {
-        TRIGGER_TYPE_INSERT => ast::TriggerEvent::Insert,
-        TRIGGER_TYPE_DELETE => ast::TriggerEvent::Delete,
-        TRIGGER_TYPE_UPDATE => ast::TriggerEvent::Update,
-        events => {
+    // The grammar gives a list of columns only to UPDATE: `UPDATE OF a, b`.
+    let columns = extract_key_columns(&stmt.columns)?;
+    Ok(match (stmt.events, columns.is_empty()) {
+        (TRIGGER_TYPE_INSERT, true) => ast::TriggerEvent::Insert,
+        (TRIGGER_TYPE_DELETE, true) => ast::TriggerEvent::Delete,
+        (TRIGGER_TYPE_UPDATE, true) => ast::TriggerEvent::Update,
+        (TRIGGER_TYPE_UPDATE, false) => {
+            ast::TriggerEvent::UpdateOf(columns.into_iter().map(ast::Name::exact).collect())
+        }
+        (events, _) => {
             return Err(ParseError::internal_error(format!(
-                "CREATE TRIGGER with the events {events}"
+                "CREATE TRIGGER with the events {events} and the columns {columns:?}"
             )))
         }
     })

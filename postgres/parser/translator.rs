@@ -282,9 +282,9 @@ impl PostgreSQLTranslator {
             NodeRef::TruncateStmt(truncate) => self.translate_truncate(truncate)?,
             NodeRef::ViewStmt(_) => self.translate_create_view()?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
-            NodeRef::CreateEnumStmt(_) => {
+            NodeRef::CreateEnumStmt(_) | NodeRef::CompositeTypeStmt(_) => {
                 return Err(ParseError::internal_error(
-                    "the frontend runs CREATE TYPE ... AS ENUM itself",
+                    "the frontend runs CREATE TYPE itself",
                 ))
             }
             NodeRef::AlterEnumStmt(_) => {
@@ -1045,19 +1045,7 @@ impl PostgreSQLTranslator {
             },
             _ => None,
         };
-        let mut col_type = self.translate_type_name(type_name)?;
-        // attndims keeps the number of array bounds, though the type ignores it.
-        col_type.array_dimensions = u32::try_from(type_name.array_bounds.len())
-            .ok()
-            .filter(|dimensions| *dimensions <= ast::MAX_ARRAY_DIMENSIONS)
-            // FIXME(pg-array-dims): PostgreSQL takes any number of array bounds. Core
-            // keeps at most MAX_ARRAY_DIMENSIONS. A wider attndims removes this.
-            .ok_or_else(|| {
-                ParseError::not_supported(format!(
-                    "a column type with more than {} array bounds",
-                    ast::MAX_ARRAY_DIMENSIONS
-                ))
-            })?;
+        let mut col_type = self.translate_attribute_type_name(type_name)?;
         if let Some(serial_type) = serial_type {
             if col_type.array_dimensions > 0 {
                 return Err(ParseError::sqlstate(
@@ -6199,7 +6187,7 @@ fn cast_or_case_name(node: &pg_query::protobuf::Node) -> Option<String> {
 fn reject_duplicate_columns<'a>(
     names: impl IntoIterator<Item = &'a str>,
     what: &str,
-    sqlstate: &'static str,
+    sqlstate: crate::SqlState,
 ) -> Result<(), ParseError> {
     let mut seen = std::collections::HashSet::new();
     for name in names {
@@ -6952,7 +6940,8 @@ fn validate_generation_expression(
     expr: &pg_query::protobuf::Node,
     table: &GenerationTable<'_>,
 ) -> Result<(), ParseError> {
-    let error = |sqlstate: &'static str, message: String| ParseError::sqlstate(sqlstate, message);
+    let error =
+        |sqlstate: crate::SqlState, message: String| ParseError::sqlstate(sqlstate, message);
     let Some(root) = expr.node.as_ref() else {
         return Ok(());
     };
@@ -6991,7 +6980,8 @@ fn validate_column_reference(
     column: &pg_query::protobuf::ColumnRef,
     table: &GenerationTable<'_>,
 ) -> Result<(), ParseError> {
-    let error = |sqlstate: &'static str, message: String| ParseError::sqlstate(sqlstate, message);
+    let error =
+        |sqlstate: crate::SqlState, message: String| ParseError::sqlstate(sqlstate, message);
     let names: Vec<&str> = column
         .fields
         .iter()
@@ -8813,6 +8803,15 @@ pub enum FunctionBody {
     /// compiler of PostgreSQL gives for the function. tursopg defines only
     /// trigger functions in PL/pgSQL, which PostgreSQL runs only as triggers.
     Plpgsql(Box<pg_query::protobuf::PLpgSqlFunction>),
+    /// The body of a function in PL/pgSQL that does not compile, with the
+    /// error of the compiler. PostgreSQL compiles the body after it checks
+    /// the function against the catalog, so the frontend reports the error
+    /// after these checks.
+    PlpgsqlDoesNotCompile {
+        sqlstate: crate::SqlState,
+        message: String,
+        hint: Option<String>,
+    },
 }
 
 /// What CREATE FUNCTION says about how the planner may treat a function.
@@ -8879,7 +8878,7 @@ fn try_extract_create_function(
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
         return Ok(None);
     };
-    let plpgsql_function = crate::create_function::check_create_function(create, sql)?;
+    let plpgsql_body = crate::create_function::check_create_function(create, sql)?;
     let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
         [name] => (None, name.clone()),
         [schema, name] => (Some(schema.clone()), name.clone()),
@@ -8909,7 +8908,7 @@ fn try_extract_create_function(
             "an uppercase letter in the function or schema name of CREATE FUNCTION",
         ));
     }
-    let definition = function_definition(create, plpgsql_function)?;
+    let definition = function_definition(create, plpgsql_body)?;
     Ok(Some(PgCreateFunctionStmt {
         schema,
         name,
@@ -8919,14 +8918,14 @@ fn try_extract_create_function(
     }))
 }
 
-/// What `create` defines. `plpgsql_function` is the tree of the PL/pgSQL
-/// compiler for a function in PL/pgSQL. Gives an internal error for a part
+/// What `create` defines. `plpgsql_body` is the body that the PL/pgSQL
+/// compiler gives for a function in PL/pgSQL. Gives an internal error for a part
 /// of the statement that it cannot read. For the statement of a user,
 /// [`crate::create_function::check_create_function`] reports such a part
 /// first, with the error of PostgreSQL.
 fn function_definition(
     create: &pg_query::protobuf::CreateFunctionStmt,
-    plpgsql_function: Option<pg_query::protobuf::PLpgSqlFunction>,
+    plpgsql_body: Option<FunctionBody>,
 ) -> Result<FunctionDefinition, ParseError> {
     use pg_query::protobuf::node::Node;
 
@@ -8988,10 +8987,8 @@ fn function_definition(
     }
     let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
     let body = if is_plpgsql {
-        let function = plpgsql_function.ok_or_else(|| {
-            ParseError::internal_error("a PL/pgSQL function that did not compile")
-        })?;
-        FunctionBody::Plpgsql(Box::new(function))
+        plpgsql_body
+            .ok_or_else(|| ParseError::internal_error("a PL/pgSQL function that did not compile"))?
     } else {
         FunctionBody::Sql(translator.translate_function_body(&source)?)
     };
@@ -9866,6 +9863,16 @@ pub(crate) fn one_selected_value(parse_result: &ParseResult) -> Option<&pg_query
     else {
         return None;
     };
+    one_value(select)
+}
+
+/// The expression of `select` when it is one SELECT of one expression, other
+/// than `*`, without another clause.
+pub(crate) fn one_value(
+    select: &pg_query::protobuf::SelectStmt,
+) -> Option<&pg_query::protobuf::Node> {
+    use pg_query::protobuf::node::Node;
+
     if !crate::policy_condition::is_one_value(select) {
         return None;
     }

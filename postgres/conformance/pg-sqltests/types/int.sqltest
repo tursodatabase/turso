@@ -413,6 +413,40 @@ test bigint-primary-key-refuses-an-upsert-to-null {
 @sqlstate 23502
 expect error {}
 
+# ON CONFLICT DO UPDATE converts its values to the column types before it
+# checks NOT NULL, also of the key.
+test upsert-converts-values-before-the-not-null-check-of-the-key {
+    CREATE TABLE t (id int PRIMARY KEY, c smallint);
+    INSERT INTO t VALUES (1, 1);
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET id = NULL, c = 99999;
+}
+@sqlstate 22003
+expect error {
+    smallint out of range
+}
+
+# ON CONFLICT DO UPDATE checks NOT NULL in the order of the columns, also of
+# the key, so the error names the first column that is NULL.
+test upsert-checks-not-null-of-the-key-in-column-order {
+    CREATE TABLE t (id int PRIMARY KEY, c int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET c = NULL, id = NULL;
+}
+@sqlstate 23502
+expect error {
+    null value in column "id" of relation "t" violates not-null constraint
+}
+
+test upsert-checks-not-null-in-column-order-before-the-key {
+    CREATE TABLE t (c int NOT NULL, id int PRIMARY KEY);
+    INSERT INTO t VALUES (1, 1);
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET id = NULL, c = NULL;
+}
+@sqlstate 23502
+expect error {
+    null value in column "c" of relation "t" violates not-null constraint
+}
+
 test bigint-primary-key-upsert-and-update {
     CREATE TABLE t (id bigint PRIMARY KEY, v text);
     INSERT INTO t VALUES (1, 'a'), (2, 'b');

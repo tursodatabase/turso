@@ -595,6 +595,21 @@ pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
     kinds_can_match(expr1, expr2) && exprs_match(expr1, expr2, true, None)
 }
 
+/// Keeps the first of equal `keys`, as PostgreSQL does for the keys of ORDER BY, GROUP BY and
+/// DISTINCT ON.
+pub(crate) fn without_repeated_keys<K>(
+    keys: impl IntoIterator<Item = K>,
+    is_same_key: impl Fn(&K, &K) -> bool,
+) -> Vec<K> {
+    let mut kept: Vec<K> = Vec::new();
+    for key in keys {
+        if !kept.iter().any(|first| is_same_key(first, &key)) {
+            kept.push(key);
+        }
+    }
+    kept
+}
+
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
 pub(crate) fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
     exprs_match(expr1, expr2, false, None)
@@ -2108,11 +2123,16 @@ mod visit_mut {
         V: FnMut(&mut ast::Expr) -> Result<()>,
     {
         visitor(expr)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            visit_select_mut(select, visitor)?;
+        match expr {
+            ast::Expr::Subquery(select)
+            | ast::Expr::Exists(select)
+            | ast::Expr::InSelect { rhs: select, .. } => visit_select_mut(select, visitor)?,
+            ast::Expr::Unresolved(node) => {
+                if let ast::Unresolved::ArraySubLink(select) = &mut **node {
+                    visit_select_mut(select, visitor)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2124,10 +2144,11 @@ pub(crate) fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -
     if visitor.report_target_tables() {
         visitor.trigger_table(trigger)?;
     }
-    if let Some(when_clause) = &trigger.when_clause {
+    let data = SqliteTriggerData::of(trigger);
+    if let Some(when_clause) = &data.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
     }
-    for command in &SqliteTriggerData::of(trigger).commands {
+    for command in &data.commands {
         visit_trigger_cmd(command, visitor)?;
     }
     Ok(())

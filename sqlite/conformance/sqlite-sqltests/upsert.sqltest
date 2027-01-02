@@ -2050,3 +2050,24 @@ test upsert-target-with-fewer-columns-than-repeated-key {
 expect error {
     ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }
+
+# DO UPDATE checks NOT NULL in the order of the columns of the table, as
+# sqlite3GenerateConstraintChecks does, not in the order of the SET list.
+test upsert-not-null-checks-columns-in-table-order {
+    CREATE TABLE t(a NOT NULL, b NOT NULL, c UNIQUE);
+    INSERT INTO t VALUES (1, 2, 3);
+    INSERT INTO t VALUES (1, 2, 3) ON CONFLICT(c) DO UPDATE SET b = NULL, a = NULL;
+}
+expect error {
+    NOT NULL constraint failed: t.a
+}
+
+test upsert-not-null-checks-columns-in-table-order-with-trigger {
+    CREATE TABLE t(a NOT NULL, b NOT NULL, c UNIQUE);
+    INSERT INTO t VALUES (1, 2, 3);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT 1; END;
+    INSERT INTO t VALUES (1, 2, 3) ON CONFLICT(c) DO UPDATE SET b = NULL, a = NULL;
+}
+expect error {
+    NOT NULL constraint failed: t.a
+}

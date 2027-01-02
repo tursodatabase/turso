@@ -231,7 +231,7 @@ impl StartupHandler for UtcOnlyStartupHandler {
             if let Some(error) = refused {
                 let mut info = ErrorInfo::new(
                     "FATAL".to_owned(),
-                    error.sqlstate.to_owned(),
+                    error.sqlstate.to_string(),
                     error_field_value(&error.message),
                 );
                 if error.sqlstate == ERRCODE_FEATURE_NOT_SUPPORTED {
@@ -397,7 +397,7 @@ where
                 [
                     (b'S', "WARNING"),
                     (b'V', "WARNING"),
-                    (b'C', warning.sqlstate),
+                    (b'C', warning.sqlstate.as_str()),
                     (b'M', warning.message),
                 ]
                 .into_iter()
@@ -881,7 +881,7 @@ fn binary_formats(format: &Format, count: usize, kind: &str) -> PgWireResult<Vec
         .collect()
 }
 
-fn wire_error(sqlstate: &'static str, message: String) -> PgWireError {
+fn wire_error(sqlstate: turso_pg_parser::SqlState, message: String) -> PgWireError {
     pg_error(sqlstate_error(sqlstate, message, None).into())
 }
 
@@ -2228,7 +2228,7 @@ mod tests {
         let events = execute_with_text_parameter(&mut client, "SELECT $1::int", "2.5");
         assert_eq!(
             error_sqlstate(&events),
-            Some(ERRCODE_INVALID_TEXT_REPRESENTATION),
+            Some(ERRCODE_INVALID_TEXT_REPRESENTATION.as_str()),
             "{events:?}"
         );
     }
@@ -2243,7 +2243,7 @@ mod tests {
             execute_with_text_parameter(&mut client, "INSERT INTO fraction VALUES ($1)", "2.5");
         assert_eq!(
             error_sqlstate(&events),
-            Some(ERRCODE_INVALID_TEXT_REPRESENTATION),
+            Some(ERRCODE_INVALID_TEXT_REPRESENTATION.as_str()),
             "{events:?}"
         );
         assert_row_count(&mut client, "fraction", "0");
@@ -2308,7 +2308,7 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
-    fn sqlstate(error: PgWireError) -> &'static str {
+    fn sqlstate(error: PgWireError) -> turso_pg_parser::SqlState {
         let PgWireError::ApiError(error) = error else {
             panic!("not an SQL error: {error:?}");
         };

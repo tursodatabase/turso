@@ -1,11 +1,10 @@
 //! Tests of the parser and the writers. Each expected value is from
 //! PostgreSQL 18.
 
-use turso_core::LimboError;
-
 use std::collections::HashMap;
 
 use super::cases::*;
+use crate::error::PgError;
 use crate::functions::datum;
 use crate::functions::tests::row_of;
 use crate::functions::timestamp::tests::{evaluate, in_zone_at};
@@ -24,8 +23,10 @@ fn check(cases: &[Case], session: &FixedSession, input: &str, output: &str) {
             .and_then(|value| oid_function_call(output, &Site::DIRECT, session, &[value]));
         let got = match &got {
             Ok(value) => Ok(datum::get_text(value)),
-            Err(LimboError::Dialect(error)) => Err((error.code, error.message.as_str())),
-            Err(other) => panic!("{other:?}"),
+            Err(error) => {
+                let error = PgError::expect(error);
+                Err((error.code.as_str(), error.message.as_str()))
+            }
         };
         if got != *expected {
             failures.push(format!("{text:?}: {got:?}, not {expected:?}"));
@@ -86,8 +87,10 @@ fn dst_next_to_an_abbreviation_of_the_session_zone() {
             .and_then(|value| oid_function_call(output, &Site::DIRECT, &session, &[value]));
         let got = match &got {
             Ok(value) => Ok(datum::get_text(value)),
-            Err(LimboError::Dialect(error)) => Err((error.code, error.message.as_str())),
-            Err(other) => panic!("{other:?}"),
+            Err(error) => {
+                let error = PgError::expect(error);
+                Err((error.code.as_str(), error.message.as_str()))
+            }
         };
         assert_eq!(got, *expected, "{text:?} in {timezone}");
     }

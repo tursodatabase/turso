@@ -36,7 +36,7 @@ pub(crate) enum TxRole {
 /// A WARNING that did not stop its statement. The server sends it as a NoticeResponse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warning {
-    pub sqlstate: &'static str,
+    pub sqlstate: turso_pg_parser::SqlState,
     pub message: &'static str,
     pub hint: Option<&'static str>,
 }

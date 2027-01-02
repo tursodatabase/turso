@@ -709,6 +709,8 @@ PgQueryFingerprintResult pg_query_fingerprint_with_opts(const char* input, int p
 		if (n < 0 || n >= 17) {
 			PgQueryError* error = malloc(sizeof(PgQueryError));
 			error->message = strdup("Failed to output fingerprint string due to snprintf failure");
+			error->sqlerrcode = ERRCODE_INTERNAL_ERROR;
+			error->hint = NULL;
 			result.error = error;
 		}
 	}
@@ -734,6 +736,7 @@ void pg_query_free_fingerprint_result(PgQueryFingerprintResult result)
 		free(result.error->message);
 		free(result.error->filename);
 		free(result.error->funcname);
+		free(result.error->hint);
 		free(result.error);
 	}
 

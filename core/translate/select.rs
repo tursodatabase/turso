@@ -79,6 +79,9 @@ pub(super) enum QueryUse<'a, 'c> {
     SetOperationArm,
     /// An INSERT stores the rows. Binding converts each value to the type of its column.
     InsertSource(InsertTargetColumn<'a, 'c>),
+    /// A trigger assigns the one value to a column of NEW. The caller converts it with
+    /// [assign_query_value].
+    AssignedValue,
 }
 
 /// Finds the column that an INSERT value goes to, from the number of values in a row and the
@@ -170,6 +173,30 @@ pub(super) fn assign_insert_source(
         typing.assign_insert_value(&mut column.expr, target, Some(&*table_references))?;
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
+    Ok(())
+}
+
+/// Casts the one value of `plan`, a SELECT of one value without FROM, to the type of
+/// `target`, with the typer. Example: the value of the PL/pgSQL assignment `NEW.n := '7'`
+/// becomes 7 for an int4 column.
+pub(super) fn assign_query_value(
+    plan: &mut Plan,
+    target: &crate::dialect::AssignTarget<'_>,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    let Plan::Select(select) = plan else {
+        unreachable!("the value of an assignment is a SELECT of one value");
+    };
+    let SelectPlan {
+        result_columns,
+        table_references,
+        ..
+    } = &mut **select;
+    let [column] = result_columns.as_mut_slice() else {
+        unreachable!("the value of an assignment is a SELECT of one value");
+    };
+    typing.coerce_to_column(&mut column.expr, target, Some(&*table_references))?;
+    column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     Ok(())
 }
 
@@ -367,7 +394,9 @@ pub(super) fn bind_select_arms(
                         QueryUse::Query => ResultListUse::Query,
                         QueryUse::SetOperationInput => ResultListUse::SetOperationInput,
                         QueryUse::SetOperationArm => ResultListUse::SetOperationArm,
-                        QueryUse::InsertSource(_) => ResultListUse::InsertSource,
+                        QueryUse::InsertSource(_) | QueryUse::AssignedValue => {
+                            ResultListUse::InsertSource
+                        }
                     },
                     &select.table_references,
                 )?,
@@ -1400,6 +1429,14 @@ pub(super) fn plan_bound_select(
         let is_aggregate_query = has_group_by
             || plan.has_one_group()
             || plan.result_columns.iter().any(|c| c.contains_aggregates);
+        // An EXISTS query drops these terms, so no later code reports the misuse.
+        if !is_aggregate_query {
+            for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
+                if let Some(name) = first_aggregate_without_over_clause(expr, resolver)? {
+                    crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
+                }
+            }
+        }
         let has_from = !plan.table_references.joined_tables().is_empty();
         // A query without FROM makes one row, so SQLite's sqlite3WhereBegin
         // finds every ORDER BY term satisfied and never evaluates one. The
@@ -1620,7 +1657,7 @@ fn bind_group_by(
                         crate::dialect::ExprClauseKind::SortOrGroup,
                     ),
                     aliases: names.aliases,
-                    alias_is_result_column: names.alias_is_result_column,
+                    output_name_clause: names.by_output_name.then_some("GROUP BY"),
                     hides_enclosing_queries: names.hides_enclosing_queries,
                     ..*scope
                 },
@@ -1705,7 +1742,12 @@ fn bind_result_columns(
                         (None, Some(name.into_compact_string()), written_name)
                     }
                     Some(ast::As::ReplacedColumnName(name)) => {
-                        (None, None, Some(name.into_compact_string()))
+                        let name = name.into_compact_string();
+                        (
+                            None,
+                            resolver.typing.replaced_column_name(&name),
+                            Some(name),
+                        )
                     }
                     None => {
                         // A dialect can name a column without a name after a
@@ -1998,7 +2040,10 @@ fn bind_values(
 
     let insert_target = match query_use {
         QueryUse::InsertSource(target_column) => Some(target_column),
-        QueryUse::Query | QueryUse::SetOperationInput | QueryUse::SetOperationArm => None,
+        QueryUse::Query
+        | QueryUse::SetOperationInput
+        | QueryUse::SetOperationArm
+        | QueryUse::AssignedValue => None,
     };
     let mut non_from_clause_subqueries = vec![];
     bind_subqueries_from_values(
@@ -2207,12 +2252,13 @@ fn validate_expr_correct_column_counts(
 /// Binds an ORDER BY or DISTINCT ON term, like SQLite's resolveOrderGroupBy.
 /// In SQLite a term that is only a name, ignoring COLLATE, is a result alias
 /// before it is a column, and a name in any other term is a column before it
-/// is an alias. In PostgreSQL only a term that is only a name can name an
-/// alias. A term that is a column number is a copy of a bound result column,
-/// so it is not bound again.
+/// is an alias. In PostgreSQL only a term that is only a name can name a
+/// result column, by its alias or by the name that it has without one. A term
+/// that is a column number is a copy of a bound result column, so it is not
+/// bound again.
 fn bind_sort_term(
     expr: &mut ast::Expr,
-    clause: &str,
+    clause: &'static str,
     plan: &mut SelectPlan,
     scope: &BindScope,
     resolver: &Resolver,
@@ -2228,13 +2274,12 @@ fn bind_sort_term(
         complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
-    check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
     let is_name = sort_term_is_name(expr, resolver);
     let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
     let scope = BindScope {
         aliases: names.aliases,
         aliases_before_columns: is_name,
-        alias_is_result_column: names.alias_is_result_column,
+        output_name_clause: names.by_output_name.then_some(clause),
         hides_enclosing_queries: names.hides_enclosing_queries,
         completion: crate::translate::expr::FinishMode::Place(
             crate::dialect::ExprClauseKind::SortOrGroup,
@@ -2280,11 +2325,11 @@ pub(super) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
 /// The names that a term of a clause can read besides the FROM clause, as
 /// [BindScope] fields.
 pub(super) struct ClauseNames<'a> {
-    /// The result columns whose aliases the term can name.
+    /// The result columns that the term can name.
     pub(super) aliases: &'a [ResultSetColumn],
-    /// A term that names an alias is the result column itself, not a copy.
-    /// See [ResultAliases::WholeTerm].
-    alias_is_result_column: bool,
+    /// The term names a result column as in [ResultAliases::WholeTerm]. See
+    /// [BindScope::output_name_clause].
+    by_output_name: bool,
     /// The term cannot name the enclosing queries.
     pub(super) hides_enclosing_queries: bool,
 }
@@ -2305,7 +2350,7 @@ pub(super) fn clause_visibility<'a>(
     };
     ClauseNames {
         aliases,
-        alias_is_result_column: visibility.result_aliases == ResultAliases::WholeTerm,
+        by_output_name: visibility.result_aliases == ResultAliases::WholeTerm,
         hides_enclosing_queries: !visibility.enclosing_queries,
     }
 }
@@ -2513,32 +2558,6 @@ fn check_order_by_of_distinct_is_in_select_list(
         .dialect
         .checks()
         .check_distinct_order_by(&terms_are_result_columns)
-}
-
-fn check_sort_name_is_one_output_column(
-    expr: &ast::Expr,
-    clause: &str,
-    plan: &SelectPlan,
-    resolver: &Resolver,
-) -> Result<()> {
-    let dialect = &resolver.catalog.dialect;
-    let aliases = dialect.clause_scope(ClauseKind::OrderBy).result_aliases;
-    if aliases != ResultAliases::WholeTerm {
-        return Ok(());
-    }
-    let Some((name, indexes)) = result_columns_with_name(expr, plan, resolver) else {
-        return Ok(());
-    };
-    if let Some((&first, others)) = indexes.split_first() {
-        let first = &plan.result_columns[first].expr;
-        if others
-            .iter()
-            .any(|&other| !exprs_are_equivalent(first, &plan.result_columns[other].expr))
-        {
-            crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
