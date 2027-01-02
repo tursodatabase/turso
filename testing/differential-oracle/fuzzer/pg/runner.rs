@@ -14,7 +14,7 @@ use super::engine::{Engine, Outcome, PostgresEngine, StepResult, TursoEngine, Tx
 use super::introspect::{
     Catalog, DEFAULT_SCHEMA, SCHEMAS, catalog_to_schema, compare_catalogs, quote, read_catalog,
 };
-use super::oracle::{Verdict, compare_steps, row_multiset_difference};
+use super::oracle::{Verdict, compare_steps, row_multiset_difference, turso_rules_out};
 use crate::divergence::{Divergence, Failure, error_class};
 use crate::findings::{Findings, KnownFailures, Origin};
 use crate::fk_coverage::{FkCoverage, check_required_shapes};
@@ -361,6 +361,10 @@ pub struct PgLab {
     /// outside a transaction. The next script with the same setup and such
     /// a last statement runs on it, because the query changed nothing.
     reusable: Option<(Vec<String>, PgSession)>,
+    /// A tursopg database after a setup, with its transaction state, that
+    /// no statement changed since. [`Self::turso_outcome`] runs the next
+    /// query after the same setup on it.
+    turso_alone: Option<(Vec<String>, TursoEngine, TxState)>,
 }
 
 impl PgLab {
@@ -371,6 +375,7 @@ impl PgLab {
             avoided_gaps: config.avoided_gaps.clone(),
             postgres: None,
             reusable: None,
+            turso_alone: None,
         }
     }
 
@@ -479,6 +484,17 @@ impl Lab for PgLab {
         }
     }
 
+    fn shows(&mut self, repro: &Repro, target: &Divergence) -> bool {
+        // Most scripts of a shrink are not valid SQL, or they do not fail.
+        // tursopg runs in this process, so it shows that first, and only a
+        // script that can still show `target` runs on the server.
+        if turso_rules_out(target, || self.turso_outcome(repro)) {
+            return false;
+        }
+        self.failure(repro)
+            .is_some_and(|failure| failure.divergence == *target)
+    }
+
     fn runtime_errors(&mut self, repro: &Repro) -> Option<(String, String)> {
         let report = self.step(repro)?.ok()?;
         match (&report.turso.outcome, &report.postgres.outcome) {
@@ -521,10 +537,41 @@ impl Lab for PgLab {
     fn forget_engines(&mut self) {
         self.reusable = None;
         self.postgres = None;
+        self.turso_alone = None;
     }
 
     fn replays_on_a_server(&self) -> bool {
         true
+    }
+}
+
+impl PgLab {
+    /// The outcome of the last statement of `repro` on tursopg, without a
+    /// run on PostgreSQL. Returns `None` when tursopg cannot run the
+    /// script, for example after a panic.
+    ///
+    /// The database stays for the next script with the same setup when the
+    /// statement is a query that leaves the transaction as it was.
+    fn turso_outcome(&mut self, repro: &Repro) -> Option<Outcome> {
+        let read_only = GeneratedStatement::replayed(&repro.statement).is_read_only();
+        let (mut turso, tx) = match self.turso_alone.take() {
+            Some((setup, turso, tx)) if read_only && setup == repro.setup => (turso, tx),
+            _ => {
+                let mut turso = TursoEngine::open().ok()?;
+                let mut tx = TxState::Idle;
+                for sql in setup_statements().iter().chain(&repro.setup) {
+                    tx = run_on_turso(&mut turso, sql).ok()?.tx;
+                }
+                (turso, tx)
+            }
+        };
+        let result = run_on_turso(&mut turso, &repro.statement).ok()?;
+        // A query that leaves the transaction as it was changed nothing. A
+        // query that fails in a transaction aborts it.
+        if read_only && result.tx == tx {
+            self.turso_alone = Some((repro.setup.clone(), turso, tx));
+        }
+        Some(result.outcome)
     }
 }
 
@@ -763,17 +810,7 @@ impl PgSession {
     /// run reports it with the statement history.
     fn run_on_both(&mut self, sql: &str) -> Result<(StepResult, StepResult)> {
         let postgres = self.postgres.run(sql)?;
-        let turso = match std::panic::catch_unwind(AssertUnwindSafe(|| self.turso.run(sql))) {
-            Ok(result) => result?,
-            Err(panic) => {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                return Err(TursoPanic(message).into());
-            }
-        };
+        let turso = run_on_turso(&mut self.turso, sql)?;
         Ok((postgres, turso))
     }
 
@@ -863,6 +900,21 @@ impl PgSession {
             }
         }
         Ok(None)
+    }
+}
+
+/// Run `sql` on tursopg. A panic in tursopg is a [`TursoPanic`] error.
+fn run_on_turso(turso: &mut TursoEngine, sql: &str) -> Result<StepResult> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| turso.run(sql))) {
+        Ok(result) => result,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(TursoPanic(message).into())
+        }
     }
 }
 
@@ -966,4 +1018,153 @@ fn reproduce_command(config: &PgSimConfig) -> String {
         command.push_str(&format!(" --no-avoid-known-gap {gap:?}"));
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::divergence::RowsDifference;
+
+    /// A lab whose server address is a socket of this test. The socket
+    /// closes each connection, and the counter says how many there were.
+    fn lab_that_counts_connections() -> (PgLab, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dsn = format!(
+            "postgres://postgres@{}/postgres",
+            listener.local_addr().unwrap()
+        );
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for _connection in listener.incoming() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (PgLab::new(&PgSimConfig::new(1, 0, dsn)), connections)
+    }
+
+    fn script(statements: &[&str]) -> Repro {
+        let text: String = statements.iter().map(|sql| format!("{sql};\n")).collect();
+        Repro::from_script(&text).unwrap()
+    }
+
+    fn one_row(value: &str) -> Option<Outcome> {
+        Some(Outcome::Rows(vec![vec![Some(value.to_string())]]))
+    }
+
+    fn sqlstate(outcome: Option<Outcome>) -> String {
+        match outcome {
+            Some(Outcome::Error { sqlstate, .. }) => sqlstate,
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    const TABLE: [&str; 2] = [
+        "CREATE TABLE t (a integer)",
+        "INSERT INTO t VALUES (1), (2)",
+    ];
+
+    #[test]
+    fn a_script_that_tursopg_rules_out_makes_no_connection_to_the_server() {
+        let (mut lab, connections) = lab_that_counts_connections();
+        let rows_differ = Divergence::Rows(RowsDifference::MoreRows);
+        // The statement is not valid SQL, so it does not return other rows
+        // than PostgreSQL.
+        let invalid = script(&[TABLE[0], TABLE[1], "SELECT a FROM t WHERE"]);
+        assert!(!lab.shows(&invalid, &rows_differ));
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+        // tursopg returns rows, so only PostgreSQL shows whether they
+        // differ.
+        let valid = script(&[TABLE[0], TABLE[1], "SELECT a FROM t"]);
+        assert!(!lab.shows(&valid, &rows_differ));
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tursopg_runs_the_setup_once_for_the_queries_after_it() {
+        let (mut lab, _) = lab_that_counts_connections();
+        let count = script(&[TABLE[0], TABLE[1], "SELECT count(*) FROM t"]);
+        assert_eq!(lab.turso_outcome(&count), one_row("2"));
+        assert!(lab.turso_alone.is_some());
+        let invalid = script(&[TABLE[0], TABLE[1], "SELECT count(*) FROM"]);
+        assert_eq!(sqlstate(lab.turso_outcome(&invalid)), "42601");
+        assert!(lab.turso_alone.is_some());
+        // Another setup starts a new database.
+        let other = script(&[TABLE[0], "SELECT count(*) FROM t"]);
+        assert_eq!(lab.turso_outcome(&other), one_row("0"));
+    }
+
+    /// [`Lab::shows`] runs tursopg first, on a database that it keeps
+    /// from one script to the next. Its answer is the answer of a run of
+    /// the script on both engines, on a lab that keeps nothing.
+    #[test]
+    fn shows_gives_the_answer_of_a_run_on_both_engines() {
+        let Ok(dsn) = std::env::var("PG_DSN") else {
+            eprintln!("PG_DSN is not set; skipping the PostgreSQL mode test of Lab::shows");
+            return;
+        };
+        let config = PgSimConfig::new(1, 0, dsn);
+        let open = ["BEGIN", "DELETE FROM t WHERE a = 1"];
+        let scripts = [
+            script(&[TABLE[0], TABLE[1], "SELECT a FROM t ORDER BY a"]),
+            script(&[TABLE[0], TABLE[1], "SELECT a FROM t WHERE"]),
+            script(&[TABLE[0], TABLE[1], "SELECT a / 0 FROM t"]),
+            // PostgreSQL does not evaluate the division.
+            script(&[
+                TABLE[0],
+                TABLE[1],
+                "SELECT CASE WHEN TRUE THEN NULL ELSE EXISTS (SELECT WHERE a IN (0 / 0)) END FROM t",
+            ]),
+            script(&[TABLE[0], TABLE[1], "DELETE FROM t WHERE a = 1"]),
+            script(&[TABLE[0], TABLE[1], "UPDATE t SET a = a / 0"]),
+            script(&[TABLE[0], TABLE[1], "UPDATE t SET a = 3 WHERE"]),
+            script(&[
+                TABLE[0],
+                TABLE[1],
+                open[0],
+                open[1],
+                "SELECT count(*) FROM t",
+            ]),
+            script(&[TABLE[0], TABLE[1], open[0], open[1], "SELECT a / 0 FROM t"]),
+            script(&[TABLE[0], TABLE[1], open[0], open[1], "DELETE FROM t"]),
+            script(&[TABLE[0], TABLE[1], open[0], "SELECT 1 / 0", "SELECT 1"]),
+        ];
+        let failures: Vec<Option<Divergence>> = scripts
+            .iter()
+            .map(|repro| {
+                PgLab::new(&config)
+                    .failure(repro)
+                    .map(|failure| failure.divergence)
+            })
+            .collect();
+        let mut targets: Vec<Divergence> = failures.iter().flatten().cloned().collect();
+        targets.extend([
+            Divergence::Rows(RowsDifference::MoreRows),
+            Divergence::TursoError("22012 division by zero".to_string()),
+            Divergence::ReferenceError("22012 division by zero".to_string()),
+            Divergence::ResultKind,
+            Divergence::Tables(RowsDifference::MoreRows),
+        ]);
+        // One lab for all scripts, and each script twice, so that a script
+        // runs on the engines that the script before it left.
+        let mut lab = PgLab::new(&config);
+        for target in &targets {
+            for (repro, failure) in scripts
+                .iter()
+                .chain(&scripts)
+                .zip(failures.iter().chain(&failures))
+            {
+                assert_eq!(
+                    lab.shows(repro, target),
+                    failure.as_ref() == Some(target),
+                    "{target:?} for {repro:?}"
+                );
+            }
+        }
+    }
 }
