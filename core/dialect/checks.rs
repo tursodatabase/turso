@@ -13,8 +13,19 @@ pub struct UngroupedColumn {
     pub table: String,
     /// `*` for the whole row.
     pub column: String,
-    /// A subquery of the grouped query reads it.
-    pub in_subquery: bool,
+    pub place: UngroupedColumnPlace,
+}
+
+/// Where a grouped query reads an [UngroupedColumn].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UngroupedColumnPlace {
+    /// In a clause of the grouped query. Example: `b` in `SELECT b, count(*) FROM t`.
+    Clause,
+    /// In a direct argument of an ordered-set aggregate. Example: `b` in
+    /// `percentile_cont(b) WITHIN GROUP (ORDER BY a)`.
+    DirectArgument,
+    /// In a subquery of the grouped query, also in a direct argument.
+    Subquery,
 }
 
 /// Decisions of a dialect to accept or refuse a statement that the engine

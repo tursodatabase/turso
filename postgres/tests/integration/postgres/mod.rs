@@ -34,4 +34,5 @@ mod sql_functions;
 mod table;
 mod triggers;
 mod type_aliases;
+mod ungrouped_columns;
 mod update_from;

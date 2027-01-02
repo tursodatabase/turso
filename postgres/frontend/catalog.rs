@@ -880,23 +880,29 @@ impl DialectChecks for PostgresDialect {
         let Some(turso_core::dialect::UngroupedColumn {
             table,
             column,
-            in_subquery,
+            place,
         }) = find()?
         else {
             return Ok(());
         };
-        Err(sqlstate_error(
-            ERRCODE_GROUPING_ERROR,
-            if in_subquery {
-                format!("subquery uses ungrouped column \"{table}.{column}\" from outer query")
-            } else {
+        use turso_core::dialect::UngroupedColumnPlace as Place;
+        let (message, detail) = match place {
+            Place::Clause | Place::DirectArgument => (
                 format!(
                     "column \"{table}.{column}\" must appear in the GROUP BY clause or be used in \
                      an aggregate function"
-                )
-            },
-            None,
-        ))
+                ),
+                (place == Place::DirectArgument).then(|| {
+                    "Direct arguments of an ordered-set aggregate must use only grouped columns."
+                        .to_string()
+                }),
+            ),
+            Place::Subquery => (
+                format!("subquery uses ungrouped column \"{table}.{column}\" from outer query"),
+                None,
+            ),
+        };
+        Err(sqlstate_error(ERRCODE_GROUPING_ERROR, message, detail))
     }
 
     fn check_new_foreign_key(

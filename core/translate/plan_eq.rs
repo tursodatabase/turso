@@ -11,7 +11,7 @@ use crate::translate::plan::{
     RecursiveCtePlan, SelectPlan, SubqueryState, WhereTermOrigin, Window,
 };
 use crate::translate::select::BoundSelectClauses;
-use crate::util::exprs_are_equivalent_as_written;
+use crate::util::{exprs_are_equivalent_as_written, without_repeated_keys};
 use crate::vtab::VirtualTableType;
 use rustc_hash::FxHashMap as HashMap;
 use std::mem::discriminant;
@@ -402,46 +402,32 @@ impl PlanComparison<'_> {
             .iter()
             .map(|(expr, _, _)| &**expr)
             .filter(|sorted| keys.iter().any(|key| self.is_same_key(key, sorted)));
-        self.without_repeated_keys(sorted.chain(keys.iter().map(|key| &**key)), |key| key)
+        without_repeated_keys(sorted.chain(keys.iter().map(|key| &**key)), |first, key| {
+            self.is_same_key(first, key)
+        })
     }
 
     /// Compares the keys of GROUP BY or PARTITION BY.
     fn keys(&mut self, left: &[Expr], right: &[Expr]) -> bool {
-        let left = self.without_repeated_keys(left, |key| key);
-        let right = self.without_repeated_keys(right, |key| key);
+        let left = without_repeated_keys(left, |first, key| self.is_same_key(first, key));
+        let right = without_repeated_keys(right, |first, key| self.is_same_key(first, key));
         self.exprs(left, right)
     }
 
+    /// Compares the keys of ORDER BY. A repeated key has no effect, also when its direction differs:
+    /// `ORDER BY a, a DESC` is `ORDER BY a`.
     fn sort_keys<'p>(
         &mut self,
         left: impl Iterator<Item = SortKey<'p>>,
         right: impl Iterator<Item = SortKey<'p>>,
     ) -> bool {
-        let left = self.without_repeated_keys(left, |key| key.0);
-        let right = self.without_repeated_keys(right, |key| key.0);
+        let is_same_key = |first: &SortKey<'p>, key: &SortKey<'p>| self.is_same_key(first.0, key.0);
+        let left = without_repeated_keys(left, is_same_key);
+        let right = without_repeated_keys(right, is_same_key);
         left.iter()
             .map(|(_, order, nulls)| (order, nulls))
             .eq(right.iter().map(|(_, order, nulls)| (order, nulls)))
             && self.exprs(left.iter().map(|key| key.0), right.iter().map(|key| key.0))
-    }
-
-    /// PostgreSQL keeps the first of two equal keys, also when their directions differ.
-    /// Example: `ORDER BY a, a DESC` is `ORDER BY a`.
-    fn without_repeated_keys<K: Copy>(
-        &self,
-        keys: impl IntoIterator<Item = K>,
-        expr: impl Fn(&K) -> &Expr,
-    ) -> Vec<K> {
-        let mut kept: Vec<K> = Vec::new();
-        for key in keys {
-            if !kept
-                .iter()
-                .any(|first| self.is_same_key(expr(first), expr(&key)))
-            {
-                kept.push(key);
-            }
-        }
-        kept
     }
 
     /// Whether two keys of one clause are equal.
@@ -516,13 +502,9 @@ fn same_column_keys(
     right: Option<&[CompoundOrderByKey]>,
 ) -> bool {
     let without_repeated_columns = |keys: Option<&[CompoundOrderByKey]>| {
-        let mut kept: Vec<CompoundOrderByKey> = Vec::new();
-        for key in keys.unwrap_or_default() {
-            if kept.iter().all(|first| first.0 != key.0) {
-                kept.push(key.clone());
-            }
-        }
-        kept
+        without_repeated_keys(keys.unwrap_or_default().to_vec(), |first, key| {
+            first.0 == key.0
+        })
     };
     without_repeated_columns(left) == without_repeated_columns(right)
 }
@@ -567,105 +549,120 @@ fn same_frame(left: &Frame, right: &Frame) -> bool {
 /// Calls `visit` on the ID of each table and subquery that `expr` reads.
 fn for_each_table_id_mut(expr: &mut Expr, visit: &mut dyn FnMut(&mut TableInternalId)) {
     walk_expr_mut(expr, &mut |expr| {
-        // Do not add a `_` arm. A new kind of node must not compile until this match says whether
-        // it has an ID.
-        match expr {
-            Expr::Column {
-                database: _database,
-                table,
-                column: _column,
-                is_rowid_alias: _is_rowid_alias,
-            } => visit(table),
-            Expr::RowId {
-                database: _database,
-                table,
-            } => visit(table),
-            Expr::SubqueryResult {
-                subquery_id,
-                lhs: _lhs,
-                not_in: _not_in,
-                query_type: _query_type,
-            } => visit(subquery_id),
-            Expr::Typed(typed) => match &mut **typed {
-                Typed::WholeRow { table, .. } => visit(table),
-                Typed::Const { .. }
-                | Typed::Param { .. }
-                | Typed::ExecParam { .. }
-                | Typed::Func { .. }
-                | Typed::Op { .. }
-                | Typed::DistinctFrom { .. }
-                | Typed::NullIf { .. }
-                | Typed::ScalarArrayOp { .. }
-                | Typed::Relabel { .. }
-                | Typed::CoerceViaIo { .. }
-                | Typed::ArrayCoerce { .. }
-                | Typed::Collate { .. }
-                | Typed::Case { .. }
-                | Typed::CaseTest { .. }
-                | Typed::CoerceToDomain { .. }
-                | Typed::CoerceToDomainValue { .. }
-                | Typed::Array { .. }
-                | Typed::Row { .. }
-                | Typed::Coalesce { .. }
-                | Typed::MinMax { .. }
-                | Typed::BooleanTest { .. }
-                | Typed::RowNullTest { .. }
-                | Typed::RowCompare { .. }
-                | Typed::SqlValueFunction { .. }
-                | Typed::Aggregate { .. }
-                | Typed::WindowFunc { .. }
-                | Typed::SubscriptingRef { .. }
-                | Typed::ArraySubLink { .. }
-                | Typed::InlinableCall { .. } => {}
-            },
-            Expr::Unresolved(node) => match &**node {
-                Unresolved::Operator { .. }
-                | Unresolved::Quantified { .. }
-                | Unresolved::BooleanTest { .. }
-                | Unresolved::NullIf { .. }
-                | Unresolved::Coalesce(..)
-                | Unresolved::MinMax { .. }
-                | Unresolved::Row(..)
-                | Unresolved::Array(..)
-                | Unresolved::WholeRow(..)
-                | Unresolved::BitString(..)
-                | Unresolved::SqlValueFunction { .. }
-                | Unresolved::Subscript { .. }
-                | Unresolved::FieldSelect { .. }
-                | Unresolved::ArraySubLink(..)
-                | Unresolved::BetweenSymmetric { .. }
-                | Unresolved::SqlSyntaxCall(..) => {}
-            },
-            Expr::Between { .. }
-            | Expr::Binary(..)
-            | Expr::Register { .. }
-            | Expr::AggregateOfEnclosingQuery { .. }
-            | Expr::Case { .. }
-            | Expr::Cast { .. }
-            | Expr::Collate(..)
-            | Expr::DoublyQualified(..)
-            | Expr::Exists(..)
-            | Expr::FunctionCall { .. }
-            | Expr::FunctionCallStar { .. }
-            | Expr::MergedColumn(..)
-            | Expr::Id(..)
-            | Expr::InList { .. }
-            | Expr::InSelect { .. }
-            | Expr::InTable { .. }
-            | Expr::IsNull(..)
-            | Expr::Like { .. }
-            | Expr::Literal(..)
-            | Expr::Name(..)
-            | Expr::NotNull(..)
-            | Expr::Parenthesized(..)
-            | Expr::Qualified(..)
-            | Expr::Raise(..)
-            | Expr::Subquery(..)
-            | Expr::Unary(..)
-            | Expr::Parameter(..)
-            | Expr::Default => {}
+        if table_id_of_node(expr).is_some() {
+            visit(match expr {
+                Expr::Column { table, .. } | Expr::RowId { table, .. } => table,
+                Expr::SubqueryResult { subquery_id, .. } => subquery_id,
+                Expr::Typed(typed) => match &mut **typed {
+                    Typed::WholeRow { table, .. } => table,
+                    other => unreachable!("{other:?} has an ID that this match does not return"),
+                },
+                other => unreachable!("{other:?} has an ID that this match does not return"),
+            });
         }
         Ok(WalkControl::Continue)
     })
     .expect("the visitor does not fail");
+}
+
+/// Returns the ID of the table or subquery that the node `expr` itself reads, and not a node in it.
+pub(super) fn table_id_of_node(expr: &Expr) -> Option<TableInternalId> {
+    // Do not add a `_` arm. A new kind of node must not compile until this match says whether
+    // it has an ID.
+    match expr {
+        Expr::Column {
+            database: _database,
+            table,
+            column: _column,
+            is_rowid_alias: _is_rowid_alias,
+        } => Some(*table),
+        Expr::RowId {
+            database: _database,
+            table,
+        } => Some(*table),
+        Expr::SubqueryResult {
+            subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
+            query_type: _query_type,
+        } => Some(*subquery_id),
+        Expr::Typed(typed) => match &**typed {
+            Typed::WholeRow { table, .. } => Some(*table),
+            Typed::Const { .. }
+            | Typed::Param { .. }
+            | Typed::ExecParam { .. }
+            | Typed::Func { .. }
+            | Typed::Op { .. }
+            | Typed::DistinctFrom { .. }
+            | Typed::NullIf { .. }
+            | Typed::ScalarArrayOp { .. }
+            | Typed::Relabel { .. }
+            | Typed::CoerceViaIo { .. }
+            | Typed::ArrayCoerce { .. }
+            | Typed::Collate { .. }
+            | Typed::Case { .. }
+            | Typed::CaseTest { .. }
+            | Typed::CoerceToDomain { .. }
+            | Typed::CoerceToDomainValue { .. }
+            | Typed::Array { .. }
+            | Typed::Row { .. }
+            | Typed::Coalesce { .. }
+            | Typed::MinMax { .. }
+            | Typed::BooleanTest { .. }
+            | Typed::RowNullTest { .. }
+            | Typed::RowCompare { .. }
+            | Typed::SqlValueFunction { .. }
+            | Typed::Aggregate { .. }
+            | Typed::WindowFunc { .. }
+            | Typed::SubscriptingRef { .. }
+            | Typed::ArraySubLink { .. }
+            | Typed::InlinableCall { .. } => None,
+        },
+        Expr::Unresolved(node) => match &**node {
+            Unresolved::Operator { .. }
+            | Unresolved::Quantified { .. }
+            | Unresolved::BooleanTest { .. }
+            | Unresolved::NullIf { .. }
+            | Unresolved::Coalesce(..)
+            | Unresolved::MinMax { .. }
+            | Unresolved::Row(..)
+            | Unresolved::Array(..)
+            | Unresolved::WholeRow(..)
+            | Unresolved::BitString(..)
+            | Unresolved::SqlValueFunction { .. }
+            | Unresolved::Subscript { .. }
+            | Unresolved::FieldSelect { .. }
+            | Unresolved::ArraySubLink(..)
+            | Unresolved::BetweenSymmetric { .. }
+            | Unresolved::SqlSyntaxCall(..) => None,
+        },
+        Expr::Between { .. }
+        | Expr::Binary(..)
+        | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery { .. }
+        | Expr::Case { .. }
+        | Expr::Cast { .. }
+        | Expr::Collate(..)
+        | Expr::DoublyQualified(..)
+        | Expr::Exists(..)
+        | Expr::FunctionCall { .. }
+        | Expr::FunctionCallStar { .. }
+        | Expr::MergedColumn(..)
+        | Expr::Id(..)
+        | Expr::InList { .. }
+        | Expr::InSelect { .. }
+        | Expr::InTable { .. }
+        | Expr::IsNull(..)
+        | Expr::Like { .. }
+        | Expr::Literal(..)
+        | Expr::Name(..)
+        | Expr::NotNull(..)
+        | Expr::Parenthesized(..)
+        | Expr::Qualified(..)
+        | Expr::Raise(..)
+        | Expr::Subquery(..)
+        | Expr::Unary(..)
+        | Expr::Parameter(..)
+        | Expr::Default => None,
+    }
 }

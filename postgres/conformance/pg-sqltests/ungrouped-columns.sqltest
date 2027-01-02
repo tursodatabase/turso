@@ -441,6 +441,35 @@ expect @tursopg {
     1|3
 }
 
+# Nothing reads the window or the WITH query, but the outer query computes the aggregate in it.
+@compat-gap "syntax:window-clause"
+@setup t_and_u
+test error-ungrouped-direct-argument-in-a-window-that-no-call-uses {
+    SELECT (SELECT 1 WINDOW w AS (ORDER BY percentile_cont(v.a / 10.0) WITHIN GROUP (ORDER BY v.a))) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+}
+
+@compat-gap "syntax:with"
+@setup t_and_u
+test error-ungrouped-direct-argument-in-a-with-query-that-nothing-reads {
+    SELECT (WITH c AS (SELECT percentile_cont(v.a / 10.0) WITHIN GROUP (ORDER BY v.a)) SELECT 1) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "v\.a" from outer query
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a direct argument of an ordered-set aggregate that reads a column outside GROUP BY
+}
+
 # The plan does not keep how a join without a condition is written. The two subqueries give the same
 # value.
 @compat-gap "syntax:cross-join"

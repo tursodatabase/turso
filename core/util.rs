@@ -595,6 +595,21 @@ pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
     kinds_can_match(expr1, expr2) && exprs_match(expr1, expr2, true, None)
 }
 
+/// Keeps the first of equal `keys`, as PostgreSQL does for the keys of ORDER BY, GROUP BY and
+/// DISTINCT ON.
+pub(crate) fn without_repeated_keys<K>(
+    keys: impl IntoIterator<Item = K>,
+    is_same_key: impl Fn(&K, &K) -> bool,
+) -> Vec<K> {
+    let mut kept: Vec<K> = Vec::new();
+    for key in keys {
+        if !kept.iter().any(|first| is_same_key(first, &key)) {
+            kept.push(key);
+        }
+    }
+    kept
+}
+
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
 pub(crate) fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
     exprs_match(expr1, expr2, false, None)

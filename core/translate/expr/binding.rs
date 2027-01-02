@@ -2426,10 +2426,13 @@ fn bind_typed_aggregate(
         star,
         distinct,
         args: args.into_iter().map(|arg| *arg).collect(),
+        // Each key of WITHIN GROUP is an argument, so equal keys stay.
         order_by: if is_within_group {
             sort_keys_as_stored(within_group)
         } else {
-            without_repeated_keys(sort_keys_as_stored(order_by))
+            crate::util::without_repeated_keys(sort_keys_as_stored(order_by), |first, key| {
+                crate::util::exprs_are_equivalent_as_written(&first.expr, &key.expr)
+            })
         },
         within_group: is_within_group,
         filter: filter_over.filter_clause.map(|filter| *filter),
@@ -2473,21 +2476,6 @@ fn sort_keys_as_stored(mut keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColum
         key.order.get_or_insert(ast::SortOrder::Asc);
     }
     keys
-}
-
-/// Keeps the first of two equal sort keys, as PostgreSQL's transformSortClause. WITHIN GROUP keeps
-/// both, because each key there is an argument.
-fn without_repeated_keys(keys: Vec<ast::SortedColumn>) -> Vec<ast::SortedColumn> {
-    let mut kept: Vec<ast::SortedColumn> = Vec::new();
-    for key in keys {
-        if !kept
-            .iter()
-            .any(|first| crate::util::exprs_are_equivalent_as_written(&first.expr, &key.expr))
-        {
-            kept.push(key);
-        }
-    }
-    kept
 }
 
 /// Turns a call with OVER into an [ast::Typed::WindowFunc] node and puts it in the query's list
