@@ -1619,6 +1619,24 @@ expect pattern {
     HASH JOIN prefix_child AS child
 }
 
+# The index could search `child.group_id > 15`, but the best read of child is a
+# table scan. Without a temporary index, the hash join is the plan that reads
+# child once.
+@setup hash-index-prefix-rows
+@skip-if sqlite "SQLite does not have a hash join plan"
+test range-prefix-without-automatic-index-still-allows-hash-join {
+    PRAGMA automatic_index = OFF;
+    EXPLAIN QUERY PLAN
+    SELECT parent.id, child.group_id, child.payload
+    FROM prefix_parent AS parent
+    LEFT JOIN prefix_child AS child
+      ON child.parent_id = parent.id AND child.group_id > 15 AND child.payload >= 8
+    WHERE parent.selected = 1;
+}
+expect pattern {
+    HASH JOIN prefix_child AS child
+}
+
 @setup hash-index-prefix-rows
 @skip-if sqlite "SQLite does not have a hash join plan"
 test equality-prefix-keeps-index-search {

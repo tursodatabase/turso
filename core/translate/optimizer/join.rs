@@ -26,8 +26,8 @@ use crate::{
         expr::expr_references_subquery_id,
         optimizer::{
             access_method::{
-                estimate_hash_join_cost, tables_in_hashable_equal_test,
-                try_hash_join_access_method, AccessMethodParams,
+                classify_inner_btree_read, estimate_hash_join_cost, tables_in_hashable_equal_test,
+                try_hash_join_access_method, AccessMethodParams, InnerBtreeRead,
             },
             cost::{
                 estimate_rows_per_seek, index_access_is_unique_point_lookup,
@@ -671,7 +671,11 @@ fn join_lhs_and_rhs(
     //
     // - The would-be build table is accessed via a scan, or we can preserve its
     //   filters by materializing rowids.
-    // - The probe table is not using a selective index seek we’d prefer to keep.
+    // - The probe table does not use a selective seek that we prefer to keep
+    //   (see [InnerBtreeRead::SelectiveSeek]).
+    // - The best read of the probe table does not seek with a bound that is
+    //   the same for each row, such as `b.id > 10`, also when a temporary
+    //   index replaced that read.
     // - The build table has no remaining constraints from prior tables that are
     //   not already consumed as hash-join keys in earlier hash joins.
     if let Some(lhs) = lhs {
@@ -682,12 +686,15 @@ fn join_lhs_and_rhs(
             best_access_method.params,
             AccessMethodParams::BTreeTable {
                 ref index,
-                build_index,
+                build_index: false,
                 ref constraint_refs,
                 ..
-            } if !constraint_refs.is_empty()
-                && !build_index
-                && index.as_ref().is_none_or(|index| !index.ephemeral)
+            } if index.as_ref().is_none_or(|index| !index.ephemeral)
+                && classify_inner_btree_read(
+                    index.as_deref(),
+                    constraint_refs,
+                    &rhs_constraints.constraints,
+                ) == InnerBtreeRead::SelectiveSeek
         );
         let rhs_builds_index = matches!(
             best_access_method.params,
@@ -697,30 +704,48 @@ fn join_lhs_and_rhs(
             }
         );
         let log_hash_join_checks = tracing::enabled!(tracing::Level::DEBUG);
+        // A hash join reads every row of the probe table. A seek with constant
+        // bounds reads only the rows between them, for each outer row, and so
+        // does the build of a temporary index that seeks with the rowid or a
+        // covering index, once. The estimate of such a range is `sel_range` of
+        // the table, whether the range holds 10 rows or all of them, so it
+        // cannot show which plan reads less. Thus a hash join replaces no such
+        // read. When the best read does not use the bound, as when the only
+        // index with it lacks a column, the hash join competes on cost.
+        let probe_has_constant_bound_seek = matches!(
+            best_access_method.params,
+            AccessMethodParams::BTreeTable {
+                constant_bound_seek: true,
+                ..
+            }
+        );
         // The probe table must NOT be the build table of any earlier hash join,
         // otherwise we would need to re-probe a table that is already being
         // produced by a hash build.
-        // With a selective seek, no hash join is possible, and only the debug
-        // log reads this value. Thus the access methods of the LHS are read
-        // only when a hash join is possible or the log is on.
+        // With a selective seek or a constant bound, no hash join is possible,
+        // and only the debug log reads this value. Thus the access methods of
+        // the LHS are read only when a hash join is possible or the log is on.
         let arena = &access_methods_arena;
-        let probe_table_is_prior_build = (!rhs_has_selective_seek || log_hash_join_checks)
-            && lhs.data.iter().any(|(_, am_idx)| {
-                arena.get(*am_idx).is_some_and(|am| {
-                    if let AccessMethodParams::HashJoin {
-                        build_table_idx, ..
-                    } = &am.params
-                    {
-                        *build_table_idx == rhs_table_idx
-                    } else {
-                        false
-                    }
-                })
-            });
-        // Without these two conditions, allow_hash_join below is false for
-        // every build table, and the checks of the build table only give
-        // values to the debug log.
-        let hash_join_is_possible = !rhs_has_selective_seek && !probe_table_is_prior_build;
+        let probe_table_is_prior_build =
+            ((!rhs_has_selective_seek && !probe_has_constant_bound_seek) || log_hash_join_checks)
+                && lhs.data.iter().any(|(_, am_idx)| {
+                    arena.get(*am_idx).is_some_and(|am| {
+                        if let AccessMethodParams::HashJoin {
+                            build_table_idx, ..
+                        } = &am.params
+                        {
+                            *build_table_idx == rhs_table_idx
+                        } else {
+                            false
+                        }
+                    })
+                });
+        // Without these conditions, allow_hash_join below is false for every
+        // build table, and the checks of the build table only give values to
+        // the debug log.
+        let hash_join_is_possible = !rhs_has_selective_seek
+            && !probe_has_constant_bound_seek
+            && !probe_table_is_prior_build;
 
         for build_table_idx in lhs_mask {
             if !hash_join_is_possible && !log_hash_join_checks {
@@ -929,6 +954,7 @@ fn join_lhs_and_rhs(
             // Probe->build chaining is only allowed when the
             // build input is materialized from the join prefix.
             let allow_hash_join = !rhs_has_selective_seek
+                && !probe_has_constant_bound_seek
                 && !probe_table_is_prior_build
                 && (!build_has_prior_constraints || build_has_rowid)
                 && !chaining_across_outer
@@ -943,6 +969,7 @@ fn join_lhs_and_rhs(
                 rhs_table = rhs_table_reference.table.name(),
                 allow_hash_join,
                 rhs_has_selective_seek,
+                probe_has_constant_bound_seek,
                 rhs_builds_index,
                 hash_can_replace_build_index,
                 build_read_is_unique_seek,

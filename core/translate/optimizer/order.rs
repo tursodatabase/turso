@@ -370,6 +370,7 @@ pub(super) fn plan_satisfies_order_target(
                 index: index_opt,
                 build_index,
                 constraint_refs,
+                constant_bound_seek: _,
             } => {
                 if *build_index {
                     let constraint_refs = usable_constraints_for_lhs_mask(

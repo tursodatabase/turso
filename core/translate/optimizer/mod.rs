@@ -2,11 +2,11 @@ use super::{
     emitter::Resolver,
     expr_context::{ExprContext, ExprProperties, TableMetadata},
     plan::{
-        DeletePlan, Distinctness, GroupBy, InSeekSource, IterationDirection, JoinInfo,
-        JoinOrderMember, JoinOrigin, JoinType, JoinedTable, MinMaxDef, MultiIndexBranch,
-        MultiIndexScanOp, Operation, Plan, Search, SeekDef, SeekKey, SelectPlan, SetOperation,
-        SimpleAggregate, TablePlanEstimate, TableReferences, UnmatchedRightRowsPlan, UpdatePlan,
-        WhereTerm, WhereTermOrigin,
+        AutoIndexBuildSeek, AutoIndexPrefilter, DeletePlan, Distinctness, GroupBy, InSeekSource,
+        IterationDirection, JoinInfo, JoinOrderMember, JoinOrigin, JoinType, JoinedTable,
+        MinMaxDef, MultiIndexBranch, MultiIndexScanOp, Operation, Plan, Search, SeekDef, SeekKey,
+        SelectPlan, SetOperation, SimpleAggregate, TablePlanEstimate, TableReferences,
+        UnmatchedRightRowsPlan, UpdatePlan, WhereTerm, WhereTermOrigin,
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
@@ -37,7 +37,8 @@ use crate::{
         optimizer::{
             access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
             constraints::{
-                ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
+                ConstraintOperator, ConstraintRef, ConstraintUseCandidate, RangeConstraintRef,
+                SeekRangeConstraint, TableConstraints,
             },
             cost::RowCountEstimate,
             multi_index::{MultiIndexBranchAccessParams, MultiIndexBranchParams},
@@ -3666,6 +3667,7 @@ fn operation_for_unmatched_right_rows(
             index,
             build_index,
             constraint_refs,
+            constant_bound_seek: _,
         } => {
             turso_assert!(
                 !build_index,
@@ -3954,6 +3956,7 @@ fn apply_table_access_plan(
                 index,
                 build_index,
                 constraint_refs,
+                constant_bound_seek: _,
             } => {
                 if *build_index {
                     turso_assert!(index.is_none(), "a new temporary index must not exist yet");
@@ -3971,9 +3974,9 @@ fn apply_table_access_plan(
                         "a temporary index must have a search key"
                     );
                     *index = Some(Arc::new(ephemeral_index_build(
-                        &table_references.joined_tables()[table_idx],
+                        table_idx,
                         table_references,
-                        &constraints_per_table[table_idx].constraints,
+                        &constraints_per_table[table_idx],
                         constraint_refs,
                         where_clause,
                         resolver,
@@ -4959,13 +4962,14 @@ impl Optimizable for ast::Expr {
 }
 
 fn ephemeral_index_build(
-    table_reference: &JoinedTable,
+    table_idx: usize,
     table_references: &TableReferences,
-    constraints: &[Constraint],
+    table_constraints: &TableConstraints,
     constraint_refs: &[RangeConstraintRef],
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
 ) -> Result<Index> {
+    let table_reference = &table_references.joined_tables()[table_idx];
     let make_index_column = |i: usize, c: &Column| -> Result<IndexColumn> {
         let expr = match c.generated_type() {
             GeneratedType::Virtual { .. } => c.generated_expr().cloned(),
@@ -5028,14 +5032,16 @@ fn ephemeral_index_build(
             }
         }
     }
+
     let prefilter = autoindex_prefilter(
-        table_reference,
+        table_idx,
         table_references,
-        constraints,
+        table_constraints,
         constraint_refs,
+        &ephemeral_columns,
         where_clause,
         resolver,
-    );
+    )?;
     let ephemeral_index = Index {
         name: Ident::internal(format!(
             "ephemeral_{}_{}",
@@ -5078,14 +5084,20 @@ fn ephemeral_index_build(
 /// `e.account_id = a.id` needs the current account, so it is applied when the
 /// index is searched. The date condition needs only an event row and a fixed
 /// value, so rows before that date can be left out of the index entirely.
+/// When such a condition bounds a column with a value that is the same for
+/// each row, as `e.id > 10` does, the build also seeks to the rows in that
+/// range, in the table B-tree or in an index, instead of reading all rows.
 fn autoindex_prefilter(
-    table_reference: &JoinedTable,
+    table_idx: usize,
     table_references: &TableReferences,
-    constraints: &[Constraint],
+    table_constraints: &TableConstraints,
     constraint_refs: &[RangeConstraintRef],
+    ephemeral_columns: &[IndexColumn],
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
-) -> Option<Expr> {
+) -> Result<Option<AutoIndexPrefilter>> {
+    let table_reference = &table_references.joined_tables()[table_idx];
+    let constraints = &table_constraints.constraints;
     let is_outer_join = table_reference
         .join_info
         .as_ref()
@@ -5095,10 +5107,12 @@ fn autoindex_prefilter(
         .as_ref()
         .is_some_and(JoinInfo::is_full_outer)
     {
-        return None;
+        return Ok(None);
     }
 
     let mut term_positions = SmallVec::<[usize; 4]>::new();
+    // The constraints of the filter that a seek of the build can use.
+    let mut seekable_constraints = SmallVec::<[usize; 4]>::new();
     for constraint_ref in constraint_refs {
         for constraint_pos in [
             constraint_ref.eq.as_ref().map(|eq| eq.constraint_pos),
@@ -5149,13 +5163,139 @@ fn autoindex_prefilter(
                 continue;
             }
             term_positions.push(term_pos);
+            // A seek evaluates its key once, but the filter evaluates a
+            // volatile term for each row, with a different value each time.
+            if !constraint.constraining_expr_is_volatile {
+                seekable_constraints.push(constraint_pos);
+            }
         }
     }
 
-    term_positions
+    let Some(filter) = term_positions
         .into_iter()
         .map(|term_pos| where_clause[term_pos].expr.clone())
         .reduce(|left, right| Expr::Binary(Box::new(left), ast::Operator::And, Box::new(right)))
+    else {
+        return Ok(None);
+    };
+
+    let build_seek = autoindex_build_seek(
+        table_idx,
+        table_references,
+        table_constraints,
+        &seekable_constraints,
+        ephemeral_columns,
+        where_clause,
+        resolver,
+    )?;
+
+    Ok(Some(AutoIndexPrefilter { filter, build_seek }))
+}
+
+/// Choose the seek that finds the rows the build of an automatic index reads.
+/// Its key uses only `seekable_constraints`, which are terms of the filter
+/// with a value that is the same for each row, so the seek finds each row
+/// that the filter accepts. The candidates already allow only the terms that
+/// an index can serve with its collation and affinity.
+///
+/// An index must have each column of the automatic index (`ephemeral_columns`).
+/// Then the build reads the columns from the index and does not seek each row
+/// in the table. With a wide range, those seeks cost more than a read of the
+/// whole table.
+fn autoindex_build_seek(
+    table_idx: usize,
+    table_references: &TableReferences,
+    table_constraints: &TableConstraints,
+    seekable_constraints: &[usize],
+    ephemeral_columns: &[IndexColumn],
+    where_clause: &[WhereTerm],
+    resolver: &Resolver<'_>,
+) -> Result<Option<AutoIndexBuildSeek>> {
+    // The build seeks in the table cursor or in an index of the table, so
+    // the rowid of the cursor must be the rowid of the table. In a
+    // materialized subquery it is not.
+    let Table::BTree(btree) = &table_references.joined_tables()[table_idx].table else {
+        return Ok(None);
+    };
+
+    if !btree.has_rowid {
+        return Ok(None);
+    }
+
+    let constraints = &table_constraints.constraints;
+    let no_earlier_tables = TableMask::default();
+    let index_has_each_column = |index: &Index| {
+        ephemeral_columns.iter().all(|column| {
+            btree.columns()[column.pos_in_table].is_rowid_alias()
+                || JoinedTable::index_provides_column(index, btree, column.pos_in_table)
+        })
+    };
+    let mut best_index: Option<&Arc<Index>> = None;
+    let mut best_key: SmallVec<[RangeConstraintRef; 2]> = SmallVec::new();
+    let mut best_rank = (0, 0, false);
+
+    for candidate in &table_constraints.candidates {
+        // A partial index does not have the rows outside its WHERE clause.
+        if candidate.index.as_ref().is_some_and(|index| {
+            index.where_clause.is_some()
+                || index.index_method.is_some()
+                || !index_has_each_column(index)
+        }) {
+            continue;
+        }
+        // An IN key needs the loop of IN values, which the build does not have.
+        let refs: SmallVec<[ConstraintRef; 4]> = candidate
+            .refs
+            .iter()
+            .filter(|cref| {
+                seekable_constraints.contains(&cref.constraint_vec_pos)
+                    && !matches!(
+                        constraints[cref.constraint_vec_pos].operator,
+                        ConstraintOperator::In { .. }
+                    )
+            })
+            .cloned()
+            .collect();
+        let key = constraints::usable_constraints_for_lhs_mask(
+            constraints,
+            &refs,
+            &no_earlier_tables,
+            table_idx,
+        );
+        if key.is_empty() {
+            continue;
+        }
+        // A rowid equality is a lookup of one row, not a range seek.
+        if candidate.index.is_none() && key.iter().any(|part| part.eq.is_some()) {
+            continue;
+        }
+        // More equality terms find fewer rows. For the same key, the rowid
+        // needs no second seek in the table.
+        let rank = (
+            key.iter().filter(|part| part.eq.is_some()).count(),
+            key.len(),
+            candidate.index.is_none(),
+        );
+        if best_key.is_empty() || rank > best_rank {
+            best_rank = rank;
+            best_index = candidate.index.as_ref();
+            best_key = key;
+        }
+    }
+    if best_key.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AutoIndexBuildSeek {
+        index: best_index.cloned(),
+        seek_def: build_seek_def_from_constraints(
+            constraints,
+            &best_key,
+            IterationDirection::Forwards,
+            where_clause,
+            Some(table_references),
+            Some(resolver),
+        )?,
+    }))
 }
 
 /// Build a [SeekDef] for a given list of [Constraint]s
