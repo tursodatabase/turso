@@ -434,12 +434,25 @@ impl PgLab {
             }
         };
         let was_idle = session.tx() == TxState::Idle;
+        let mut step = session.step(&stmt, &mut History::empty(), None);
         // A statement from a script does not say whether its LIMIT has a
-        // unique order, so PostgreSQL shows it.
-        if stmt.is_read_only() && was_idle {
-            stmt.has_unordered_limit = session.limit_depends_on_row_order(&stmt.sql);
+        // unique order, so PostgreSQL shows it. That takes two more runs
+        // of the statement, and the answer changes the verdict only when
+        // the rows differ.
+        if let Ok(report) = &mut step {
+            let rows_differ = matches!(
+                &report.verdict,
+                Verdict::Mismatch(failure) if matches!(failure.divergence, Divergence::Rows(_))
+            );
+            if rows_differ
+                && stmt.is_read_only()
+                && was_idle
+                && session.limit_depends_on_row_order(&stmt.sql)
+            {
+                stmt.has_unordered_limit = true;
+                report.verdict = session.compare(&stmt, &report.postgres, &report.turso);
+            }
         }
-        let step = session.step(&stmt, &mut History::empty(), None);
         let still_idle = step.as_ref().is_ok_and(|report| {
             report.postgres.tx == TxState::Idle && report.turso.tx == TxState::Idle
         });
@@ -676,13 +689,7 @@ impl PgSession {
         coverage: Option<&mut FkCoverage>,
     ) -> Result<StepReport> {
         let (postgres, turso) = self.run_on_both(&stmt.sql)?;
-        let verdict = compare_steps(
-            &stmt.sql,
-            &postgres,
-            &turso,
-            stmt.has_unordered_limit,
-            &self.avoided_gaps,
-        );
+        let verdict = self.compare(stmt, &postgres, &turso);
         if matches!(verdict, Verdict::Mismatch(_)) {
             return Ok(StepReport {
                 postgres,
@@ -768,6 +775,22 @@ impl PgSession {
             }
         };
         Ok((postgres, turso))
+    }
+
+    /// The verdict on the results of `stmt`.
+    fn compare(
+        &self,
+        stmt: &GeneratedStatement,
+        postgres: &StepResult,
+        turso: &StepResult,
+    ) -> Verdict {
+        compare_steps(
+            &stmt.sql,
+            postgres,
+            turso,
+            stmt.has_unordered_limit,
+            &self.avoided_gaps,
+        )
     }
 
     /// Compare the schemas and the data, as far as they may have changed.
