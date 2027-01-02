@@ -641,6 +641,31 @@ test upsert-not-null-refuses-assignment {
 expect error {
 }
 
+# DO UPDATE checks NOT NULL in the order of the columns of the table, as
+# ExecConstraints does, so the error names v. It does so also when the
+# trigger sets the NULL.
+test upsert-not-null-checks-columns-in-table-order {
+    CREATE TABLE t (v text NOT NULL, id int PRIMARY KEY, z text NOT NULL);
+    INSERT INTO t VALUES ('a', 1, 'z');
+    INSERT INTO t VALUES ('a', 1, 'z') ON CONFLICT (id) DO UPDATE SET z = NULL, v = NULL;
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "v" of relation "t" violates not-null constraint
+}
+
+test upsert-not-null-checks-trigger-column-in-table-order {
+    CREATE TABLE t (v text NOT NULL, id int PRIMARY KEY, z text NOT NULL);
+    INSERT INTO t VALUES ('a', 1, 'z');
+    CREATE FUNCTION clear_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_clear_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION clear_v();
+    INSERT INTO t VALUES ('a', 1, 'z') ON CONFLICT (id) DO UPDATE SET z = NULL;
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "v" of relation "t" violates not-null constraint
+}
+
 # A unique index reads the value that the trigger sets, also a partial one,
 # so a duplicate of another row fails.
 test upsert-unique-index-refuses-assignment {
