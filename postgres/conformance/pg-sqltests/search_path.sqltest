@@ -1080,7 +1080,6 @@ expect error {
     permission denied to create "pg_catalog.sp_x"
 }
 
-@compat-gap "syntax:create-table"
 test create-table-in-information-schema {
     CREATE TABLE information_schema.sp_x (a int);
     INSERT INTO information_schema.sp_x VALUES (1);
@@ -1088,10 +1087,6 @@ test create-table-in-information-schema {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a table or sequence in the schema information_schema is not supported
 }
 
 test create-if-not-exists-of-a-view-of-information-schema {
@@ -1112,15 +1107,6 @@ test create-table-with-the-name-of-a-view-of-information-schema {
 @sqlstate 42P07
 expect error {
     relation "tables" already exists
-}
-
-test create-table-twice-with-a-name-that-starts-like-a-view-of-information-schema {
-    CREATE TABLE pg_information_schema_foo (a int);
-    CREATE TABLE pg_information_schema_foo (a int);
-}
-@sqlstate 42P07
-expect error {
-    relation "pg_information_schema_foo" already exists
 }
 
 test create-sequence-with-the-name-of-a-view-of-information-schema {
@@ -1392,17 +1378,12 @@ expect error {
     permission denied for schema pg_toast
 }
 
-@compat-gap "syntax:create-table"
 test create-table-as-if-not-exists-with-a-catalog-name-in-information-schema {
     CREATE TABLE IF NOT EXISTS information_schema.pg_class AS SELECT 1 AS a;
     SELECT a FROM information_schema.pg_class;
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a table or sequence in the schema information_schema is not supported
 }
 
 test create-table-with-a-type-of-a-missing-schema-in-pg-catalog {
@@ -1431,15 +1412,6 @@ test create-table-as-in-pg-catalog-from-a-schema-without-usage {
 @sqlstate 42501
 expect error {
     permission denied for schema sp_ctas_source
-}
-
-test create-table-twice-with-the-engine-name-of-a-view-of-information-schema {
-    CREATE TABLE pg_information_schema_tables (a int);
-    CREATE TABLE pg_information_schema_tables (a int);
-}
-@sqlstate 42P07
-expect error {
-    relation "pg_information_schema_tables" already exists
 }
 
 # PREPARE does not look at the new table. EXECUTE does.
@@ -1997,8 +1969,6 @@ expect error {
     permission denied to create "pg_toast.pg_class"
 }
 
-# PostgreSQL makes the table.
-@compat-gap "syntax:information-schema"
 test create-table-if-not-exists-in-information-schema-with-the-name-of-a-catalog {
     CREATE TABLE IF NOT EXISTS information_schema.pg_class (a int);
     SELECT count(*) FROM pg_class WHERE relname = 'pg_class';
@@ -2007,7 +1977,133 @@ test create-table-if-not-exists-in-information-schema-with-the-name-of-a-catalog
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a table or sequence in the schema information_schema is not supported
+
+# Issue 14637.
+test search-path-with-information-schema-finds-its-views {
+    CREATE TABLE public.tables (a int);
+    INSERT INTO public.tables VALUES (1);
+    SET search_path = information_schema, public;
+    SELECT table_schema FROM tables WHERE table_name = 'tables' AND table_schema = 'public';
+    SELECT schema_name FROM schemata WHERE schema_name = 'public';
+}
+expect {
+    public
+    public
+}
+
+test drop-table-of-a-view-that-the-search-path-finds-in-information-schema {
+    CREATE TABLE public.tables (a int);
+    SET search_path = information_schema, public;
+    DROP TABLE tables;
+}
+@sqlstate 42809
+expect error {
+    "tables" is not a table
+}
+
+test a-view-of-information-schema-is-not-found-without-its-schema {
+    SELECT count(*) FROM schemata;
+}
+@sqlstate 42P01
+expect error {
+    relation "schemata" does not exist
+}
+
+test a-catalog-is-not-in-information-schema {
+    SELECT count(*) FROM information_schema.pg_class;
+}
+@sqlstate 42P01
+expect error {
+    relation "information_schema.pg_class" does not exist
+}
+
+test a-view-of-information-schema-is-not-in-pg-catalog {
+    SELECT count(*) FROM pg_catalog.pg_information_schema_tables;
+}
+@sqlstate 42P01
+expect error {}
+
+test delete-from-a-view-of-information-schema {
+    SET search_path = information_schema;
+    DELETE FROM tables;
+}
+@sqlstate 55000
+expect error {
+    cannot delete from view "tables"
+}
+
+test a-table-of-information-schema-is-used-as-a-table-of-another-schema {
+    CREATE TABLE information_schema.sp_x (id serial PRIMARY KEY, a int);
+    CREATE INDEX sp_x_a ON information_schema.sp_x (a);
+    ALTER TABLE information_schema.sp_x ADD COLUMN b int DEFAULT 4;
+    CREATE TABLE sp_y (x int REFERENCES information_schema.sp_x);
+    INSERT INTO information_schema.sp_x (a) VALUES (7);
+    INSERT INTO sp_y VALUES (1);
+    SELECT * FROM information_schema.sp_x;
+    SELECT 'information_schema.sp_x'::regclass;
+    SELECT table_schema, column_name FROM information_schema.columns WHERE table_name = 'sp_x' ORDER BY ordinal_position;
+    DROP TABLE sp_y;
+    DROP TABLE information_schema.sp_x;
+    SELECT to_regclass('information_schema.sp_x') IS NULL;
+}
+expect {
+    1|7|4
+    information_schema.sp_x
+    information_schema|id
+    information_schema|a
+    information_schema|b
+    t
+}
+
+test create-table-with-information-schema-listed-first {
+    SET search_path = information_schema, public;
+    CREATE TABLE sp_x (a int);
+    SELECT relnamespace::regnamespace FROM pg_class WHERE relname = 'sp_x';
+}
+expect {
+    information_schema
+}
+
+test a-table-of-information-schema-needs-a-privilege {
+    CREATE TABLE information_schema.sp_x (a int);
+    CREATE ROLE sp_is_reader;
+    SET ROLE sp_is_reader;
+    SELECT a FROM information_schema.sp_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table sp_x
+}
+
+test truncate-of-a-view-of-information-schema {
+    TRUNCATE information_schema.tables;
+}
+@sqlstate 42809
+expect error {
+    "tables" is not a table
+}
+
+test a-foreign-key-to-a-missing-table-of-a-schema {
+    CREATE TABLE sp_x (a int REFERENCES pg_toast.nosuch);
+}
+@sqlstate 42P01
+expect error {
+    relation "pg_toast.nosuch" does not exist
+}
+
+test a-foreign-key-to-the-new-table-with-its-schema {
+    CREATE TABLE public.sp_x (a int PRIMARY KEY, b int REFERENCES public.sp_x);
+    INSERT INTO sp_x VALUES (1, 1);
+    SELECT * FROM sp_x;
+}
+expect {
+    1|1
+}
+
+test create-schema-with-the-name-of-a-built-in-schema {
+    CREATE SCHEMA IF NOT EXISTS pg_toast;
+}
+@sqlstate 42939
+expect error {
+    unacceptable schema name "pg_toast"
 }

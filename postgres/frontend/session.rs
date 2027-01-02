@@ -47,11 +47,11 @@ use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
     create_table_if_not_exists_name, created_relation, execution_takes_snapshot, frontend_stmt,
-    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, lock_table_names,
-    set_transaction_access_mode, unnamed_index_name, CreatedRelation, FrontendStmt, NameUse,
-    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
-    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
-    PostgreSQLTranslator, SerialSequence, TranslateResult,
+    is_drop_matview, is_tx_exit_stmt, lock_table_names, set_transaction_access_mode,
+    unnamed_index_name, CreatedRelation, FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt,
+    PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt,
+    PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence,
+    TranslateResult,
 };
 use turso_pg_parser::type_stmt::PgTypeStmt;
 use turso_pg_parser::ParseError;
@@ -655,14 +655,10 @@ fn translate_parsed<'a>(
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
-    // Core must not look for the name of a refused table. It has no schema pg_toast, and it finds
-    // the tables of pg_catalog in information_schema too.
     // FIXME(pg-composite): core looks for the name in the schema of the engine only, where a
     // composite type has no relation, so IF NOT EXISTS of its name fails with 42P07 where
     // PostgreSQL skips. A name lookup that asks the dialect for its own relations would replace this.
-    if let Some(table) =
-        create_table_if_not_exists_name(&parse_result).filter(|_| built_in_schema.is_none())
-    {
+    if let Some(table) = create_table_if_not_exists_name(&parse_result) {
         if pg_conn.conn.create_table_if_not_exists_is_noop(&table)? {
             let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
                 table,
@@ -685,9 +681,9 @@ fn translate_parsed<'a>(
     }
     refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
     let (sql, mut parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
-    if matches!(built_in_schema, Some("pg_catalog" | "pg_toast")) {
+    if built_in_schema.is_some() {
         // PostgreSQL refuses the table before it looks at the foreign keys, so their errors must
-        // not come first. In information_schema it does look at them.
+        // not come first.
         turso_pg_parser::remove_foreign_keys(&mut parse_result);
     }
     // Keep this rewrite last: it writes engine names into the statement, and
@@ -767,7 +763,6 @@ fn translate_parsed<'a>(
             None,
         ));
     }
-    // Before write_out_serial_columns, which does not find the schema pg_toast.
     if let (Some(schema), Some(relation)) = (built_in_schema, created_relation(&parse_result)) {
         return Err(new_relation_in_built_in_schema_error(
             &pg_conn.conn,
@@ -803,7 +798,7 @@ fn translate_parsed<'a>(
     })))
 }
 
-/// The schema of [BUILTIN_SCHEMA_NAMES] that a statement tries to add a table or sequence to. Such a
+/// The schema, pg_catalog or pg_toast, that a statement tries to add a table or sequence to. Such a
 /// statement always fails, with [new_relation_in_built_in_schema_error]. None for other statements,
 /// and when the name is taken and the statement has IF NOT EXISTS, which skips it.
 fn built_in_schema_of_new_relation(
@@ -811,11 +806,14 @@ fn built_in_schema_of_new_relation(
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Option<&'static str> {
     let relation = created_relation(parse_result)?;
-    let schema = BUILTIN_SCHEMA_NAMES
-        .into_iter()
-        .find(|built_in| relation.schema == Some(built_in))?;
-    let is_skipped =
-        relation.if_not_exists && built_in_relation_exists(conn, schema, relation.name);
+    let (oid, schema) = catalog::builtin_schemas().find(|(_, built_in)| {
+        *built_in != "information_schema" && relation.schema == Some(built_in)
+    })?;
+    let is_skipped = relation.if_not_exists
+        && conn
+            .current_schema()
+            .relation_kind(crate::namespace::namespace_of_oid(oid), relation.name)
+            .is_some();
     (!is_skipped).then_some(schema)
 }
 
@@ -838,29 +836,9 @@ fn new_relation_in_built_in_schema_error(
         .prereqs
         .into_iter()
         .chain([stmt])
-        .try_for_each(|mut stmt| {
-            // The parser writes pg_catalog and information_schema as `main`. Core has no schema
-            // pg_toast, and finds the same errors in `main`.
-            if let ast::Stmt::CreateTable {
-                tbl_name: target, ..
-            }
-            | ast::Stmt::CreateSequence {
-                seq_name: target, ..
-            } = &mut stmt
-            {
-                *target = relation_name("main", target.name.as_str());
-            }
-            conn.prepare_translated_stmt(stmt, sql).map(drop)
-        });
+        .try_for_each(|stmt| conn.prepare_translated_stmt(stmt, sql).map(drop));
     match prepared {
         Ok(()) => {}
-        Err(LimboError::DuplicateTable(_)) if built_in_relation_exists(conn, schema, name) => {
-            // Core's error has the engine's name of a view, such as `pg_information_schema_tables`.
-            return LimboError::DuplicateTable(format!("relation \"{name}\" already exists"));
-        }
-        // FIXME(pg-catalog): another built-in schema has the name, not `schema`. Core cannot tell
-        // them apart, see built_in_relation_exists.
-        Err(LimboError::DuplicateTable(_)) => {}
         // The role lacks CREATE. Core's error cannot name the schema, so check_schema_privilege
         // gives the error below.
         Err(LimboError::PermissionDenied(denial)) if denial.action == Action::Create => {}
@@ -874,12 +852,6 @@ fn new_relation_in_built_in_schema_error(
     if let Err(error) = check_schema_privilege(conn, schema, ast::Privilege::Create) {
         return error;
     }
-    if schema == "information_schema" {
-        // FIXME(pg-catalog): PostgreSQL lets a superuser create it. tursopg would store it with
-        // the engine's tables, where no statement finds it. A namespace of its own for
-        // information_schema replaces this refusal.
-        return not_supported(format!("a table or sequence in the schema {schema}"));
-    }
     // The sequence of a serial column is made before its table, so the error names the sequence.
     let name = translated
         .serial_sequences
@@ -890,21 +862,6 @@ fn new_relation_in_built_in_schema_error(
         format!("permission denied to create \"{schema}.{name}\""),
         Some("System catalog modifications are currently disallowed.".to_string()),
     )
-}
-
-/// Whether `schema`, one of [BUILTIN_SCHEMA_NAMES], has a relation `name`.
-///
-/// FIXME(pg-catalog): core has the relations of all these schemas in the root namespace, so this
-/// function hand-codes which schema has which names. PostgreSQL looks up the name and the schema in
-/// pg_class. A namespace in core for each built-in schema would replace this function.
-fn built_in_relation_exists(conn: &Connection, schema: &str, name: &str) -> bool {
-    match schema {
-        "pg_catalog" => conn.with_schema(turso_core::MAIN_DB_ID, |relations| {
-            relations.relation_kind(NamespaceId::ROOT, name).is_some()
-        }),
-        "information_schema" => is_information_schema_view(name),
-        _ => false,
-    }
 }
 
 /// Turns core's read-only refusal of `command` into PostgreSQL's error.
@@ -2189,16 +2146,6 @@ fn name_foreign_key_tables<'a>(
                     None,
                 ))
             }
-            Some("information_schema") if is_information_schema_view(name) => {
-                return Err(information_schema_view_error(name))
-            }
-            Some("information_schema") => {
-                return Err(sqlstate_error(
-                    ERRCODE_UNDEFINED_TABLE,
-                    format!("relation \"information_schema.{name}\" does not exist"),
-                    None,
-                ))
-            }
             Some(schema) => {
                 // Refuses main and temp, which name databases of the engine.
                 turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
@@ -2206,6 +2153,17 @@ fn name_foreign_key_tables<'a>(
                     .qualifier(schema)
                     .ok_or_else(|| undefined_schema(schema))?;
                 check_schema_usage(conn, schema)?;
+                let is_created = created.as_ref().is_some_and(|(created_in, created_name)| {
+                    *created_in == namespace && created_name == name
+                });
+                if !is_created
+                    && conn
+                        .current_schema()
+                        .relation_kind(namespace.target.id, name)
+                        .is_none()
+                {
+                    return Err(crate::descriptions::undefined_relation(Some(schema), name));
+                }
                 namespace
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
@@ -2591,10 +2549,7 @@ fn foreign_key_table_namespace(
             "pg_catalog" if catalog::is_catalog_relation_name(name) => {
                 return Ok(catalog_namespace(conn))
             }
-            "information_schema" if is_information_schema_view(name) => {
-                return Err(information_schema_view_error(name))
-            }
-            "pg_catalog" | "information_schema" => continue,
+            "pg_catalog" => continue,
             _ => {}
         }
         let Some(namespace) = conn.qualifier(&schema_name).filter(is_in_main) else {
@@ -2625,15 +2580,6 @@ fn foreign_key_table_namespace(
 fn catalog_namespace(conn: &Connection) -> Qualifier {
     conn.qualifier("main")
         .expect("the main database always has a namespace")
-}
-
-/// The error for a foreign key to `name`, a view of information_schema.
-fn information_schema_view_error(name: &str) -> LimboError {
-    sqlstate_error(
-        ERRCODE_WRONG_OBJECT_TYPE,
-        format!("referenced relation \"{name}\" is not a table"),
-        None,
-    )
 }
 
 /// The schema that a statement creates an object in: `written`, the schema that the statement
@@ -2795,7 +2741,9 @@ fn reject_drop_of_other_relation_kind(
         let ns = namespace.target.id;
         if schema.is_materialized_view(ns, name) {
             "materialized view"
-        } else if schema.get_view(ns, name).is_some() {
+        } else if schema.get_view(ns, name).is_some()
+            || catalog::is_information_schema_view(schema, ns, name)
+        {
             "view"
         } else {
             "table"
@@ -2893,6 +2841,16 @@ fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
         return Ok(());
     };
     let table_name = table.name.as_str();
+    let is_information_schema_view = namespace_with_relation(
+        conn,
+        table.namespace.as_ref().map(|name| name.as_str()),
+        table_name,
+    )
+    .is_some_and(|namespace| {
+        conn.with_schema(namespace.database_id(), |schema| {
+            catalog::is_information_schema_view(schema, namespace.target.id, table_name)
+        })
+    });
     let names_catalog = match &table.namespace {
         // The parser writes pg_catalog as `main`.
         Some(namespace) => {
@@ -2900,7 +2858,7 @@ fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
         }
         None => finds_catalog_relation(conn, table_name),
     };
-    if !names_catalog {
+    if !names_catalog && !is_information_schema_view {
         return Ok(());
     }
 
@@ -2910,7 +2868,14 @@ fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
         ast::Stmt::Update { .. } => "update",
         _ => unreachable!(),
     };
-    if catalog::is_catalog_view_name(table_name) {
+    if is_information_schema_view || catalog::is_catalog_view_name(table_name) {
+        if matches!(stmt, ast::Stmt::Delete { truncate: true, .. }) {
+            return Err(sqlstate_error(
+                ERRCODE_WRONG_OBJECT_TYPE,
+                format!("\"{table_name}\" is not a table"),
+                None,
+            ));
+        }
         return Err(sqlstate_error(
             ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("cannot {verb} view \"{table_name}\""),
@@ -3560,9 +3525,6 @@ fn create_schema_commands(
             None,
         ))
     };
-    if conn.qualifier(&name).is_some() {
-        return already_exists();
-    }
     if name.starts_with("pg_") {
         return Err(sqlstate_error(
             ERRCODE_RESERVED_NAME,
@@ -3571,9 +3533,7 @@ fn create_schema_commands(
             ), None,
         ));
     }
-    // A built-in schema that is not a namespace of core, which is
-    // `information_schema`: the connection has no qualifier for it.
-    if catalog::namespace_exists(conn, &name) {
+    if conn.qualifier(&name).is_some() {
         return already_exists();
     }
 
@@ -3605,7 +3565,6 @@ fn drop_schema_commands(
     stmt: &PgDropSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
-    // These schemas are rows of `pg_namespace` and not namespaces of core.
     if let Some((oid, _)) = crate::catalog::builtin_schemas().find(|(_, builtin)| *builtin == name)
     {
         if turso_pg_catalog::is_pinned_object(

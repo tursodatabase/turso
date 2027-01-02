@@ -935,8 +935,6 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
     let Value::Text(relname) = &row[1] else {
         return Err(corrupt());
     };
-    // A relation that a user made in pg_catalog or information_schema is
-    // in the root namespace, and its row has the oid of pg_catalog.
     let relnamespace = stored_namespace(integer(2)?).ok_or_else(corrupt)?;
     let Value::Text(relkind) = &row[3] else {
         return Err(corrupt());
@@ -3257,10 +3255,11 @@ fn translate_access_statement(
                         )));
                     }
                     if *revoke {
-                        return Err(not_supported(format!(
-                            "REVOKE on system catalog {}",
-                            catalog_view_name(name)
-                        )));
+                        let name = match schema.namespace_name(*namespace) {
+                            Some(schema_name) => format!("{schema_name}.{name}"),
+                            None => name.clone(),
+                        };
+                        return Err(not_supported(format!("REVOKE on system catalog {name}")));
                     }
                     continue;
                 };
@@ -3608,15 +3607,6 @@ fn sequence_owner(
             DependencyKind::Auto
         },
     })
-}
-
-/// The name a catalog view has in PostgreSQL: the engine names
-/// `information_schema.schemata` `pg_information_schema_schemata`.
-fn catalog_view_name(name: &str) -> String {
-    match name.strip_prefix("pg_information_schema_") {
-        Some(view) => format!("information_schema.{view}"),
-        None => name.to_string(),
-    }
 }
 
 /// The class row of a user relation that access-control statements may change.
