@@ -510,7 +510,22 @@ impl Connection {
         if behavior == DropBehavior::Commit {
             match results?.into_iter().next() {
                 Some(StreamResult::Ok { .. }) => {}
-                Some(StreamResult::Error { error }) => return Err(error.into()),
+                Some(StreamResult::Error { error }) => {
+                    if !self.shared.autocommit.load(Ordering::Relaxed) {
+                        let rollback = Stmt::new("ROLLBACK", false);
+
+                        if session
+                            .pipeline(vec![StreamRequest::Execute { stmt: rollback }], true)
+                            .await
+                            .is_err()
+                            || !self.shared.autocommit.load(Ordering::Relaxed)
+                        {
+                            self.set_dangling_tx(DropBehavior::Rollback);
+                        }
+                    }
+
+                    return Err(error.into());
+                }
                 None => {
                     return Err(Error::Http(
                         "missing execute result in pipeline response".to_string(),
@@ -758,6 +773,19 @@ mod tests {
             assert!(conn.is_autocommit().unwrap(), "{drop_behavior:?}");
             conn.execute("SELECT 1", ()).await.unwrap();
         }
+
+        {
+            let mut tx = conn.transaction().await.unwrap();
+            tx.set_drop_behavior(DropBehavior::Commit);
+            tx.execute("FAIL_COMMIT_DEFERRED_FK", ()).await.unwrap();
+        }
+        let deferred_err = conn.execute("SELECT 1", ()).await;
+        assert!(
+            matches!(deferred_err, Err(Error::Constraint(_))),
+            "{deferred_err:?}"
+        );
+        assert!(conn.is_autocommit().unwrap());
+        conn.execute("SELECT 1", ()).await.unwrap();
     }
 
     #[derive(Default)]

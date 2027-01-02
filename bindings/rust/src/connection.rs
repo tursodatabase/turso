@@ -423,9 +423,17 @@ impl Connection {
                     .store(DropBehavior::Ignore, Ordering::SeqCst);
 
                 if let Err(error) = self.execute_without_operation_guard("COMMIT", ()).await {
-                    if !self.is_autocommit().unwrap_or(true) {
+                    // Some errors, such as a deferred foreign key violation,
+                    // leave the abandoned transaction open. Roll it back so
+                    // later statements do not join it or keep retrying COMMIT.
+                    if !self.is_autocommit().unwrap_or(true)
+                        && self
+                            .execute_without_operation_guard("ROLLBACK", ())
+                            .await
+                            .is_err()
+                    {
                         self.dangling_tx
-                            .store(DropBehavior::Commit, Ordering::SeqCst);
+                            .store(DropBehavior::Rollback, Ordering::SeqCst);
                     }
 
                     return Err(error);

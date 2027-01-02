@@ -2183,6 +2183,24 @@ async fn commit_rolls_back_when_commit_leaves_transaction_open() {
             "{drop_behavior:?}"
         );
     }
+
+    // Dropping a Transaction with DropBehavior::Commit whose deferred COMMIT
+    // fails surfaces the commit error on the next statement and rolls back the
+    // failed transaction so subsequent statements succeed in autocommit mode.
+    {
+        let mut tx = conn.transaction().await.unwrap();
+        tx.set_drop_behavior(DropBehavior::Commit);
+        tx.execute("INSERT INTO child VALUES (99)", ())
+            .await
+            .unwrap();
+    }
+    let deferred_err = conn.execute("SELECT 1", ()).await;
+    assert!(
+        matches!(deferred_err, Err(Error::Constraint(_))),
+        "{deferred_err:?}"
+    );
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
 }
 
 #[tokio::test]
