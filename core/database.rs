@@ -9,6 +9,7 @@ use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
 use crate::security::roles::{RoleId, SessionRole};
 use crate::statement::StatementOrigin;
+use crate::translate::integrity_check::resolved_root_pages;
 use crate::types::IOResultOr;
 use crate::util::IOExt;
 #[cfg(feature = "io_memory_yield")]
@@ -50,7 +51,7 @@ use crate::{
     SyscallIO, VirtualTable, Wal, WalFile, WalFileShared, IO,
 };
 use arc_swap::ArcSwapOption;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::any::Any;
 #[cfg(host_shared_wal)]
 use std::path::Path;
@@ -3995,6 +3996,56 @@ impl Database {
                 another.schema_version
             );
         }
+    }
+
+    /// Like `update_schema_if_newer`, for the schema of a connection whose MVCC transaction
+    /// changed the schema and committed.
+    pub(crate) fn update_mvcc_schema_if_newer(&self, another: Arc<Schema>) {
+        let mut schema = self.schema.lock();
+        if schema.schema_version >= another.schema_version {
+            return;
+        }
+        self.install_mvcc_schema(&mut schema, another);
+    }
+
+    /// Replaces `schema`, the locked shared schema, with the schema of a connection whose
+    /// MVCC transaction committed.
+    ///
+    /// The shared schema keeps the dropped root pages: the B-trees that are still allocated
+    /// but that no table or index uses, until a checkpoint frees them. The connection copied
+    /// its schema before the transaction. A passive checkpoint can change the shared schema
+    /// after the copy: it gives real root pages to tables and indexes that had negative root
+    /// pages, adds the root pages of tables and indexes that a transaction dropped, and
+    /// removes the root pages that it freed. No other transaction changed the schema after
+    /// the copy, because then this commit fails with a schema conflict. So the dropped root
+    /// pages of the shared schema are correct, and the transaction adds the root pages of
+    /// the tables and indexes that it removed from the shared schema. The list in the copy
+    /// can be out of date, and is not used.
+    pub(crate) fn install_mvcc_schema(&self, schema: &mut Arc<Schema>, mut another: Arc<Schema>) {
+        let mv_store = self.get_mv_store();
+        let mv_store = mv_store
+            .as_ref()
+            .expect("an MVCC transaction committed without an MVCC store");
+        // The commit record is already in the logical log, so this step must not fail.
+        crate::without_allocation_faults!({
+            // Use the root pages that integrity_check counts as used. Either schema can have
+            // the negative root page of a table or index to which the checkpoint has since
+            // given a real root page.
+            let kept_root_pages: HashSet<i64> = resolved_root_pages(&another, Some(mv_store))
+                .into_iter()
+                .collect();
+            let dropped_root_pages: HashSet<i64> = resolved_root_pages(schema, Some(mv_store))
+                .into_iter()
+                .filter(|root_page| !kept_root_pages.contains(root_page))
+                .chain(schema.dropped_root_pages.iter().copied())
+                .collect();
+            if dropped_root_pages != another.dropped_root_pages {
+                Schema::try_make_mut(&mut another)
+                    .expect(crate::alloc::ALLOC_ERR_MSG)
+                    .dropped_root_pages = dropped_root_pages;
+            }
+        });
+        *schema = another;
     }
 
     pub fn get_mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {
