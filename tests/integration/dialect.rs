@@ -10710,6 +10710,119 @@ fn typed_trigger_body_names_a_column_that_reads_new() {
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
 }
 
+/// The SQLite dialect, whose triggers run a body that the operations of the builder for errors
+/// write, in place of their commands. The PostgreSQL frontend writes these operations only with
+/// a typer, so SQL does not reach them without one. The body of the trigger `after_end` appends
+/// a statement after the end of its code.
+struct BodyOperationsDialect;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for BodyOperationsDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        if trigger.name == "after_end" {
+            builder.append_skip_row();
+            return builder.append_statement(statement("INSERT INTO log VALUES ('never')"));
+        }
+        builder.append_statement(statement("INSERT INTO log VALUES ('before the error')"))?;
+        builder.append_error(
+            BodyTestTemplate,
+            vec![sqlite_expression("NEW.a"), sqlite_expression("NEW.b")],
+        )
+    }
+}
+
+/// The error that a trigger body of [BodyOperationsDialect] raises, with the texts of its values.
+#[derive(Debug, Clone, PartialEq)]
+struct BodyTestError(Vec<Option<String>>);
+
+impl std::fmt::Display for BodyTestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for BodyTestError {}
+
+impl DialectErrorType for BodyTestError {}
+
+#[derive(Debug)]
+struct BodyTestTemplate;
+
+impl turso_core::DialectErrorTemplate for BodyTestTemplate {
+    fn fill(&self, values: &[turso_core::Register]) -> turso_core::DialectError {
+        let text = |value: &turso_core::Register| match value.get_value() {
+            Value::Null => None,
+            value => Some(value.to_string()),
+        };
+        BodyTestError(values.iter().map(text).collect()).into()
+    }
+}
+
+/// The statement `sql`, as the SQLite parser reads it.
+fn statement(sql: &str) -> Box<Stmt> {
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Some(Cmd::Stmt(statement)) = parser.next_cmd().unwrap() else {
+        panic!("{sql} is a statement");
+    };
+    Box::new(statement)
+}
+
+/// A database in [BodyOperationsDialect] with the tables `t(a, b)` and `log(line)`, and the
+/// BEFORE INSERT trigger `trigger` on `t`.
+fn body_operations_db(path: &str, trigger: &str) -> Arc<Connection> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, path, Arc::new(BodyOperationsDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a, b)").unwrap();
+    conn.execute("CREATE TABLE log (line)").unwrap();
+    conn.execute(format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON t BEGIN SELECT 1; END"
+    ))
+    .unwrap();
+    conn
+}
+
+/// Without a typer, an error of a trigger body shows each value as it is stored. A statement
+/// that fails with the error keeps none of its changes, also in a transaction that goes on after
+/// it.
+#[test]
+fn untyped_errors_of_a_trigger_body() {
+    let conn = body_operations_db("untyped-errors.db", "errors");
+    let error = |sql: &str| match conn.execute(sql) {
+        Err(LimboError::Dialect(error)) => BodyTestError::decode(&error).clone(),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let filled =
+        |a: Option<&str>, b: &str| BodyTestError(vec![a.map(str::to_string), Some(b.to_string())]);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO log VALUES ('kept')").unwrap();
+    assert_eq!(
+        error("INSERT INTO t VALUES (0, 'z')"),
+        filled(Some("0"), "z")
+    );
+    assert_eq!(error("INSERT INTO t VALUES (NULL, 'z')"), filled(None, "z"));
+    conn.execute("COMMIT").unwrap();
+    assert!(first_column(&conn, "SELECT a FROM t").is_empty());
+    assert_eq!(
+        first_column(&conn, "SELECT line FROM log"),
+        [Value::build_text("kept")]
+    );
+}
+
+#[test]
+#[should_panic(expected = "after the end of the code of its body")]
+fn an_operation_after_the_end_of_a_trigger_body_panics() {
+    let conn = body_operations_db("after-end.db", "after_end");
+    let _ = conn.execute("INSERT INTO t VALUES (1, 'x')");
+}
+
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]
 /// nodes, as a PostgreSQL parser writes them, and when they are SQLite's `Expr::Binary` nodes.
 #[test]

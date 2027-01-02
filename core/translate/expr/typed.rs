@@ -1346,26 +1346,38 @@ pub(crate) fn emit_typed_constraint_values_output(
         let Some(ty) = column.value_type() else {
             continue;
         };
-        let (output, text) = resolver.catalog.typer().output_function(ty.ty.id);
-        let plain = ast::ValueType {
-            ty: ast::DialectType::plain(ty.ty.id),
-            collation: ast::CollationId::NONE,
-        };
-        let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
         let value_reg = info.violation_regs[i] as usize;
-        let output_reg = program.alloc_register();
-        let is_null = program.allocate_label();
-        program.emit_null(output_reg, None);
-        program.emit_insn(Insn::IsNull {
-            reg: value_reg,
-            target_pc: is_null,
-        });
-        emit_call(program, call, value_reg, output_reg);
-        program.preassign_label_to_next_insn(is_null);
+        let output_reg = emit_output_text(program, resolver, ty.ty.id, value_reg)?;
         info.violation_regs[i] =
             u32::try_from(output_reg).expect("a register index fits in 32 bits");
     }
     Ok(())
+}
+
+/// Emits the text of the value of type `ty` in `value_reg`, as the output function of the
+/// type writes it, into a new register, and returns that register. NULL stays NULL.
+pub(crate) fn emit_output_text(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    ty: ast::TypeId,
+    value_reg: usize,
+) -> Result<usize> {
+    let (output, text) = resolver.catalog.typer().output_function(ty);
+    let plain = ast::ValueType {
+        ty: ast::DialectType::plain(ty),
+        collation: ast::CollationId::NONE,
+    };
+    let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
+    let output_reg = program.alloc_register();
+    let is_null = program.allocate_label();
+    program.emit_null(output_reg, None);
+    program.emit_insn(Insn::IsNull {
+        reg: value_reg,
+        target_pc: is_null,
+    });
+    emit_call(program, call, value_reg, output_reg);
+    program.preassign_label_to_next_insn(is_null);
+    Ok(output_reg)
 }
 
 /// Returns a [DialectCall] of `function` with the dialect's implementation of it.

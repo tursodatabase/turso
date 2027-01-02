@@ -155,7 +155,7 @@ pub use dialect::{
 pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError,
+    DialectErrorTemplate, DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]

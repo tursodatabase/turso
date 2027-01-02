@@ -3612,6 +3612,14 @@ fn halt_with_error(
             let message = state.registers[*message_reg as usize].get_value();
             LimboError::raise(message.to_string(), *action, *in_trigger)
         }
+        HaltError::Dialect {
+            template,
+            start_reg,
+            count,
+        } => {
+            let values = *start_reg as usize..(*start_reg + *count) as usize;
+            LimboError::Dialect(template.fill(&state.registers[values]))
+        }
     };
     Err(error.into())
 }
