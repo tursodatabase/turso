@@ -2528,10 +2528,17 @@ impl Connection {
                 ));
             };
 
-            let commit_err = if force_commit {
-                pager
-                    .io
-                    .block(|| {
+            let (rolled_back, end_err) = if force_commit {
+                if self.tx_is_poisoned() {
+                    (
+                        true,
+                        Some(LimboError::TxError(
+                            "cannot commit - an unfinished write statement was abandoned"
+                                .to_string(),
+                        )),
+                    )
+                } else {
+                    match pager.io.block(|| {
                         return_if_io!(pager.commit_wal(
                             WalAutoActions::empty(),
                             self.get_wal_autocheckpoint(),
@@ -2540,8 +2547,11 @@ impl Connection {
                         ));
                         pager.commit_wal_end();
                         Ok(IOResult::Done(()))
-                    })
-                    .err()
+                    }) {
+                        Ok(()) => (false, None),
+                        Err(err) => (true, Some(err)),
+                    }
+                }
             } else if self.get_sync_mode() == SyncMode::Full && wal.is_dirty() {
                 let synced = wal
                     .sync(pager.get_sync_type())
@@ -2552,26 +2562,49 @@ impl Connection {
                         err,
                     );
                 }
-                synced.err()
+                (true, synced.err())
             } else {
-                None
+                (true, None)
             };
+
+            if rolled_back {
+                let schema_did_change = matches!(
+                    self.get_tx_state(),
+                    TransactionState::Write {
+                        schema_did_change: true
+                    }
+                );
+                // Remove all uncommitted changes (a raw WAL suffix without a commit frame,
+                // SQL writes in an aborted session, or dirty pages from a failed or poisoned
+                // commit) while still holding the WAL write lock.
+                if let Some(mv_store) = self.mv_store().as_ref() {
+                    if let Some(tx_id) = self.get_mv_tx_id() {
+                        if mv_store.is_tx_rollbackable(tx_id) {
+                            mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
+                        } else {
+                            self.set_mv_tx(None);
+                        }
+                    }
+                    self.rollback_attached_mvcc_txs(true);
+                }
+                pager.rollback(schema_did_change, self, true);
+                wal.end_write_tx();
+                wal.end_read_tx();
+                self.rollback_attached_wal_txns();
+                self.rollback_temp_schema();
+                self.transaction_changes.clear();
+            } else {
+                wal.end_write_tx();
+                wal.end_read_tx();
+            }
 
             self.auto_commit.store(true, Ordering::SeqCst);
             self.set_tx_state(TransactionState::None);
+            self.set_tx_read_only(false);
+            self.set_defer_foreign_keys(false);
+            let finish_err = self.finish_transaction(&pager, rolled_back).err();
 
-            if !force_commit {
-                // remove all non-commited changes in case if WAL session left some suffix without commit frame
-                if let Some(mv_store) = self.mv_store().as_ref() {
-                    if let Some(tx_id) = self.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
-                    }
-                }
-                pager.rollback(false, self, true);
-            }
-            wal.end_write_tx();
-            wal.end_read_tx();
-            if let Some(err) = commit_err {
+            if let Some(err) = end_err.or(finish_err) {
                 return Err(err);
             }
         }

@@ -286,6 +286,7 @@ mod tests {
             genawaiter::GeneratorState::Complete(result) => result.unwrap(),
             genawaiter::GeneratorState::Yielded(..) => panic!("begin must not wait without a lock"),
         };
+        conn.execute("SAVEPOINT sp").unwrap();
         conn.execute("INSERT INTO t VALUES (1, randomblob(8192))")
             .unwrap();
 
@@ -297,5 +298,19 @@ mod tests {
         );
 
         drop(session);
+
+        let rows = conn
+            .prepare("SELECT * FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "a failed raw commit must clear its cached rows"
+        );
+        assert!(
+            conn.execute("RELEASE sp").is_err(),
+            "a failed raw commit must clear its savepoints"
+        );
     }
 }

@@ -624,3 +624,68 @@ fn test_fail_commit_abandoned_at_each_io() {
         }
     }
 }
+
+#[test]
+fn abandoned_insert_in_raw_wal_session_is_not_committed() {
+    let payload = "x".repeat(20_000);
+    for target_io in 1..=128 {
+        let io = Arc::new(MemoryYieldIO::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(format!("abandoned-{target_io}.db"));
+        let path = path.to_str().unwrap();
+        seed_indexed_overflow_rows(&open_conn(io.clone(), path), &payload);
+
+        let conn = open_conn(io.clone(), path);
+        conn.wal_insert_begin().unwrap();
+        let sql = format!("INSERT INTO t VALUES(9, 9, '{payload}')");
+        if !abandon_statement_after_io_completion(&conn, &io, &sql, target_io) {
+            conn.wal_insert_end(false).unwrap();
+            assert!(
+                target_io > 1,
+                "INSERT finished without any I/O; the abandonment sweep never ran"
+            );
+            break;
+        }
+
+        expect_unfinished_write_commit_error(
+            conn.wal_insert_end(true),
+            &format!("target_io={target_io}: wal_insert_end(true) after abandoned INSERT"),
+        );
+
+        assert_eq!(
+            ids(&conn, "SELECT id FROM t ORDER BY id"),
+            vec![2, 3, 4, 5, 6, 7, 8],
+            "target_io={target_io}: rejected wal_insert_end(true) must roll back the session"
+        );
+        assert_eq!(
+            integrity_check(&open_conn(io.clone(), path)),
+            vec!["ok"],
+            "target_io={target_io}: database must pass integrity_check after rejected raw commit"
+        );
+
+        // The connection must be usable again afterwards.
+        conn.execute("INSERT INTO t VALUES(10, 10, 'ok')").unwrap();
+        assert_eq!(
+            ids(&conn, "SELECT id FROM t ORDER BY id"),
+            vec![2, 3, 4, 5, 6, 7, 8, 10],
+            "target_io={target_io}: connection must remain usable after rejected raw commit"
+        );
+    }
+}
+
+#[test]
+fn wal_insert_end_clears_savepoints() {
+    for force_commit in [false, true] {
+        let io = Arc::new(MemoryYieldIO::new());
+        let conn = open_conn(io, &format!("savepoint-{force_commit}.db"));
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.wal_insert_begin().unwrap();
+        conn.execute("SAVEPOINT sp").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        conn.wal_insert_end(force_commit).unwrap();
+        assert!(
+            conn.execute("RELEASE sp").is_err(),
+            "savepoint survived wal_insert_end({force_commit})"
+        );
+    }
+}
