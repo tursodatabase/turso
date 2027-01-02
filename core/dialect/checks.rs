@@ -66,6 +66,30 @@ pub trait DialectChecks {
         check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()>;
 
+    /// Checks a table in a FROM clause whose name a table before it in the clause has too. In
+    /// UPDATE ... FROM, the target table is before the tables of FROM. It runs when the table is
+    /// added, before its join condition is bound.
+    /// - `are_different_stored_tables`: neither has an alias, and they are in different schemas.
+    ///
+    /// Examples: PostgreSQL fails with 42712 for `SELECT 1 FROM b s, b s`, and accepts
+    /// `FROM s1.t, s2.t`. SQLite accepts both, and fails only when it looks up a column that both
+    /// have.
+    fn check_repeated_table_name(
+        &self,
+        name: &str,
+        are_different_stored_tables: bool,
+    ) -> Result<()>;
+
+    /// Checks the FROM clause of an UPDATE ... FROM for a column name that is ambiguous although no
+    /// expression reads it. SQLite fails for such a name only in UPDATE ... FROM. Example: `id` in
+    /// `UPDATE t SET s = 1 FROM a JOIN b USING (id) JOIN c ON c.z = a.u`, where `c` has an `id`
+    /// too. In PostgreSQL only an expression that reads the name fails.
+    /// - `ambiguous_name`: finds the first such name. Call it only if needed.
+    fn check_unread_names_of_update_from(
+        &self,
+        ambiguous_name: &dyn Fn() -> Option<String>,
+    ) -> Result<()>;
+
     /// Checks a column name in the USING list of a join. A NATURAL JOIN has a USING list too: the
     /// names that both sides have.
     /// - `problem`: finds the first problem of the name. Call it only if needed.

@@ -1,0 +1,222 @@
+# The names of the tables in a FROM clause. PostgreSQL refuses a name that two of them have
+# (checkNameSpaceConflicts). Two tables of different schemas without an alias can have the same
+# name. Such a name without its schema is then ambiguous.
+
+@database :memory:
+
+setup tables {
+    CREATE SCHEMA s2;
+    CREATE TABLE a (x int, i int);
+    CREATE TABLE b (i int, y int);
+    CREATE TABLE t (q int);
+    CREATE TABLE s2.a (i int, w int);
+    INSERT INTO a VALUES (1, 2);
+    INSERT INTO b VALUES (2, 3);
+    INSERT INTO t VALUES (0);
+    INSERT INTO s2.a VALUES (7, 8);
+}
+
+@setup tables
+test alias-of-two-tables {
+    SELECT 1 FROM b s, b s;
+}
+@sqlstate 42712
+expect error {
+    table name "s" specified more than once
+}
+
+@setup tables
+test name-of-a-table-used-twice {
+    SELECT 1 FROM b JOIN b ON true;
+}
+@sqlstate 42712
+expect error {
+    table name "b" specified more than once
+}
+
+@setup tables
+test name-of-a-table-in-parentheses-and-of-one-outside {
+    SELECT 1 FROM b CROSS JOIN (a CROSS JOIN b);
+}
+@sqlstate 42712
+expect error {
+    table name "b" specified more than once
+}
+
+@setup tables
+test name-of-a-cte-used-twice {
+    WITH c AS (SELECT 1) SELECT 1 FROM c, c;
+}
+@sqlstate 42712
+expect error {
+    table name "c" specified more than once
+}
+
+@setup tables
+test name-of-a-cte-and-of-a-function {
+    WITH c AS (SELECT 1) SELECT 1 FROM c, generate_series(1, 2) c;
+}
+@sqlstate 42712
+expect error {
+    table name "c" specified more than once
+}
+
+@setup tables
+test name-of-a-function-used-twice {
+    SELECT 1 FROM generate_series(1, 2), generate_series(1, 2);
+}
+@sqlstate 42712
+expect error {
+    table name "generate_series" specified more than once
+}
+
+@setup tables
+test alias-and-name-of-a-table-of-another-schema {
+    SELECT 1 FROM a, s2.a a;
+}
+@sqlstate 42712
+expect error {
+    table name "a" specified more than once
+}
+
+@setup tables
+test name-used-twice-in-a-subquery {
+    SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM b, b);
+}
+@sqlstate 42712
+expect error {
+    table name "b" specified more than once
+}
+
+@setup tables
+test name-used-twice-comes-before-a-missing-column {
+    SELECT nosuch FROM b s JOIN b s USING (nosuch);
+}
+@sqlstate 42712
+expect error {
+    table name "s" specified more than once
+}
+
+@setup tables
+test name-used-twice-in-update-from {
+    UPDATE t SET q = 1 FROM b s, b s;
+}
+@sqlstate 42712
+expect error {
+    table name "s" specified more than once
+}
+
+@setup tables
+test name-of-the-target-in-update-from {
+    UPDATE t SET q = 1 FROM t;
+}
+@sqlstate 42712
+expect error {
+    table name "t" specified more than once
+}
+
+@setup tables
+test alias-of-the-target-in-update-from {
+    UPDATE t z SET q = 1 FROM b z;
+}
+@sqlstate 42712
+expect error {
+    table name "z" specified more than once
+}
+
+@setup tables
+test name-used-in-a-subquery-and-around-it {
+    SELECT (SELECT s.y FROM b s) FROM a s;
+    SELECT 1 FROM (SELECT 1), (SELECT 2);
+    UPDATE t z SET q = z.q + t.q + 5 FROM t;
+    SELECT q FROM t;
+}
+expect {
+    3
+    1
+    5
+}
+
+@setup tables
+test tables-of-two-schemas-with-one-name {
+    SELECT * FROM a, s2.a;
+    SELECT * FROM (SELECT * FROM a, s2.a) s;
+    SELECT * FROM b CROSS JOIN (a CROSS JOIN s2.a);
+    SELECT x, w FROM a, s2.a;
+    SELECT public.a.i, s2.a.i FROM a, s2.a;
+    SELECT public.a.x, s2.a.w FROM b CROSS JOIN (a CROSS JOIN s2.a);
+    SELECT * FROM a FULL JOIN s2.a USING (i) ORDER BY i;
+}
+expect {
+    1|2|7|8
+    1|2|7|8
+    2|3|1|2|7|8
+    1|8
+    2|7
+    1|8
+    2|1|
+    7||8
+}
+
+@setup tables
+test update-from-tables-of-two-schemas-with-one-name {
+    UPDATE t SET q = s2.a.i + x FROM public.a, s2.a;
+    SELECT q FROM t;
+}
+expect {
+    8
+}
+
+@setup tables
+test ambiguous-table-of-a-column-that-both-have {
+    SELECT a.i FROM a, s2.a;
+}
+@sqlstate 42P09
+expect error {
+    table reference "a" is ambiguous
+}
+
+@setup tables
+test ambiguous-table-of-a-column-that-one-has {
+    SELECT a.x FROM a, s2.a;
+}
+@sqlstate 42P09
+expect error {
+    table reference "a" is ambiguous
+}
+
+@setup tables
+test ambiguous-table-of-a-column-of-an-outer-query {
+    SELECT (SELECT a.x FROM b) FROM a, s2.a;
+}
+@sqlstate 42P09
+expect error {
+    table reference "a" is ambiguous
+}
+
+@setup tables
+test ambiguous-table-in-parentheses {
+    SELECT a.x FROM b CROSS JOIN (a CROSS JOIN s2.a);
+}
+@sqlstate 42P09
+expect error {
+    table reference "a" is ambiguous
+}
+
+@setup tables
+test ambiguous-table-of-a-merged-column {
+    SELECT a.i FROM a JOIN s2.a USING (i);
+}
+@sqlstate 42P09
+expect error {
+    table reference "a" is ambiguous
+}
+
+@setup tables
+test ambiguous-table-of-a-star {
+    SELECT a.* FROM a, s2.a;
+}
+@sqlstate 42P09
+expect error {
+    table reference "a" is ambiguous
+}

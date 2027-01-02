@@ -19,7 +19,7 @@ use crate::translate::plan::{ColumnMask, Operation, SubqueryState};
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
-    bail_error, bail_parse_error,
+    bail_parse_error,
     schema::{Schema, Table},
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
@@ -28,7 +28,7 @@ use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
 use super::emitter::update::update_firing_statement;
-use super::expand::{parse_from, CteScope};
+use super::expand::{check_table_names_in_from, parse_from, CteScope};
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
 use super::optimizer::write_set_plan;
@@ -612,6 +612,9 @@ fn bind_update_clauses(
         &mut from_tables,
         connection,
     )?;
+    for table in from_tables.joined_tables() {
+        check_table_names_in_from(std::slice::from_ref(&target_table), table, resolver)?;
+    }
     let query = QueryBindContext::default();
     let where_scope = BindScope {
         clause: SubqueryOrigin::DmlWhere,
@@ -628,15 +631,14 @@ fn bind_update_clauses(
         connection,
     )?;
     row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
-    check_update_from_table_names(from_tables.joined_tables(), connection.as_ref())?;
-    // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
-    // a column name that already appears in another FROM-side table without being
-    // deduplicated. This proactive check mirrors what SQLite does even when no
-    // unqualified column reference appears in the query. In PostgreSQL only a
-    // reference to such a column can be ambiguous.
-    if !resolver.facts().names.using_makes_new_column {
-        check_update_from_using_columns(from_tables.joined_tables(), connection.as_ref())?;
-    }
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_unread_names_of_update_from(&|| {
+            repeated_table_in_from(from_tables.joined_tables(), connection)
+                .or_else(|| repeated_using_column_in_from(from_tables.joined_tables(), connection))
+        })?;
 
     // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
     // UPDATE ... FROM has FROM tables, so the names are made only for it.
@@ -1382,42 +1384,33 @@ fn collect_indexes_to_update(
     Ok(indexes_to_update)
 }
 
-/// Rejects an UPDATE FROM with the same table identifier more than once in the
-/// FROM clause (duplicate unaliased tables or duplicate aliases, e.g. FROM t2, t2).
-///
-/// In a regular SELECT this is only caught when a column reference is resolved,
-/// but UPDATE FROM checks eagerly.
-fn check_update_from_table_names(
+/// The row id of the first table of an UPDATE ... FROM whose name an earlier table of FROM has
+/// too, as SQLite's error names it. Example: `main.t2._ROWID_` for `FROM t2, t2`. SQLite reads the
+/// row id of each table there, so it finds the ambiguity although no expression reads a column.
+fn repeated_table_in_from(
     joined_tables: &[JoinedTable],
     connection: &Connection,
-) -> crate::Result<()> {
-    for (i, table) in joined_tables.iter().enumerate() {
-        if joined_tables[..i]
+) -> Option<String> {
+    joined_tables.iter().enumerate().find_map(|(i, table)| {
+        joined_tables[..i]
             .iter()
             .any(|preceding| preceding.identifier == table.identifier)
-        {
-            let db_name = connection
-                .namespace_name(table.namespace.database_id)
-                .unwrap_or_else(|| "main".to_string());
-            bail_error!(
-                AmbiguousColumn,
-                "ambiguous column name: {db_name}.{}._ROWID_",
-                table.identifier
-            );
-        }
-    }
-    Ok(())
+            .then(|| {
+                let database = connection
+                    .namespace_name(table.namespace.database_id)
+                    .unwrap_or_else(|| "main".to_string());
+                format!("{database}.{}._ROWID_", table.identifier)
+            })
+    })
 }
 
-/// Rejects an UPDATE FROM where USING or NATURAL JOIN merges a column, and at least two
-/// other tables in the FROM clause have the column without a USING of their own.
+/// The first column of an UPDATE ... FROM that USING or NATURAL JOIN merges and that at least two
+/// other tables of FROM have without a USING of their own.
 /// Example: `FROM a JOIN b USING (id) JOIN c ON c.z = a.u`, where `a` and `c` both have `id`.
-///
-/// In a SELECT only a reference to `id` fails. SQLite's UPDATE FROM fails also without one.
-fn check_update_from_using_columns(
+fn repeated_using_column_in_from(
     joined_tables: &[JoinedTable],
     connection: &Connection,
-) -> crate::Result<()> {
+) -> Option<String> {
     for (i, table) in joined_tables.iter().enumerate() {
         let using = match &table.join_info {
             Some(info) if !info.using.is_empty() => &info.using,
@@ -1457,13 +1450,9 @@ fn check_update_from_using_columns(
                 }
             }
             if found_count > 1 {
-                bail_error!(
-                    AmbiguousColumn,
-                    "ambiguous column name: {}",
-                    using_col.as_str()
-                );
+                return Some(using_col.as_str().to_string());
             }
         }
     }
-    Ok(())
+    None
 }

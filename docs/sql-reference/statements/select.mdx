@@ -488,8 +488,15 @@ so there `rowid` gets the name of the `INTEGER PRIMARY KEY` column.
 
 When two columns have the same name, the later one gets a number, as in SQLite: `CREATE TABLE
 c AS SELECT 1 AS a, 2 AS a` makes the columns `a` and `a:1`, and `SELECT a FROM (SELECT 1 AS
-a, 2 AS a)` reads the first column. In the PostgreSQL frontend, as in PostgreSQL, the first
-statement fails with SQLSTATE `42701` and the second with `42702` (ambiguous name).
+a, 2 AS a)` reads the first column. In the PostgreSQL frontend, as in PostgreSQL, both columns
+are named `a`. The first statement fails with SQLSTATE `42701` and the second with `42702`
+(ambiguous name).
+
+With SQLite syntax two tables in FROM can have the same name: `SELECT 1 FROM t s, t s` works, and
+only a column that both have is ambiguous. In the PostgreSQL frontend, as in PostgreSQL, the
+statement fails with SQLSTATE `42712`. Two tables of different schemas without an alias can have
+the same name there: `SELECT s1.t.a, s2.t.b FROM s1.t, s2.t`. The name `t.a` then fails with
+SQLSTATE `42P09` (ambiguous table).
 
 ## Common Table Expressions (CTE)
 

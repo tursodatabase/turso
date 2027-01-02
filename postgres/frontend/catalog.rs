@@ -35,9 +35,10 @@ use turso_core::{
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::errcodes::{
-    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_DUPLICATE_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
-    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_TABLE_DEFINITION,
-    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_DUPLICATE_ALIAS, ERRCODE_DUPLICATE_COLUMN,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_TABLE,
 };
 use turso_pg_parser::quote_identifier;
 
@@ -963,6 +964,29 @@ impl DialectChecks for PostgresDialect {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Port of `checkNameSpaceConflicts`.
+    fn check_repeated_table_name(
+        &self,
+        name: &str,
+        are_different_stored_tables: bool,
+    ) -> Result<()> {
+        if are_different_stored_tables {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            ERRCODE_DUPLICATE_ALIAS,
+            format!("table name \"{name}\" specified more than once"),
+            None,
+        ))
+    }
+
+    fn check_unread_names_of_update_from(
+        &self,
+        _ambiguous_name: &dyn Fn() -> Option<String>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     fn check_join_using_column(
