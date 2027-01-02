@@ -10847,6 +10847,121 @@ fn an_operation_after_the_end_of_a_trigger_body_panics() {
     let _ = conn.execute("INSERT INTO t VALUES (1, 'x')");
 }
 
+/// [typing::TypingDialect], whose triggers run a body with the integer variables `v` and `w`,
+/// which the operations of the builder for variables write in place of the commands of the
+/// trigger:
+///
+/// ```text
+/// v := NEW.a;
+/// IF 1 < NEW.a THEN w := v + 10; END IF;
+/// NEW.b := (SELECT u.c FROM u WHERE u.a = v);
+/// INSERT INTO log VALUES (v, w);
+/// ```
+#[derive(Default)]
+struct VariablesDialect(typing::TypingDialect);
+
+#[turso_macros::delegate(to = self.0)]
+impl Dialect for VariablesDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        use turso_core::ast::{
+            CollationId, DialectType, InsertBody, OneSelect, Operator, ValueType,
+        };
+        let int = ValueType {
+            ty: DialectType::plain(typing::INT),
+            collation: CollationId::NONE,
+        };
+        let v = builder.declare_variable("v", int);
+        let w = builder.declare_variable("w", int);
+        builder.append_variable_assignment(v, sqlite_expression("NEW.a"))?;
+        let v_plus_ten = Expr::Binary(
+            Box::new(builder.variable(v)),
+            Operator::Add,
+            Box::new(sqlite_expression("10")),
+        );
+        builder.append_if(
+            [(
+                sqlite_expression("1 < NEW.a"),
+                |builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>| {
+                    builder.append_variable_assignment(w, v_plus_ten)
+                },
+            )],
+            |_| Ok(()),
+        )?;
+        let mut lookup = sqlite_expression("(SELECT u.c FROM u WHERE u.a = 0)");
+        let Expr::Subquery(select) = &mut lookup else {
+            panic!("a subquery");
+        };
+        let OneSelect::Select {
+            where_clause: Some(condition),
+            ..
+        } = &mut select.body.select
+        else {
+            panic!("a SELECT with WHERE");
+        };
+        let Expr::Binary(_, _, key) = condition.as_mut() else {
+            panic!("a comparison");
+        };
+        **key = builder.variable(v);
+        builder
+            .append_new_row_assignment(&turso_core::ast::Name::exact("b".to_string()), lookup)?;
+        let mut insert = statement("INSERT INTO log VALUES (0, 0)");
+        let Stmt::Insert {
+            body: InsertBody::Select(values, _),
+            ..
+        } = insert.as_mut()
+        else {
+            panic!("an INSERT of VALUES");
+        };
+        let OneSelect::Values(rows) = &mut values.body.select else {
+            panic!("VALUES");
+        };
+        *rows[0][0] = builder.variable(v);
+        *rows[0][1] = builder.variable(w);
+        builder.append_statement(insert)
+    }
+}
+
+/// A variable of a trigger body holds the value of its last assignment for the row: also in a
+/// subquery, in the scan of a table and in a later statement after an assignment in a branch.
+/// It holds NULL each time the body starts, so `w` is NULL for the row 1, also after the row 2
+/// assigned it.
+#[test]
+fn variables_of_a_trigger_body() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(
+        &io,
+        "body-variables.db",
+        Arc::new(VariablesDialect::default()),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    conn.execute("CREATE TABLE u (a INTEGER, c TEXT)").unwrap();
+    conn.execute("CREATE TABLE log (v INTEGER, w INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+        .unwrap();
+    conn.execute("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (2), (1), (3)")
+        .unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+        ["1|'one'", "2|'two'", "3|'three'"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT v, w FROM log ORDER BY rowid"),
+        ["2|12", "1|NULL", "3|13"]
+    );
+}
+
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]
 /// nodes, as a PostgreSQL parser writes them, and when they are SQLite's `Expr::Binary` nodes.
 #[test]

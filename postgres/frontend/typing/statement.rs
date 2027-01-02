@@ -129,7 +129,9 @@ impl StatementTyperState {
         let ccontext = match target.kind {
             // exec_eval_boolean converts a condition with exec_cast_value, which converts as
             // an assignment does.
-            AssignKind::NewRow | AssignKind::Condition => CoercionContext::Plpgsql,
+            AssignKind::NewRow | AssignKind::Condition | AssignKind::Variable => {
+                CoercionContext::Plpgsql
+            }
             AssignKind::Insert
             | AssignKind::Update
             | AssignKind::Default
@@ -156,6 +158,7 @@ impl StatementTyperState {
                 // transformPLAssignStmt names the variable that the assignment sets, and a
                 // column of NEW is a field of the variable NEW.
                 AssignKind::NewRow => ("variable \"new\"".to_string(), "expression"),
+                AssignKind::Variable => (format!("variable \"{}\"", target.column), "expression"),
                 AssignKind::Condition => {
                     unreachable!(
                         "PL/pgSQL converts each value to boolean, through text if no cast exists"

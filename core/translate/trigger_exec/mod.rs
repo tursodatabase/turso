@@ -44,7 +44,7 @@ use std::collections::BTreeSet;
 
 mod builder;
 use builder::CompiledTriggerBody;
-pub use builder::TriggerBodyBuilder;
+pub use builder::{BodyVariable, TriggerBodyBuilder};
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {
