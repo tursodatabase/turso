@@ -3841,4 +3841,188 @@ mod tests {
         );
         assert!(errors.is_empty(), "{}", summarize_errors(&errors));
     }
+
+    // A pull that fails after it commits the remote changes must leave the replica able to
+    // retry it. Then the next push must not send the local value again over a newer value
+    // of another client.
+    #[tokio::test]
+    async fn test_sync_push_after_failed_pull_keeps_newer_remote_row() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let (server, db, conn) = pushed_local_edit_then_remote_edit(dir.path()).await;
+
+        fail_pull_at_metadata_write(&db, dir.path()).await;
+        db.pull().await.unwrap();
+        let local = all_rows(
+            conn.query("SELECT v FROM t WHERE id = 1", ())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(local, vec![vec![Value::Text("remote".into())]]);
+
+        server
+            .db_sql("UPDATE t SET v = 'newer' WHERE id = 1")
+            .await
+            .unwrap();
+        db.push().await.unwrap();
+        let remote = server.db_sql("SELECT v FROM t WHERE id = 1").await.unwrap();
+        assert_eq!(remote, vec![vec![Value::Text("newer".into())]]);
+    }
+
+    // The same failure with a local change to an indexed column that is not pushed yet. The
+    // retried pull must replay the local change on the remote row, with a valid index.
+    #[tokio::test]
+    async fn test_sync_pull_after_failed_pull_keeps_pending_indexed_edit() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, w TEXT)")
+            .await
+            .unwrap();
+        server.db_sql("CREATE INDEX idx ON t(v)").await.unwrap();
+        server
+            .db_sql("INSERT INTO t VALUES (1, 'init', 'a'), (2, 'keep', 'b')")
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(dir.path().join("local.db").to_str().unwrap())
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+        conn.execute("UPDATE t SET v = 'warm' WHERE id = 2", ())
+            .await
+            .unwrap();
+        db.push().await.unwrap();
+        db.pull().await.unwrap();
+        conn.execute("UPDATE t SET v = 'local' WHERE id = 1", ())
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.checkpoint().await.unwrap();
+        server
+            .db_sql("UPDATE t SET w = 'remote' WHERE id = 2")
+            .await
+            .unwrap();
+
+        fail_pull_at_metadata_write(&db, dir.path()).await;
+        db.pull().await.unwrap();
+
+        let rows = all_rows(
+            conn.query("SELECT id, v, w FROM t ORDER BY id", ())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Integer(1),
+                    Value::Text("local".into()),
+                    Value::Text("a".into())
+                ],
+                vec![
+                    Value::Integer(2),
+                    Value::Text("warm".into()),
+                    Value::Text("remote".into())
+                ],
+            ]
+        );
+        let integrity = all_rows(conn.query("PRAGMA integrity_check", ()).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(integrity, vec![vec![Value::Text("ok".into())]]);
+    }
+
+    // A pull that stops after it saves its metadata, but before it truncates the revert WAL,
+    // leaves the revert frames of the previous synced state. Later pulls must not use them.
+    #[tokio::test]
+    async fn test_sync_pull_ignores_revert_wal_that_a_pull_did_not_truncate() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let (server, db, conn) = pushed_local_edit_then_remote_edit(dir.path()).await;
+
+        server.db_sql("CREATE TABLE u(x)").await.unwrap();
+        let revert_wal = dir.path().join("local.db-wal-revert");
+        let old_revert_frames = std::fs::read(&revert_wal).unwrap();
+        assert!(!old_revert_frames.is_empty());
+        db.pull().await.unwrap();
+        std::fs::write(&revert_wal, &old_revert_frames).unwrap();
+
+        // A remote change to another table, so that the pull does not overwrite the pages
+        // of `t` that the old revert frames hold.
+        server.db_sql("INSERT INTO u VALUES (1)").await.unwrap();
+        db.pull().await.unwrap();
+        let local = all_rows(
+            conn.query("SELECT v, (SELECT count(*) FROM u) FROM t WHERE id = 1", ())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            local,
+            vec![vec![Value::Text("remote".into()), Value::Integer(1)]]
+        );
+        let integrity = all_rows(conn.query("PRAGMA integrity_check", ()).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(integrity, vec![vec![Value::Text("ok".into())]]);
+    }
+
+    /// Sets row 1 to 'local' on a replica, pushes it, and checkpoints so that the revert WAL
+    /// holds pages. Then another client sets row 1 to 'remote'.
+    async fn pushed_local_edit_then_remote_edit(
+        dir: &std::path::Path,
+    ) -> (TursoServer, crate::sync::Database, crate::Connection) {
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .await
+            .unwrap();
+        server.db_sql("CREATE INDEX idx ON t(v)").await.unwrap();
+        server
+            .db_sql("INSERT INTO t VALUES (1, 'init'), (2, 'keep')")
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(dir.join("local.db").to_str().unwrap())
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+        conn.execute("UPDATE t SET v = 'warm' WHERE id = 2", ())
+            .await
+            .unwrap();
+        db.push().await.unwrap();
+        db.pull().await.unwrap();
+        conn.execute("UPDATE t SET v = 'local' WHERE id = 1", ())
+            .await
+            .unwrap();
+        db.push().await.unwrap();
+        db.checkpoint().await.unwrap();
+        db.checkpoint().await.unwrap();
+        server
+            .db_sql("UPDATE t SET v = 'remote' WHERE id = 1")
+            .await
+            .unwrap();
+        (server, db, conn)
+    }
+
+    /// Runs a pull that fails when it writes the sync metadata, after it has applied the
+    /// remote changes: a directory takes the place of the metadata file.
+    async fn fail_pull_at_metadata_write(db: &crate::sync::Database, dir: &std::path::Path) {
+        let meta = dir.join("local.db-info");
+        let saved_meta = dir.join("local.db-info.saved");
+        std::fs::rename(&meta, &saved_meta).unwrap();
+        std::fs::create_dir(&meta).unwrap();
+        assert!(db.pull().await.is_err());
+        std::fs::remove_dir(&meta).unwrap();
+        std::fs::rename(&saved_meta, &meta).unwrap();
+    }
 }

@@ -184,6 +184,13 @@ pub struct DatabaseMetadata {
     pub(crate) fresh_bootstrap_pending_cdc_ack: bool,
     #[serde(default)]
     pub(crate) fresh_bootstrap_catch_up_pending: bool,
+    /// The frames in the revert WAL belong to a synced state older than
+    /// `revert_since_wal_watermark`. A pull sets it before it truncates the revert WAL,
+    /// so a pull that stops between the two steps does not leave the new watermark with
+    /// old revert frames. The revert WAL is truncated before its next use, and a checkpoint
+    /// clears the flag when it writes new revert frames.
+    #[serde(default)]
+    pub(crate) revert_wal_stale: bool,
     /// Detected remote sync protocol; source of truth for pull dispatch.
     /// Metadata files written before this field existed deserialize to
     /// `Unknown` and are pinned to `Pages` in [`DatabaseMetadata::load`]
@@ -830,6 +837,7 @@ mod tests {
         assert_eq!(meta.last_pushed_replay_floor_change_id_hint, 0);
         assert!(!meta.fresh_bootstrap_pending_cdc_ack);
         assert!(!meta.fresh_bootstrap_catch_up_pending);
+        assert!(!meta.revert_wal_stale);
         assert!(!meta.logical_mvcc_pull_active());
         assert!(meta.logical_table_names_by_stable_id.is_empty());
     }
