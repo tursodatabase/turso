@@ -36,7 +36,6 @@ expect {
 }
 
 @setup ints_and_bigints
-@compat-gap "syntax:any-subquery"
 test less-than-any-of-a-subquery {
     SELECT i FROM a WHERE i < ANY (SELECT k FROM b) ORDER BY i;
 }
@@ -44,36 +43,438 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a comparison with ANY or ALL of a subquery is not supported
-}
 
 # `<> ALL (subquery)` means NOT IN, but it is an ALL sublink, not the NOT of
 # an ANY sublink.
 @setup ints_and_bigints
-@compat-gap "syntax:any-subquery"
 test not-equals-all-of-a-subquery {
     SELECT i FROM a WHERE i <> ALL (SELECT k FROM b) ORDER BY i;
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a comparison with ANY or ALL of a subquery is not supported
-}
 
 # An operator name with a schema is looked up as written.
 @setup ints_and_bigints
-@compat-gap "syntax:any-subquery"
 test equals-any-with-a-schema-on-the-operator {
     SELECT i FROM a WHERE i OPERATOR(pg_catalog.=) ANY (SELECT k FROM b);
 }
 expect {
     1
 }
+
+test row-equals-any-with-a-schema-on-the-operator {
+    SELECT (1, 2) OPERATOR(pg_catalog.=) ANY (SELECT 1, 2);
+}
+expect {
+    t
+}
+
+setup a_null_and_no_rows {
+    CREATE TABLE n (i int4);
+    CREATE TABLE e (k int8);
+    INSERT INTO n VALUES (1), (NULL);
+}
+
+# ANY is true when a test is true, and ALL is false when a test is false.
+# Else a NULL test gives NULL. With no row, ANY is false and ALL is true,
+# also for a NULL on the left.
+@setup ints_and_bigints
+test each-operator-with-any-and-all {
+    SELECT i, i < ANY (SELECT k FROM b), i < ALL (SELECT k FROM b),
+        i >= ALL (SELECT k FROM b), i <> ANY (SELECT k FROM b),
+        i = ALL (SELECT k FROM b) FROM a ORDER BY i;
+}
+expect {
+    1|t|f|f|t|f
+    2|t|f|f|t|f
+    |||||
+}
+
+test null-tests-of-any-and-all {
+    SELECT 1 < ANY (SELECT NULL::int), 1 < ANY (SELECT 0 UNION ALL SELECT NULL),
+        1 < ANY (SELECT 2 UNION ALL SELECT NULL), NULL::int < ANY (SELECT 1);
+    SELECT 1 < ALL (SELECT NULL::int), 1 < ALL (SELECT 0 UNION ALL SELECT NULL),
+        1 < ALL (SELECT 2 UNION ALL SELECT NULL), NULL::int < ALL (SELECT 1);
+}
+expect {
+    ||t|
+    |f||
+}
+
+@setup a_null_and_no_rows
+test any-and-all-of-no-rows {
+    SELECT i, i < ANY (SELECT k FROM e), i < ALL (SELECT k FROM e) FROM n ORDER BY i;
+}
+expect {
+    1|f|t
+    |f|t
+}
+
+# The left side is computed for each row, so it is not computed when the
+# subquery has no row.
+@setup a_null_and_no_rows
+test left-side-that-fails-with-no-row {
+    SELECT i / 0 < ANY (SELECT k FROM e), i / 0 < ALL (SELECT k FROM e) FROM n;
+}
+expect {
+    f|t
+    f|t
+}
+
+@setup a_null_and_no_rows
+test left-side-that-fails-with-a-row {
+    SELECT i / 0 < ANY (SELECT 1) FROM n;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# tursopg computes all rows of the subquery before it tests the first one, so
+# the row with x = 0 fails. PostgreSQL stops at the first true test. Its manual
+# says that one cannot rely on this.
+@compat-gap "syntax:any-subquery"
+test any-with-a-row-that-fails-after-the-row-that-matches {
+    SELECT 0 < ANY (SELECT 1 / x FROM (VALUES (1), (0)) v(x));
+}
+expect {
+    t
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+test any-with-a-row-that-fails-and-no-match {
+    SELECT 5 < ANY (SELECT 1 / (x - 2) FROM generate_series(1, 3) x);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# `<> ALL` agrees with NOT IN, also for NULL.
+@setup ints_and_bigints
+test not-equals-all-agrees-with-not-in {
+    SELECT i, i <> ALL (SELECT k FROM b), i NOT IN (SELECT k FROM b),
+        i <> ALL (SELECT k FROM b UNION ALL SELECT NULL),
+        i NOT IN (SELECT k FROM b UNION ALL SELECT NULL) FROM a ORDER BY i;
+}
+expect {
+    1|f|f|f|f
+    2|t|t||
+    ||||
+}
+
+@setup ints_and_bigints
+test correlated-any-subquery {
+    SELECT i, i < ANY (SELECT k FROM b WHERE k > i) FROM a ORDER BY i;
+}
+expect {
+    1|t
+    2|t
+    |f
+}
+
+# A subquery that reads no outer column runs once.
+@setup ints_and_bigints
+test any-subquery-with-nextval {
+    CREATE SEQUENCE s;
+    SELECT i, 2 <= ANY (SELECT nextval('s')) FROM a ORDER BY i;
+    SELECT nextval('s');
+}
+expect {
+    1|f
+    2|f
+    |f
+    2
+}
+
+# PostgreSQL computes a volatile left side again for each row that it compares.
+@compat-gap "syntax:volatile-left-of-any"
+test not-equals-any-with-nextval-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT nextval('s') <> ANY (VALUES (1::bigint), (2)), currval('s');
+}
+expect {
+    f|2
+}
 @sqlstate 0A000
 expect @tursopg error {
-    a comparison with ANY or ALL of a subquery is not supported
+    a volatile function on the left of ANY or ALL of a subquery is not supported
+}
+
+@compat-gap "syntax:volatile-left-of-any"
+test not-equals-all-with-nextval-in-a-row-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT (nextval('s'), 1) <> ALL (VALUES (5::bigint, 1), (6, 1)), currval('s');
+}
+expect {
+    t|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function on the left of ANY or ALL of a subquery is not supported
+}
+
+@compat-gap "syntax:volatile-left-of-any"
+test not-equals-any-with-a-subquery-that-calls-nextval-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT (SELECT nextval('s') + x) <> ANY (VALUES (1::bigint), (2)) FROM (VALUES (0), (10)) t(x);
+}
+expect {
+    f
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function on the left of ANY or ALL of a subquery is not supported
+}
+
+# A subquery that reads no column of t runs once. The other one calls no volatile function.
+@setup ints_and_bigints
+test not-equals-any-with-a-subquery-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT i, (SELECT nextval('s')) <> ANY (VALUES (1::bigint), (2)), (SELECT max(k) + i FROM b) > ALL (VALUES (4), (5))
+    FROM a ORDER BY i;
+    SELECT currval('s');
+}
+expect {
+    1|t|f
+    2|t|f
+    |t|
+    1
+}
+
+# An aggregate has its value before the comparison, and now() is not volatile. The body of f is
+# not volatile, so f(1) is not.
+test less-than-any-with-an-aggregate-of-nextval-now-or-a-function-on-the-left {
+    CREATE SEQUENCE s;
+    CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1';
+    SELECT max(nextval('s')) < ANY (VALUES (1::bigint), (2)) FROM (VALUES (1), (2)) v;
+    SELECT currval('s');
+    SELECT now() <> ANY (SELECT now()), f(1) < ALL (VALUES (3), (4));
+}
+expect {
+    f
+    2
+    f|t
+}
+
+@setup ints_and_bigints
+test any-and-all-in-where-of-an-outer-join {
+    SELECT i, k FROM a RIGHT JOIN b ON i = k WHERE k >= ALL (SELECT k FROM b);
+    SELECT i, k FROM a FULL JOIN b ON i = k WHERE k > ANY (SELECT i FROM a WHERE a.i < b.k) ORDER BY k;
+}
+expect {
+    |3
+    |3
+}
+
+@setup ints_and_bigints
+test any-subquery-with-aggregates {
+    SELECT i, i < ALL (SELECT max(k) FROM b), count(*) FROM a GROUP BY i ORDER BY i;
+    SELECT max(i) < ANY (SELECT k FROM b) FROM a;
+}
+expect {
+    1|t|1
+    2|t|1
+    ||1
+    t
+}
+
+@setup ints_and_bigints
+test any-and-all-in-update-and-delete {
+    UPDATE a SET i = i + 10 WHERE i < ANY (SELECT k FROM b WHERE k > 1);
+    DELETE FROM a WHERE i >= ALL (SELECT k FROM b);
+    SELECT count(*), count(i) FROM a;
+}
+expect {
+    1|0
+}
+
+setup keys {
+    CREATE TABLE kv (id int PRIMARY KEY, v int);
+    INSERT INTO kv VALUES (1, 1), (2, 2), (3, 3);
+}
+
+# The subquery reads the rows as they were before the statement.
+@setup keys
+test all-in-update-set-of-a-table-that-the-subquery-reads {
+    UPDATE kv SET v = CASE WHEN v <> ALL (SELECT v + 1 FROM kv) THEN 10 ELSE 20 END;
+    SELECT id, v FROM kv ORDER BY id;
+}
+expect {
+    1|10
+    2|20
+    3|20
+}
+
+@setup keys
+test any-in-on-conflict-do-update-of-a-table-that-the-subquery-reads {
+    INSERT INTO kv VALUES (1, 5), (2, 6), (3, 7) ON CONFLICT (id)
+        DO UPDATE SET v = CASE WHEN kv.v >= ALL (SELECT v FROM kv) THEN 50 ELSE 60 END;
+    SELECT id, v FROM kv ORDER BY id;
+}
+expect {
+    1|60
+    2|60
+    3|50
+}
+
+@setup ints_and_bigints
+test any-and-all-of-a-compound-with-order-by-and-limit {
+    SELECT 2 < ANY (SELECT k FROM b UNION SELECT 0 ORDER BY 1 LIMIT 2),
+        2 > ALL (SELECT k FROM b ORDER BY k LIMIT 1);
+}
+expect {
+    f|t
+}
+
+# Text of the default collation compares as with "C" in both programs, so only
+# an error shows that the test uses the collations of its operands.
+test any-with-two-columns-of-different-collations {
+    CREATE TABLE coll (p text COLLATE "C", q text COLLATE "POSIX");
+    INSERT INTO coll VALUES ('a', 'b');
+    SELECT p < ANY (SELECT q FROM coll) FROM coll;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+test any-subquery-with-too-many-columns {
+    SELECT 1 < ANY (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    subquery has too many columns
+}
+
+test any-subquery-with-too-few-columns {
+    SELECT (1, 2) <> ALL (SELECT 1);
+}
+@sqlstate 42601
+expect error {
+    subquery has too few columns
+}
+
+test any-subquery-with-no-operator {
+    SELECT 1 < ANY (SELECT 'a'::text);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer < text
+}
+
+test any-subquery-with-an-operator-that-is-not-boolean {
+    SELECT 1 + ANY (SELECT 1);
+}
+@sqlstate 42804
+expect error {
+    row comparison operator must yield type boolean, not type integer
+}
+
+setup arrays {
+    CREATE TABLE g (tags text[], nums int[]);
+    INSERT INTO g VALUES ('{a,b}', '{1,2}');
+}
+
+# With a cast around it, the subquery is one value, and that value is the array.
+@setup arrays
+test any-and-all-of-an-array-from-a-subquery-with-a-cast {
+    SELECT 1 = ANY ((SELECT ARRAY[1, 2])::int[]), 1 = SOME ((SELECT ARRAY[1, 2])::int[]),
+        3 > ALL ((SELECT nums FROM g)::int[]), 1 <> ALL ((SELECT nums FROM g)::int[]),
+        'a' = ANY ((SELECT tags FROM g)::text[]), 1 = ANY ((VALUES (ARRAY[1, 2]))::int[]),
+        'ab' LIKE ANY ((SELECT ARRAY['a%'])::text[]);
+}
+expect {
+    t|t|t|f|t|t|t
+}
+
+@setup arrays
+test any-of-an-array-from-a-subquery-reads-text-as-an-element {
+    SELECT '{1,2}' = ANY ((SELECT nums FROM g)::int[]) FROM g;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer
+}
+
+test any-of-a-subquery-with-a-cast-that-is-not-an-array {
+    SELECT 1 < ANY ((SELECT 2)::int);
+}
+@sqlstate 42809
+expect error {
+    op ANY/ALL \(array\) requires array on right side
+}
+
+# Parentheses alone do not make the subquery one value.
+test any-of-a-subquery-in-more-parentheses {
+    SELECT 1 < ANY (((SELECT 2)));
+}
+expect {
+    t
+}
+
+test any-of-a-subquery-that-returns-an-array {
+    SELECT 1 = ANY ((SELECT ARRAY[1, 2]));
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer = integer\[\]
+}
+
+# A row compares each field with one column. `= ANY` is IN, and `<> ALL` is
+# NOT IN.
+test row-with-equals-any-and-not-equals-all {
+    SELECT (1, 2) = ANY (SELECT 1, 2), (1, 2) <> ALL (SELECT 1, 2),
+        (1, 2) <> ALL (SELECT 1, 3), (1, 2) <> ALL (SELECT 1, NULL::int),
+        (1, NULL::int) <> ALL (SELECT 2, 2), (1, NULL::int) <> ALL (SELECT 1, 2),
+        (1, 2) <> ALL (SELECT 1, 2 WHERE false);
+}
+expect {
+    t|f|t||t||t
+}
+
+# tursopg fails with 0A000 on `<` with ANY or ALL of a row and a subquery.
+# PostgreSQL returns true for both.
+@compat-gap "syntax:row-value"
+test row-with-less-than-any {
+    SELECT (1, 2) < ANY (SELECT 1, 3), (1, 2) < ALL (SELECT 1, 3);
+}
+expect {
+    t|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a comparison of a row with ANY or ALL of a subquery is not supported
+}
+
+test row-with-equals-all-and-not-equals-any {
+    SELECT (1, 2) = ALL (SELECT 1, 2), (1, 2) <> ANY (SELECT 1, 2);
+}
+expect {
+    t|f
+}
+
+# `= ALL` is true when each row is equal, and `<> ANY` is true when one row
+# is different. A row with a NULL is different when another column is.
+test rows-with-null-and-equals-all-and-not-equals-any {
+    SELECT x, y, (x, y) = ALL (SELECT 1, 2), (x, y) <> ANY (SELECT 1, 2),
+        (x, y) = ALL (SELECT 1, 2 UNION ALL SELECT 1, NULL),
+        (x, y) <> ANY (SELECT 1, 2 UNION ALL SELECT 1, NULL),
+        (x, y) = ALL (SELECT 1, 2 WHERE false), (x, y) <> ANY (SELECT 1, 2 WHERE false)
+    FROM (VALUES (1, 2), (1, 3), (3, 2), (1, NULL), (3, NULL), (NULL, 3), (NULL, NULL)) v(x, y)
+    ORDER BY x, y;
+}
+expect {
+    1|2|t|f|||t|f
+    1|3|f|t|f|t|t|f
+    1||||||t|f
+    3|2|f|t|f|t|t|f
+    3||f|t|f|t|t|f
+    |3|f|t|f|t|t|f
+    ||||||t|f
 }

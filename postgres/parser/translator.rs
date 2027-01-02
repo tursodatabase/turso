@@ -4705,24 +4705,17 @@ impl PostgreSQLTranslator {
             SubLinkType::ArraySublink => Ok(unresolved(ast::Unresolved::ArraySubLink(Box::new(
                 self.translate_select(select_stmt)?,
             )))),
-            // `x IN (subquery)` has no operator name. It means `x = ANY (subquery)`.
-            SubLinkType::AnySublink
-                if sub_link.oper_name.is_empty()
-                    || operator_name(&sub_link.oper_name)?
-                        == ast::OperatorName::unqualified("=") =>
-            {
-                Ok(ast::Expr::InSelect {
-                    lhs: Box::new(test_expr()?),
-                    not: false,
-                    rhs: Box::new(self.translate_select(select_stmt)?),
-                })
-            }
+            SubLinkType::AnySublink if is_equals_any(sub_link) => Ok(ast::Expr::InSelect {
+                lhs: Box::new(test_expr()?),
+                not: false,
+                rhs: Box::new(self.translate_select(select_stmt)?),
+            }),
             SubLinkType::AnySublink | SubLinkType::AllSublink => {
-                Ok(unresolved(ast::Unresolved::Quantified {
+                Ok(unresolved(ast::Unresolved::QuantifiedSubLink {
                     name: operator_name(&sub_link.oper_name)?,
                     all: sub_link.sub_link_type() == SubLinkType::AllSublink,
                     left: test_expr()?,
-                    right: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
+                    subquery: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
                 }))
             }
             other => Err(ParseError::internal_error(format!(
@@ -5362,6 +5355,7 @@ impl PostgreSQLTranslator {
                 **unresolved,
                 ast::Unresolved::Operator { .. }
                     | ast::Unresolved::Quantified { .. }
+                    | ast::Unresolved::QuantifiedSubLink { .. }
                     | ast::Unresolved::BooleanTest { .. }
                     | ast::Unresolved::BetweenSymmetric { .. }
             ),
@@ -9752,6 +9746,19 @@ pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
         Some((schema, name)) => (Some(schema), name),
         None => (None, name),
     }
+}
+
+/// Whether `link` is `x IN (subquery)`, which has no operator name, or `x = ANY (subquery)`,
+/// which means the same. `x OPERATOR(pg_catalog.=) ANY (subquery)` does not count.
+pub(crate) fn is_equals_any(link: &pg_query::protobuf::SubLink) -> bool {
+    use pg_query::protobuf::{node::Node, SubLinkType};
+
+    let is_equality = match link.oper_name.as_slice() {
+        [] => true,
+        [name] => matches!(&name.node, Some(Node::String(name)) if name.sval == "="),
+        _ => false,
+    };
+    link.sub_link_type() == SubLinkType::AnySublink && is_equality
 }
 
 /// An operator name as written: `+`, or the parts of `OPERATOR(pg_catalog.+)`.
