@@ -211,7 +211,7 @@ test values-with-ctes-default {
 }
 @sqlstate 42601
 expect error {
-    DEFAULT is only valid in INSERT VALUES
+    DEFAULT is not allowed in this context
 }
 
 @setup default_and_text
@@ -227,4 +227,62 @@ expect {
     5|
     10|outer
     42|outer
+}
+
+# The source gets its types first, and then the INSERT converts its columns.
+setup numbers {
+    CREATE TABLE s (x numeric, y text);
+    INSERT INTO s VALUES (1.4, 'p'), (1.2, 'q'), (1.2, 'q'), (7.6, NULL);
+}
+
+@setup default_and_text
+@setup numbers
+test query-source-converts-after-the-query {
+    INSERT INTO e (a) SELECT 1.4 UNION SELECT 1.2;
+    INSERT INTO e SELECT DISTINCT x, 'd' FROM s;
+    INSERT INTO e SELECT DISTINCT ON (x) x, 'on' FROM s ORDER BY x DESC LIMIT 2;
+    INSERT INTO e (b, a) SELECT y, x FROM s EXCEPT SELECT 'p', 1.4;
+    SELECT a, b, count(*) FROM e GROUP BY a, b ORDER BY a, b;
+}
+expect {
+    1|d|2
+    1|on|1
+    1|q|1
+    1||2
+    8|d|1
+    8|on|1
+    8||1
+}
+
+@setup default_and_text
+test union-source-untyped-literal-is-text {
+    INSERT INTO e (a) SELECT '9' UNION SELECT '8';
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test distinct-source-untyped-literal-is-text {
+    INSERT INTO e (a) SELECT DISTINCT '9';
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test union-source-reads-the-table-of-the-insert {
+    INSERT INTO e VALUES (1, 'x'), (2, 'y');
+    INSERT INTO e (a) SELECT a FROM e UNION ALL SELECT a + 100 FROM e;
+    SELECT a FROM e ORDER BY a;
+}
+expect {
+    1
+    1
+    2
+    2
+    101
+    102
 }
