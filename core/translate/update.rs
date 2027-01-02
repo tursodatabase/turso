@@ -10,7 +10,7 @@ use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
-use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
+use crate::translate::before_statement::TargetBeforeStatement;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
@@ -39,7 +39,7 @@ use super::plan::{
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::select::first_aggregate_without_over_clause;
 use super::subquery::{
-    assign_select_subquery_eval_phases, bind_returning, expr_reads_subquery,
+    assign_select_subquery_eval_phases, bind_returning,
     mark_shared_cte_materialization_requirements, plan_clause_subqueries,
     plan_from_clause_subqueries, BoundReturning,
 };
@@ -433,64 +433,14 @@ fn prepare_update_plan(
     let table_name = table.legacy_name_ref();
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let is_update_from = read_scope_tables.joined_tables().len() > 1;
-    let mut before_statement = if is_internal_schema_change {
-        None
-    } else {
-        let changes = RowChanges {
-            updates: assignments
-                .iter()
-                .map(|set| set.column_index)
-                .try_collect()?,
-            ..RowChanges::default()
-        };
-        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
-    };
+    let mut before_statement = TargetBeforeStatement::of_statement(target, resolver)
+        .filter(|_| !is_internal_schema_change);
     // A SELECT computes the SET values before the first write. UPDATE ... FROM always does
     // this, because the row that it writes cannot read the FROM tables.
-    let mut selects_set_values = is_update_from;
-    let mut set_at_the_write = ColumnMask::default();
-    let mut queries_at_the_write = vec![];
-    if let Some(before_statement) = &before_statement {
-        if is_update_from {
-            before_statement
-                .refuse_keys_set_from_join(assignments.iter().map(|set| set.column_index))?;
-        }
-        let reads_changed_columns = before_statement.sets_columns_from_changed_columns(
-            assignments
-                .iter()
-                .map(|set| (set.column_index, set.expr.as_ref())),
-            &set_queries,
-            target,
-            &resolver.typing,
-        )?;
-        if !is_update_from
-            && (reads_changed_columns || before_statement.changes_reads_of(&set_queries, target)?)
-        {
-            before_statement.refuse_old_keys(
-                assignments
-                    .iter()
-                    .map(|set| (set.column_index, set.expr.as_ref())),
-                &set_queries,
-            )?;
-            set_at_the_write = before_statement.columns_set_at_the_write(
-                assignments
-                    .iter()
-                    .map(|set| (set.column_index, set.expr.as_ref())),
-                &set_queries,
-                target,
-            )?;
-            queries_at_the_write = set_queries
-                .extract_if(.., |query| {
-                    assignments.iter().any(|set| {
-                        set_at_the_write.get(set.column_index)
-                            && expr_reads_subquery(&set.expr, &[query.internal_id])
-                    })
-                })
-                .collect();
-            selects_set_values =
-                reads_changed_columns || before_statement.changes_reads_of(&set_queries, target)?;
-        }
-    }
+    let selects_set_values = is_update_from
+        || before_statement
+            .as_ref()
+            .is_some_and(|before_statement| before_statement.is_read_by(&set_queries));
     if selects_set_values {
         for query in &mut set_queries {
             query.origin = SubqueryOrigin::SelectList;
@@ -498,7 +448,7 @@ fn prepare_update_plan(
     }
     if let (Some(before_statement), Some((_, returning))) = (&mut before_statement, &mut returning)
     {
-        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
+        before_statement.read_copy(&mut returning.subqueries, program, resolver)?;
     }
     let mut non_from_clause_subqueries = vec![];
     let mut select_subqueries = vec![];
@@ -526,27 +476,10 @@ fn prepare_update_plan(
             &mut non_from_clause_subqueries
         },
         &mut read_scope_tables,
-        assignments
-            .iter_mut()
-            .filter(|set| !set_at_the_write.get(set.column_index))
-            .map(|set| set.expr.as_mut()),
+        assignments.iter_mut().map(|set| set.expr.as_mut()),
         set_queries,
         resolver,
     )?;
-    if !queries_at_the_write.is_empty() {
-        plan_clause_subqueries(
-            program,
-            &mut non_from_clause_subqueries,
-            &mut read_scope_tables,
-            assignments
-                .iter_mut()
-                .filter(|set| set_at_the_write.get(set.column_index))
-                .map(|set| set.expr.as_mut()),
-            queries_at_the_write,
-            resolver,
-        )?;
-    }
-
     // Plan every written value before a later assignment can replace it.
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(assignments.len());
     for set in assignments {
@@ -625,10 +558,7 @@ fn prepare_update_plan(
             resolver,
             &target_table,
             &from_tables,
-            set_clauses
-                .iter_mut()
-                .filter(|set| !set_at_the_write.get(set.column_index))
-                .collect(),
+            &mut set_clauses,
             std::mem::take(&mut where_clause),
             set_aggregates,
             select_subqueries,
@@ -656,7 +586,6 @@ fn prepare_update_plan(
         non_from_clause_subqueries,
         safety: DmlSafety::default(),
         row_checks,
-        before_statement,
     })
 }
 
@@ -961,7 +890,7 @@ fn build_set_values_select(
     resolver: &Resolver,
     target_table: &JoinedTable,
     from_tables: &TableReferences,
-    set_clauses: Vec<&mut UpdateSetClause>,
+    set_clauses: &mut [UpdateSetClause],
     where_clause: Vec<WhereTerm>,
     aggregates: Vec<Aggregate>,
     subqueries: Vec<NonFromClauseSubquery>,
@@ -984,7 +913,7 @@ fn build_set_values_select(
         })
         .try_collect()?;
     let mut result_columns = Vec::with_capacity(set_clauses.len() + 1);
-    for (idx, set_clause) in set_clauses.into_iter().enumerate() {
+    for (idx, set_clause) in set_clauses.iter_mut().enumerate() {
         let scratch_column = Box::new(Expr::Column {
             database: None,
             table: scratch_table_id,
@@ -1129,12 +1058,11 @@ fn collect_update_set_clauses(
 
             let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", col_name.as_str())?;
-                    col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, resolver)?;
-                    }
+                    let column = &table.columns()[*idx];
+                    let Some(value) = set_value(column, col_name.as_str(), expr, resolver)? else {
+                        continue;
+                    };
+                    expr = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
@@ -1156,6 +1084,42 @@ fn collect_update_set_clauses(
     }
 
     Ok(set_clauses)
+}
+
+/// The value that a SET item writes to `column`: `value`, or the default of the
+/// column for DEFAULT. Refuses a value that the column cannot take.
+/// None when the item sets a generated column to DEFAULT: the statement
+/// computes that column, so the item writes nothing.
+/// - `written_name`: the column name as the SET item writes it.
+pub(super) fn set_value(
+    column: &Column,
+    written_name: &str,
+    value: Box<Expr>,
+    resolver: &Resolver,
+) -> crate::Result<Option<Box<Expr>>> {
+    let is_default = matches!(value.as_ref(), Expr::Default);
+    if column.is_generated() {
+        // PostgreSQL's rewriteTargetListIU also removes the item.
+        if is_default
+            && resolver
+                .facts()
+                .writes
+                .update_sets_generated_columns_to_default
+        {
+            return Ok(None);
+        }
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::UpdateOfGeneratedColumn {
+                column: written_name,
+            }));
+    }
+    column.ensure_update_value_allowed(&value, written_name)?;
+    if is_default {
+        return column_default_expr(column, resolver).map(Some);
+    }
+    Ok(Some(value))
 }
 
 pub(super) fn rowid_name_column_index(

@@ -2,9 +2,10 @@ use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::LimboError;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
+use crate::security::permission::Object;
 use crate::security::policy::Command;
 use crate::sync::Arc;
-use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
+use crate::translate::before_statement::TargetBeforeStatement;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
@@ -178,6 +179,16 @@ pub(super) fn bind_delete(
     );
 
     if truncate {
+        // PostgreSQL checks the privilege first, so the refusal of a removal does not tell a role
+        // without it which table has a foreign key to this one.
+        roles::check_privilege(
+            resolver,
+            connection,
+            target.namespace,
+            &lowercase_name,
+            ast::Privilege::Truncate,
+            || Object::Table(lowercase_name.to_string()),
+        )?;
         connection.dialect().checks().check_removal(
             connection,
             target.namespace,
@@ -523,17 +534,9 @@ fn prepare_delete_plan(
     let namespace = target.namespace;
     let btree_table_for_triggers = target.table.btree();
     let indexes = indexes_written_by_delete(program, resolver, namespace, target.table.name());
-    let mut before_statement = if returning.subqueries.is_empty() {
-        None
-    } else {
-        let changes = RowChanges {
-            deletes: true,
-            ..RowChanges::default()
-        };
-        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
-    };
+    let mut before_statement = TargetBeforeStatement::of_statement(target, resolver);
     if let Some(before_statement) = &mut before_statement {
-        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
+        before_statement.read_copy(&mut returning.subqueries, program, resolver)?;
     }
     returning.plan(program, &mut table_references, resolver)?;
     let BoundReturning {
@@ -603,7 +606,6 @@ fn prepare_delete_plan(
         safety,
         checks_fks,
         fires_triggers: has_delete_triggers,
-        before_statement,
     };
 
     if delete_plan.safety.requires_stable_write_set() {

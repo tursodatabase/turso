@@ -12,19 +12,30 @@ pub struct SqlState([u8; 5]);
 impl SqlState {
     /// The SQLSTATE `code`. Panics if `code` is not a SQLSTATE.
     pub const fn new(code: &str) -> Self {
+        match Self::parse(code) {
+            Ok(sqlstate) => sqlstate,
+            Err(reason) => panic!("{}", reason),
+        }
+    }
+
+    /// The SQLSTATE `code`, or why `code` is not a SQLSTATE. A code that a
+    /// user writes, such as the ERRCODE of a PL/pgSQL RAISE, is a SQLSTATE
+    /// only at run time.
+    pub const fn parse(code: &str) -> Result<Self, &'static str> {
         let code = code.as_bytes();
-        assert!(code.len() == 5, "a SQLSTATE has five characters");
+        if code.len() != 5 {
+            return Err("a SQLSTATE has five characters");
+        }
         let mut sqlstate = [0; 5];
         let mut index = 0;
         while index < code.len() {
-            assert!(
-                code[index].is_ascii_digit() || code[index].is_ascii_uppercase(),
-                "a SQLSTATE has only digits and uppercase letters"
-            );
+            if !(code[index].is_ascii_digit() || code[index].is_ascii_uppercase()) {
+                return Err("a SQLSTATE has only digits and uppercase letters");
+            }
             sqlstate[index] = code[index];
             index += 1;
         }
-        Self(sqlstate)
+        Ok(Self(sqlstate))
     }
 
     pub fn as_str(&self) -> &str {

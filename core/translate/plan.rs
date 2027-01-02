@@ -14,7 +14,6 @@ use crate::{
         Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
-        before_statement::TablesBeforeStatement,
         collate::{expr_text_collation, CollationSeq},
         emitter::{Resolver, UpdateRowSource},
         expr::{
@@ -800,6 +799,27 @@ impl Plan {
         ids
     }
 
+    /// The SELECTs that this query consists of, without the SELECTs of its subqueries.
+    /// Empty for a DELETE or UPDATE.
+    pub(super) fn selects_mut(&mut self) -> Vec<&mut SelectPlan> {
+        match self {
+            Plan::Select(select) => vec![select],
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => left
+                .iter_mut()
+                .map(|(select, _)| select)
+                .chain(std::iter::once(&mut **right_most))
+                .collect(),
+            Plan::RecursiveCte(cte) => {
+                let mut selects = cte.initial_query.selects_mut();
+                selects.extend(cte.recursive_query.selects_mut());
+                selects
+            }
+            Plan::Delete(_) | Plan::Update(_) => vec![],
+        }
+    }
+
     /// Returns true if this plan or any of its subplans read from the given table.
     /// (Not for Delete/Update plans)
     fn reads_table(&self, namespace: NamespaceRef, table_name: &str) -> bool {
@@ -1568,9 +1588,6 @@ pub(crate) struct DeletePlan {
     /// [crate::translate::emitter::delete::delete_fires_triggers]). False for
     /// a TRUNCATE: PostgreSQL never fires row triggers for TRUNCATE.
     pub(super) fires_triggers: bool,
-    /// The copies that the RETURNING subqueries read, in a dialect whose
-    /// subqueries read tables as they were before the statement.
-    pub(super) before_statement: Option<TablesBeforeStatement>,
 }
 
 #[derive(Debug, Clone)]
@@ -1656,9 +1673,6 @@ pub(crate) struct UpdatePlan {
     pub(super) safety: DmlSafety,
     /// The checks of row-level security that each new row must pass.
     pub(super) row_checks: Vec<crate::translate::row_security::RowCheck>,
-    /// The copies that the RETURNING subqueries read, in a dialect whose
-    /// subqueries read tables as they were before the statement.
-    pub(super) before_statement: Option<TablesBeforeStatement>,
 }
 
 impl UpdatePlan {

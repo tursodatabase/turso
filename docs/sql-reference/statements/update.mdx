@@ -83,6 +83,8 @@ UPDATE tasks SET (status, priority) = (DEFAULT, 5) WHERE id = 2;
 
 `DEFAULT` is only accepted as the whole expression. An expression that contains it, such as `priority = DEFAULT + 1`, produces an error.
 
+A `SET` item of a generated column produces an error, also with `DEFAULT`. The PostgreSQL frontend accepts `DEFAULT` for a generated column, as PostgreSQL does: the statement computes the column from the new row, as it does for each other `UPDATE`. A value other than `DEFAULT` fails there with SQLSTATE `428C9`.
+
 ### FROM Clause
 
 The `FROM` clause allows the `UPDATE` to reference other tables. Columns from the joined tables can be used in `SET` expressions and the `WHERE` clause. This is useful for updating a table based on matching rows from another table.
@@ -99,8 +101,6 @@ When the target table also appears in the `FROM` clause, it refers to a second i
 
 As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
 
-In the PostgreSQL frontend, an `UPDATE ... FROM` cannot set a foreign key column if it also changes the key that the column refers to, and the foreign key has an action such as `ON UPDATE CASCADE`. Example, where `up` refers to `t (id)`: `UPDATE t SET id = id + 10, up = up FROM u` fails with SQLSTATE `0A000` (feature not supported). PostgreSQL runs it.
-
 ### WHERE Clause
 
 The `WHERE` clause restricts which rows are updated. Only rows where the expression evaluates to true are modified. If the `WHERE` clause is omitted, every row in the table is updated.
@@ -109,7 +109,7 @@ The `WHERE` clause restricts which rows are updated. Only rows where the express
 
 The `RETURNING` clause causes the `UPDATE` statement to return the new values of each modified row. The result columns can be expressions referencing the updated column values.
 
-A column reference in `RETURNING` gives the value that the `UPDATE` wrote, as in SQLite. A foreign key action or a trigger can change the row later in the same statement, for example an `ON UPDATE CASCADE` key that refers to its own table. `RETURNING` does not show that change. A subquery in `RETURNING` runs after the foreign key actions, so it sees the changed table. In the PostgreSQL frontend, such a subquery sees every table as it was before the statement, as in PostgreSQL: `UPDATE t SET a = a + 1 RETURNING (SELECT sum(a) FROM t)` returns the old sum.
+A column reference in `RETURNING` gives the value that the `UPDATE` wrote, as in SQLite. A foreign key action or a trigger can change the row later in the same statement, for example an `ON UPDATE CASCADE` key that refers to its own table. `RETURNING` does not show that change. A subquery in `RETURNING` runs after the foreign key actions of its row, so it sees the changed table. In the PostgreSQL frontend, the foreign key actions run after the statement has changed all its rows, and such a subquery sees every table as it was before the statement, as in PostgreSQL: `UPDATE t SET a = a + 1 RETURNING (SELECT sum(a) FROM t)` returns the old sum.
 
 If the table has an alias, `RETURNING` names the table by its table name, as in SQLite: after `UPDATE t AS x SET ...`, `RETURNING t.a` works and `RETURNING x.a` fails. The PostgreSQL frontend names the table by its alias, as PostgreSQL does: `RETURNING x.a` works and `RETURNING t.a` fails.
 

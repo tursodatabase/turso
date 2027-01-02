@@ -1,6 +1,5 @@
 use crate::dialect::Refusal;
 use crate::translate::collate::CollationSeq;
-use crate::LimboError;
 use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
@@ -14,7 +13,6 @@ use super::emitter::gencol::{
     emit_generated_columns_before_triggers, emit_row_from_cursor,
 };
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
-use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::ErrorAction;
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -40,13 +38,15 @@ use crate::translate::trigger_exec::{
     FiringTriggers, UpdatedColumns,
 };
 use crate::translate::typing::TyperHandle;
-use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
+use crate::translate::update::{
+    bind_set_expr, rowid_name_column_index, set_value, split_update_set_values,
+};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
     schema::{Index, Table},
     translate::{
-        before_statement::TablesBeforeStatement,
+        before_statement::TargetBeforeStatement,
         emitter::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
@@ -341,55 +341,16 @@ pub(super) struct BoundDoUpdate {
 }
 
 impl BoundDoUpdate {
-    /// The positions of the columns that SET names.
-    pub(super) fn updated_columns(&self) -> impl Iterator<Item = usize> + '_ {
-        self.assignments.iter().map(|(column, _)| *column)
-    }
-
-    /// Makes the subqueries of the arm read tables as they were before the
-    /// statement. `where_clause` is the WHERE of the arm, which this arm bound.
-    /// `several_rows` says whether the INSERT can have more than one row.
-    pub(super) fn read_copies(
+    /// Makes the subqueries of the arm read the table as it was before the
+    /// statement.
+    pub(super) fn read_copy(
         &mut self,
-        before_statement: &mut TablesBeforeStatement,
-        where_clause: Option<&ast::Expr>,
-        several_rows: bool,
+        before_statement: &mut TargetBeforeStatement,
         program: &mut ProgramBuilder,
         resolver: &Resolver,
     ) -> crate::Result<()> {
-        before_statement.refuse_old_keys(
-            self.assignments
-                .iter()
-                .map(|(column, value)| (*column, value.as_ref())),
-            &self.subqueries,
-        )?;
-        // FIXME(pg-ri-triggers): every value of DO UPDATE is computed when its row is
-        // written, after the foreign key actions of the earlier rows. PostgreSQL runs
-        // the actions after the last write, so it reads the old value.
-        let target = &self.tables.joined_tables()[0];
-        if several_rows
-            && (before_statement.sets_columns_from_changed_columns(
-                self.assignments
-                    .iter()
-                    .map(|(column, value)| (*column, value.as_ref())),
-                &self.subqueries,
-                target,
-                &resolver.typing,
-            )? || before_statement.changes_columns_read_by(
-                where_clause,
-                &self.subqueries,
-                target,
-                &resolver.typing,
-            )?)
-        {
-            return Err(LimboError::NotSupported(
-                "ON CONFLICT DO UPDATE of several rows that reads a foreign key column that the \
-                 statement changes is not supported"
-                    .to_string(),
-            ));
-        }
-        before_statement.read_copies(&mut self.subqueries, program, resolver)?;
-        before_statement.read_copies(&mut self.returning.subqueries, program, resolver)
+        before_statement.read_copy(&mut self.subqueries, program, resolver)?;
+        before_statement.read_copy(&mut self.returning.subqueries, program, resolver)
     }
 
     pub(super) fn plan(
@@ -590,7 +551,7 @@ pub(super) fn bind_do_update(
 pub(super) fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
-    ctx: &InsertEmitCtx,
+    ctx: &mut InsertEmitCtx,
     insertion: &Insertion,
     set_column_names: &[ast::Name],
     where_clause: Option<&ast::Expr>,
@@ -1075,6 +1036,7 @@ pub(super) fn emit_upsert(
                 upsert_namespace,
                 resolver,
                 &layout,
+                &mut ctx.fk_steps,
             )?;
         }
     }
@@ -1543,6 +1505,7 @@ pub(super) fn emit_upsert(
                 connection,
                 upsert_namespace,
                 &affected_parent_fks,
+                &mut ctx.fk_steps,
             )?;
         }
     }
@@ -1800,12 +1763,11 @@ fn collect_set_clauses_for_upsert(
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", cn.as_str())?;
-                    col.ensure_update_value_allowed(&e, cn.as_str())?;
-                    if matches!(e.as_ref(), ast::Expr::Default) {
-                        e = column_default_expr(col, resolver)?;
-                    }
+                    let Some(value) = set_value(&table.columns()[*idx], cn.as_str(), e, resolver)?
+                    else {
+                        continue;
+                    };
+                    e = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {

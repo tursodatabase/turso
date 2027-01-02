@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::dialect::{
-    CallSite, DialectArray, DialectCall, FrameBoundPosition, NodeOp, ScalarRequest,
+    CallSite, DialectArray, DialectCall, FrameBoundPosition, NodeOp, ScalarRequest, Strategy,
 };
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
@@ -705,30 +705,10 @@ pub(super) fn translate_typed_node(
                 });
             }
             // The last order decides, or all pairs are equal and the order is zero.
-            // `when_jump` is the result if the IfPos or IfNeg below jumps, else `!when_jump`.
             program.preassign_label_to_next_insn(decided);
-            let (when_jump, on_positive) = match strategy {
-                crate::dialect::Strategy::Less => (true, false),
-                crate::dialect::Strategy::LessEqual => (false, true),
-                crate::dialect::Strategy::GreaterEqual => (false, false),
-                crate::dialect::Strategy::Greater => (true, true),
-                crate::dialect::Strategy::Equal => {
-                    unreachable!("a row comparison with = is a comparison of each pair")
-                }
-            };
+            let (jump, when_jump) = row_order_jump(*strategy, order_reg);
             program.emit_int(i64::from(when_jump), target_register);
-            program.emit_insn(if on_positive {
-                Insn::IfPos {
-                    reg: order_reg,
-                    target_pc: done,
-                    decrement_by: 0,
-                }
-            } else {
-                Insn::IfNeg {
-                    reg: order_reg,
-                    target_pc: done,
-                }
-            });
+            program.emit_insn(jump(done));
             program.emit_int(i64::from(!when_jump), target_register);
             program.emit_insn(Insn::Goto { target_pc: done });
             program.preassign_label_to_next_insn(is_null);
@@ -1227,8 +1207,9 @@ pub(crate) fn with_case_test<T>(
 }
 
 /// Emits a typed `lhs IN (subquery)`, or NOT IN, that calls the function of each test on the left
-/// side and each row in the ephemeral index `cursor_id`. A row with all tests true decides the
-/// result. Without such a row, a row with a NULL test and no false test makes the result NULL.
+/// side and each row in the ephemeral index `cursor_id`. The first row whose test is true decides
+/// the result, or with [ast::SubqueryRowTest::all_rows] the first row whose test is false. Without
+/// such a row, a row whose test is NULL makes the result NULL.
 /// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
 ///
 /// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
@@ -1236,7 +1217,8 @@ pub(crate) fn with_case_test<T>(
 /// takes one value from the sequence.
 // FIXME(pg-opfamily): SLOW. This reads the rows of the subquery again for each left value, so
 // 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
-// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
+// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`. That works
+// for IN, `= ANY` and `<> ALL`. The other operators with ANY and ALL need this loop.
 // See https://github.com/tursodatabase/turso/issues/14119
 pub(super) fn emit_in_subquery_scan(
     program: &mut ProgramBuilder,
@@ -1244,11 +1226,28 @@ pub(super) fn emit_in_subquery_scan(
     resolver: &Resolver,
     lhs: &ast::Expr,
     not_in: bool,
-    (cursor_id, tests): (CursorID, &[ast::InSubqueryColumnTest]),
+    (cursor_id, tests, row_test): (CursorID, &[ast::InSubqueryColumnTest], ast::SubqueryRowTest),
     target_register: usize,
 ) -> Result<usize> {
     let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
-    let [next_row, found, done] = std::array::from_fn(|_| program.allocate_label());
+    let [next_row, decided, done] = std::array::from_fn(|_| program.allocate_label());
+    let [row_order, row_is_null] = std::array::from_fn(|_| program.allocate_label());
+    let ast::SubqueryRowTest { columns, all_rows } = row_test;
+    let (row_is_true, row_is_false) = if all_rows {
+        (next_row, decided)
+    } else {
+        (decided, next_row)
+    };
+    let jump_if_true = |reg| Insn::If {
+        reg,
+        target_pc: row_is_true,
+        jump_if_null: false,
+    };
+    let jump_if_false = |reg| Insn::IfNot {
+        reg,
+        target_pc: row_is_false,
+        jump_if_null: false,
+    };
     program.emit_int(i64::from(not_in), target_register);
     program.emit_insn(Insn::Rewind {
         cursor_id,
@@ -1286,26 +1285,64 @@ pub(super) fn emit_in_subquery_scan(
             test.input_collation,
             resolver,
         )?;
+        let any_column = match columns {
+            ast::SubqueryColumnTests::All => false,
+            ast::SubqueryColumnTests::Any => true,
+            ast::SubqueryColumnTests::Order(_) => {
+                // As in a row comparison, a NULL result of the comparison function makes the
+                // test of the row NULL, and the first result that is not zero decides the row.
+                emit_call(program, call, args, row_result);
+                program.emit_insn(Insn::IsNull {
+                    reg: row_result,
+                    target_pc: row_is_null,
+                });
+                program.emit_insn(Insn::If {
+                    reg: row_result,
+                    target_pc: row_order,
+                    jump_if_null: false,
+                });
+                continue;
+            }
+        };
         let result = if column == 0 { row_result } else { test_result };
         emit_call(program, call, args, result);
-        program.emit_insn(Insn::IfNot {
-            reg: result,
-            target_pc: next_row,
-            jump_if_null: false,
+        // One true column makes an OR true, and one false column makes an AND false.
+        program.emit_insn(if any_column {
+            jump_if_true(result)
+        } else {
+            jump_if_false(result)
         });
         if column > 0 {
-            program.emit_insn(Insn::And {
-                lhs: row_result,
-                rhs: test_result,
-                dest: row_result,
+            let (lhs, rhs, dest) = (row_result, test_result, row_result);
+            program.emit_insn(if any_column {
+                Insn::Or { lhs, rhs, dest }
+            } else {
+                Insn::And { lhs, rhs, dest }
             });
         }
     }
-    program.emit_insn(Insn::If {
-        reg: row_result,
-        target_pc: found,
-        jump_if_null: false,
-    });
+    match columns {
+        // No column decided the row: an AND is true or NULL, and an OR is false or NULL.
+        ast::SubqueryColumnTests::All => program.emit_insn(jump_if_true(row_result)),
+        ast::SubqueryColumnTests::Any => program.emit_insn(jump_if_false(row_result)),
+        ast::SubqueryColumnTests::Order(strategy) => {
+            // `row_result` holds the result of the comparison function for the first pair that
+            // is not equal, or zero when all pairs are equal.
+            program.preassign_label_to_next_insn(row_order);
+            let (jump, when_jump) = row_order_jump(strategy, row_result);
+            let (on_jump, otherwise) = if when_jump {
+                (row_is_true, row_is_false)
+            } else {
+                (row_is_false, row_is_true)
+            };
+            program.emit_insn(jump(on_jump));
+            program.emit_insn(Insn::Goto {
+                target_pc: otherwise,
+            });
+        }
+    }
+    // The test of this row is NULL.
+    program.preassign_label_to_next_insn(row_is_null);
     program.emit_null(target_register, None);
     program.preassign_label_to_next_insn(next_row);
     program.emit_insn(Insn::Next {
@@ -1315,10 +1352,41 @@ pub(super) fn emit_in_subquery_scan(
         is_index: false,
     });
     program.emit_insn(Insn::Goto { target_pc: done });
-    program.preassign_label_to_next_insn(found);
+    program.preassign_label_to_next_insn(decided);
     program.emit_int(i64::from(!not_in), target_register);
     program.preassign_label_to_next_insn(done);
     Ok(target_register)
+}
+
+/// Reads `order_reg`, the order of a row comparison: the negative or positive order of the first
+/// pair that is not equal, or zero. Returns the jump to a label, and the result of the comparison
+/// when it jumps. The result is the opposite when it does not jump.
+/// Example: for `(a, b) < (x, y)`, the jump is taken for a negative order, and the result is true.
+fn row_order_jump(strategy: Strategy, order_reg: usize) -> (impl Fn(BranchOffset) -> Insn, bool) {
+    let (when_jump, on_positive) = match strategy {
+        Strategy::Less => (true, false),
+        Strategy::LessEqual => (false, true),
+        Strategy::GreaterEqual => (false, false),
+        Strategy::Greater => (true, true),
+        Strategy::Equal => {
+            unreachable!("a row comparison with = is a comparison of each pair")
+        }
+    };
+    let jump = move |target_pc| {
+        if on_positive {
+            Insn::IfPos {
+                reg: order_reg,
+                target_pc,
+                decrement_by: 0,
+            }
+        } else {
+            Insn::IfNeg {
+                reg: order_reg,
+                target_pc,
+            }
+        }
+    };
+    (jump, when_jump)
 }
 
 /// Converts the values that a constraint error reports to text with each column's output
@@ -1346,26 +1414,38 @@ pub(crate) fn emit_typed_constraint_values_output(
         let Some(ty) = column.value_type() else {
             continue;
         };
-        let (output, text) = resolver.catalog.typer().output_function(ty.ty.id);
-        let plain = ast::ValueType {
-            ty: ast::DialectType::plain(ty.ty.id),
-            collation: ast::CollationId::NONE,
-        };
-        let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
         let value_reg = info.violation_regs[i] as usize;
-        let output_reg = program.alloc_register();
-        let is_null = program.allocate_label();
-        program.emit_null(output_reg, None);
-        program.emit_insn(Insn::IsNull {
-            reg: value_reg,
-            target_pc: is_null,
-        });
-        emit_call(program, call, value_reg, output_reg);
-        program.preassign_label_to_next_insn(is_null);
+        let output_reg = emit_output_text(program, resolver, ty.ty.id, value_reg)?;
         info.violation_regs[i] =
             u32::try_from(output_reg).expect("a register index fits in 32 bits");
     }
     Ok(())
+}
+
+/// Emits the text of the value of type `ty` in `value_reg`, as the output function of the
+/// type writes it, into a new register, and returns that register. NULL stays NULL.
+pub(crate) fn emit_output_text(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    ty: ast::TypeId,
+    value_reg: usize,
+) -> Result<usize> {
+    let (output, text) = resolver.catalog.typer().output_function(ty);
+    let plain = ast::ValueType {
+        ty: ast::DialectType::plain(ty),
+        collation: ast::CollationId::NONE,
+    };
+    let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
+    let output_reg = program.alloc_register();
+    let is_null = program.allocate_label();
+    program.emit_null(output_reg, None);
+    program.emit_insn(Insn::IsNull {
+        reg: value_reg,
+        target_pc: is_null,
+    });
+    emit_call(program, call, value_reg, output_reg);
+    program.preassign_label_to_next_insn(is_null);
+    Ok(output_reg)
 }
 
 /// Returns a [DialectCall] of `function` with the dialect's implementation of it.

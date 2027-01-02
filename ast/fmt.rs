@@ -2652,6 +2652,12 @@ impl WriteSql for crate::Unresolved {
                 all,
                 left,
                 right,
+            }
+            | Unresolved::QuantifiedSubLink {
+                name,
+                all,
+                left,
+                subquery: right,
             } => {
                 left.write_sql(s, context)?;
                 operator(name, s)?;

@@ -6,7 +6,7 @@ use crate::ast::{
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
+use crate::translate::before_statement::TargetBeforeStatement;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -37,7 +37,7 @@ use crate::{
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
-            ChildRowWrite, ChildRowsSearch,
+            has_post_update_fk_steps, ChildRowWrite, ChildRowsSearch, FkStepQueue,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -185,6 +185,8 @@ pub(super) struct InsertEmitCtx<'a> {
     /// The rows that this statement inserted or updated, when a DO UPDATE must
     /// fail on them.
     pub(super) written_rows: Option<WrittenRows>,
+    /// The foreign key steps of the rows that a DO UPDATE writes.
+    pub(super) fk_steps: FkStepQueue,
 }
 
 /// See [crate::dialect::DialectChecks::check_do_update_of_written_row].
@@ -243,6 +245,7 @@ impl<'a> InsertEmitCtx<'a> {
             namespace,
             returning_buffer: None,
             written_rows: None,
+            fk_steps: FkStepQueue::default(),
         })
     }
 }
@@ -666,36 +669,11 @@ pub(super) fn compile_insert(
         |_| true,
     )?;
 
-    let has_do_update = do_updates.iter().any(Option::is_some);
-    let mut before_statement = if returning.subqueries.is_empty() && !has_do_update {
-        None
-    } else {
-        let changes = RowChanges {
-            inserts: true,
-            updates: do_updates
-                .iter()
-                .flatten()
-                .flat_map(BoundDoUpdate::updated_columns)
-                .try_collect()?,
-            ..RowChanges::default()
-        };
-        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
-    };
+    let mut before_statement = TargetBeforeStatement::of_statement(target, resolver);
     if let Some(before_statement) = &mut before_statement {
-        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
-        let several_rows = matches!(source, InsertSource::Query(_));
-        for ((_, _, action), update) in upsert_actions.iter().zip(&mut do_updates) {
-            let (UpsertDo::Set { where_clause, .. }, Some(update)) = (&action.do_clause, update)
-            else {
-                continue;
-            };
-            update.read_copies(
-                before_statement,
-                where_clause.as_deref(),
-                several_rows,
-                program,
-                resolver,
-            )?;
+        before_statement.read_copy(&mut returning.subqueries, program, resolver)?;
+        for update in do_updates.iter_mut().flatten() {
+            update.read_copy(before_statement, program, resolver)?;
         }
     }
     returning.plan(program, &mut table_references, resolver)?;
@@ -820,12 +798,6 @@ pub(super) fn compile_insert(
         init_autoincrement(program, &mut ctx, resolver)?;
     }
 
-    let changes_other_tables = before_statement
-        .as_ref()
-        .is_some_and(TablesBeforeStatement::changes_other_tables);
-    if let Some(before_statement) = before_statement {
-        before_statement.emit_copies(program, resolver, connection)?;
-    }
     let table_row_start_reg = init_source_emission(
         program,
         &table,
@@ -836,7 +808,6 @@ pub(super) fn compile_insert(
         &columns,
         &table_references,
         namespace,
-        has_do_update && changes_other_tables,
     )?;
     let has_upsert = !upsert_actions.is_empty();
 
@@ -1181,6 +1152,14 @@ pub(super) fn compile_insert(
     let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
     let has_after_triggers = !after_triggers.is_empty();
 
+    let upsert_queues_actions = has_fks
+        && upsert_actions
+            .iter()
+            .any(|(_, _, action)| matches!(action.do_clause, UpsertDo::Set { .. }))
+        && resolver.with_schema(namespace.database_id, |schema| {
+            let keys = schema.resolved_fks_referencing(namespace.id, btree_table.name.as_str())?;
+            Ok::<_, LimboError>(has_post_update_fk_steps(resolver, &keys))
+        })?;
     if has_fks {
         // The FK checks run before any writes (IdxInsert / Insert), in the
         // order of SQLite's sqlite3FkCheck: first the parent of the new row,
@@ -1204,6 +1183,18 @@ pub(super) fn compile_insert(
             namespace,
             &fk_layout,
         )?;
+        if upsert_queues_actions {
+            ctx.fk_steps.add_child_checks(
+                program,
+                resolver,
+                &btree_table,
+                insertion.first_col_register(),
+                insertion.key_register(),
+                &fk_layout,
+                None,
+                namespace,
+            )?;
+        }
         // The new row repairs the violations of the child rows that reference
         // its key. A violation of an immediate FK is only counted before this
         // point by a REPLACE delete, an earlier row, a trigger, or the
@@ -1315,7 +1306,7 @@ pub(super) fn compile_insert(
             &upsert_actions,
             &reachable_upserts,
             &mut do_updates,
-            &ctx,
+            &mut ctx,
             &insertion,
             &table,
             connection,
@@ -1324,7 +1315,13 @@ pub(super) fn compile_insert(
         )?;
     }
 
-    emit_epilogue(program, resolver, &ctx, inserting_multiple_rows)?;
+    emit_epilogue(
+        program,
+        resolver,
+        connection,
+        &mut ctx,
+        inserting_multiple_rows,
+    )?;
 
     {
         let has_statement_conflict = ctx.statement_on_conflict.is_some();
@@ -1548,8 +1545,9 @@ fn emit_check_for_user_provided_rowid(
 
 fn emit_epilogue(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    ctx: &InsertEmitCtx,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+    ctx: &mut InsertEmitCtx,
     inserting_multiple_rows: bool,
 ) -> Result<()> {
     if inserting_multiple_rows {
@@ -1591,6 +1589,12 @@ fn emit_epilogue(
         });
     }
     program.preassign_label_to_next_insn(ctx.loop_labels.stmt_epilogue);
+    std::mem::take(&mut ctx.fk_steps).run(
+        program,
+        resolver,
+        connection,
+        ctx.namespace.database_id,
+    )?;
     if let Some(meta) = ctx.autoincrement_meta {
         emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
         program.emit_insn(Insn::Close {
@@ -1923,7 +1927,7 @@ fn resolve_upserts(
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
     reachable_upserts: &[bool],
     do_updates: &mut [Option<BoundDoUpdate>],
-    ctx: &InsertEmitCtx,
+    ctx: &mut InsertEmitCtx,
     insertion: &Insertion,
     table: &Table,
     connection: &Arc<crate::Connection>,
@@ -2714,7 +2718,6 @@ fn init_source_emission<'a>(
     columns: &InsertColumns,
     table_references: &TableReferences,
     namespace: NamespaceRef,
-    do_update_changes_other_tables: bool,
 ) -> Result<Option<usize>> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
@@ -2771,8 +2774,7 @@ fn init_source_emission<'a>(
              ** of the tables being read by the SELECT statement.  Also use a
              ** temp table in the case of row triggers.
              */
-            if program.is_table_open(table) || has_insert_triggers || do_update_changes_other_tables
-            {
+            if program.is_table_open(table) || has_insert_triggers {
                 let temp_table = insert_select_temp_table(table, &columns.targets)?;
                 ctx.temp_table_ctx = Some(emit_insert_select_into_temp_table(
                     program,
@@ -4857,7 +4859,7 @@ fn emit_parent_side_fk_decrement_on_insert(
             resolver,
             |p| {
                 let next = p.allocate_label();
-                emit_guarded_fk_decrement(p, next, counter);
+                emit_guarded_fk_decrement(p, next, counter, &pref.fk);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
             },

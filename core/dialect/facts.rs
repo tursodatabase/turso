@@ -1,7 +1,7 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnsCheck, ForeignKeyOrder,
     FrameOffsetEvaluation, LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
     WindowArgumentEvaluation,
 };
@@ -145,10 +145,11 @@ pub struct ForeignKeyFacts {
     /// `PRAGMA foreign_keys = ON`.
     pub enforced_by_default: bool,
 
-    /// When CREATE TABLE refuses a foreign key that has a different number of columns than the
-    /// column list after REFERENCES. Example: for `FOREIGN KEY (x) REFERENCES missing (a, b)`,
-    /// SQLite reports the number of columns. PostgreSQL reports that `missing` does not exist.
-    pub column_count_check: ForeignKeyColumnCountCheck,
+    /// When a statement refuses a new foreign key with a column that its own table does not have,
+    /// or with a different number of columns than the column list after REFERENCES. Example: for
+    /// `FOREIGN KEY (x) REFERENCES missing (a, b)`, SQLite reports the number of columns.
+    /// PostgreSQL reports that `missing` does not exist.
+    pub columns_check: ForeignKeyColumnsCheck,
 
     /// The order in which the foreign keys that reference a row apply to it when the row is
     /// deleted or its key changes. Example: a child row references the row through an older key
@@ -156,14 +157,15 @@ pub struct ForeignKeyFacts {
     /// the DELETE removes the child row and works.
     pub order: ForeignKeyOrder,
 
-    /// Whether RESTRICT looks for a child row that references the old key
-    /// before the row changes and before the action of any other key runs. The
-    /// end of the statement reports the violation, so a unique or NOT NULL
-    /// violation of a later row comes first. If not, RESTRICT is one step in
-    /// [Self::order], and fails only if a child row still references the old
-    /// key at its turn. In the example of [Self::order], the DELETE fails in
-    /// PostgreSQL.
-    pub checks_restrict_before_actions: bool,
+    /// Whether the actions and the RESTRICT checks run after the statement writes its last
+    /// row, and not directly after each row. Example: `id int PRIMARY KEY, up int REFERENCES t
+    /// (id) ON UPDATE CASCADE`, where `up` of the second row is the `id` of the first. `UPDATE t
+    /// SET id = id + 10, a = up` gives `a` the old `up` in PostgreSQL. SQLite changes `up`
+    /// before it computes `a`.
+    ///
+    /// If true, the RESTRICT checks of a row run before its actions. If not, each key applies
+    /// at its turn in [Self::order].
+    pub runs_actions_after_last_row: bool,
 
     /// Whether DROP TABLE and TRUNCATE run the foreign key actions on the rows that they remove,
     /// as DELETE does. Example: with a key that has ON DELETE CASCADE, `DROP TABLE parent`
@@ -218,6 +220,12 @@ pub struct WriteFacts {
     /// `INSERT INTO t VALUES (1, DEFAULT, 3)` and SQLite takes `INSERT INTO t VALUES (1, 3)`.
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
+
+    /// Whether an UPDATE or an ON CONFLICT DO UPDATE can set a generated column to DEFAULT,
+    /// such as `UPDATE t SET g = DEFAULT`. PostgreSQL takes it and computes the column as for
+    /// any other UPDATE. SQLite has no DEFAULT in UPDATE, and Turso refuses each SET item of a
+    /// generated column in SQLite.
+    pub update_sets_generated_columns_to_default: bool,
 
     /// Whether a statement converts the new values of a row to the types of their columns before
     /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
@@ -319,9 +327,9 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: false,
-        column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+        columns_check: ForeignKeyColumnsCheck::WhenParsed,
         order: ForeignKeyOrder::NewestFirst,
-        checks_restrict_before_actions: false,
+        runs_actions_after_last_row: false,
         table_removal_runs_actions: true,
         unchanged_child_key_check: UnchangedChildKeyCheck::Always,
     },
@@ -336,6 +344,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
+        update_sets_generated_columns_to_default: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,

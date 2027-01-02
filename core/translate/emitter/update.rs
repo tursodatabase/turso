@@ -128,7 +128,7 @@ pub(super) fn emit_program_for_update(
         &plan.row_checks,
     )?;
 
-    let write_phase_tables = close_update_loop(resolver, program, update_loop)?;
+    let write_phase_tables = close_update_loop(connection, resolver, program, update_loop)?;
     program.result_columns = plan.returning.unwrap_or_default();
     program.table_references.extend(write_phase_tables);
     Ok(())
@@ -188,10 +188,6 @@ fn open_update_loop<'a>(
         program.emit_insn(Insn::Goto {
             target_pc: after_main_loop_label,
         });
-    }
-
-    if let Some(before_statement) = plan.before_statement.take() {
-        before_statement.emit_copies(program, resolver, connection)?;
     }
 
     let mode = OperationMode::UPDATE(if uses_write_set {
@@ -430,6 +426,7 @@ fn open_update_loop<'a>(
 /// nested programs (see [crate::translate::translate_inner]).
 #[inline(never)]
 fn close_update_loop(
+    connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     update_loop: Box<UpdateLoop<'_>>,
@@ -439,6 +436,7 @@ fn close_update_loop(
         write_phase_tables,
         join_order,
         mode,
+        target_table,
         returning_buffer,
         after_main_loop_label,
         ..
@@ -454,6 +452,12 @@ fn close_update_loop(
     )?;
 
     program.preassign_label_to_next_insn(after_main_loop_label);
+    t_ctx.fk_steps.run(
+        program,
+        &mut t_ctx.resolver,
+        connection,
+        target_table.namespace.database_id,
+    )?;
     emit_cdc_autocommit_commit(program, resolver, t_ctx.cdc_cursor_id)?;
     // Emit scan-back loop for buffered RETURNING results.
     // All DML is complete at this point; now yield the buffered rows to the caller.
@@ -2069,6 +2073,7 @@ fn emit_update_insns<'a>(
                     connection,
                     update_namespace,
                     &affected_parent_fks,
+                    &mut t_ctx.fk_steps,
                 )?;
             }
 
@@ -2666,6 +2671,7 @@ fn emit_update_index_and_fk_checks(
                 update_namespace,
                 &t_ctx.resolver,
                 layout,
+                &mut t_ctx.fk_steps,
             )?;
         }
     }

@@ -96,11 +96,7 @@ ON CONFLICT (sku) DO UPDATE
 
 In this example, the price is only updated if the new price is lower than the existing price.
 
-### Subqueries and Foreign Keys in the PostgreSQL Frontend
-
 In the PostgreSQL frontend, a subquery in `DO UPDATE` sees every table as it was before the statement, as in PostgreSQL.
-
-If a table refers to itself with a foreign key action such as `ON UPDATE CASCADE`, and `DO UPDATE` changes the key, the action can change the foreign key column of a later row. An `INSERT` of several rows whose `DO UPDATE` reads that column then fails with SQLSTATE `0A000` (feature not supported). Example, where `up` refers to `t (id)`: `DO UPDATE SET id = t.id + 10, a = t.up`. PostgreSQL runs it.
 
 ### Multiple ON CONFLICT Clauses
 

@@ -106,6 +106,10 @@ pub enum WeightProfile {
     /// SELECT-heavy workload with chained joins of every join type.
     Joins,
     OrderedAggregates,
+    /// SELECT-heavy workload where half of the result columns of an
+    /// expression list are window functions: ranking and value functions
+    /// and aggregates, with PARTITION BY, ORDER BY and frames. SQLite only.
+    WindowFunctions,
     /// Foreign key workload: tables with foreign keys, DROP TABLE and
     /// re-creation of parents and children, parent and child writes,
     /// upserts, nested transactions and savepoints, and some triggers. It
@@ -126,7 +130,8 @@ impl WeightProfile {
             | WeightProfile::Writes
             | WeightProfile::CorrelatedSubqueries
             | WeightProfile::Joins
-            | WeightProfile::OrderedAggregates => false,
+            | WeightProfile::OrderedAggregates
+            | WeightProfile::WindowFunctions => false,
         }
     }
 
@@ -174,6 +179,9 @@ impl WeightProfile {
             // Use fewer inserts because each row can multiply a chained join.
             WeightProfile::OrderedAggregates => base(80, 15, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0),
             WeightProfile::Joins => base(80, 4, 0, 0, 3, 0, 0, 2, 0, 0, 0, 0),
+            // Deletes and updates change which rows a partition and a frame
+            // have.
+            WeightProfile::WindowFunctions => base(70, 15, 6, 4, 2, 0, 0, 2, 0, 0, 0, 0),
             // Parents are dropped and created again often, and transactions
             // and savepoints are frequent, so that a failed DROP TABLE or a
             // deferred violation inside a transaction is common.
@@ -185,6 +193,22 @@ impl WeightProfile {
                 release: 3,
                 ..base(8, 30, 20, 16, 12, 7, 1, 3, 1, 2, 3, 1)
             },
+        }
+    }
+
+    /// The probability that a result column of an expression list is a
+    /// window function, when the caller of the generator gives none.
+    fn window_function_probability(self) -> f64 {
+        match self {
+            WeightProfile::WindowFunctions => 0.5,
+            WeightProfile::Balanced
+            | WeightProfile::Ddl
+            | WeightProfile::Triggers
+            | WeightProfile::Writes
+            | WeightProfile::CorrelatedSubqueries
+            | WeightProfile::OrderedAggregates
+            | WeightProfile::Joins
+            | WeightProfile::ForeignKeys => 0.0,
         }
     }
 
@@ -347,8 +371,8 @@ pub struct SqlGenBackend {
 #[derive(Debug, Clone)]
 pub(crate) struct SqlGenOptions {
     /// Probability that each expression-list SELECT column is a window
-    /// function.
-    pub(crate) window_function_probability: f64,
+    /// function. With `None`, the profile decides.
+    pub(crate) window_function_probability: Option<f64>,
     /// Named statement-weight mix.
     pub(crate) profile: WeightProfile,
     /// Leave out DROP TABLE and ALTER TABLE, which materialized views do not
@@ -367,7 +391,7 @@ pub(crate) struct SqlGenOptions {
 impl Default for SqlGenOptions {
     fn default() -> Self {
         Self {
-            window_function_probability: 0.0,
+            window_function_probability: None,
             profile: WeightProfile::default(),
             ivm: false,
             foreign_keys: false,
@@ -425,7 +449,7 @@ impl SqlGenBackend {
         Self::new_with_options(
             seed,
             SqlGenOptions {
-                window_function_probability,
+                window_function_probability: Some(window_function_probability),
                 profile,
                 ..SqlGenOptions::default()
             },
@@ -467,6 +491,8 @@ impl SqlGenBackend {
         }
         policy.avoided_gaps = avoided_gaps;
         policy.mvcc = mvcc;
+        let window_function_probability =
+            window_function_probability.unwrap_or_else(|| profile.window_function_probability());
         policy.select_config.window_function_probability = window_function_probability;
         if window_function_probability > 0.0 {
             policy.select_config.window_frame_policy = WindowFramePolicy::Exclude;
@@ -1215,6 +1241,7 @@ mod tests {
             WeightProfile::Writes,
             WeightProfile::CorrelatedSubqueries,
             WeightProfile::OrderedAggregates,
+            WeightProfile::WindowFunctions,
             WeightProfile::Joins,
             WeightProfile::ForeignKeys,
         ] {
@@ -1271,6 +1298,26 @@ mod tests {
                 > balanced.select_config.join_config.join_probability,
             "joins profile should generate joins more often than balanced"
         );
+    }
+
+    #[test]
+    fn the_window_function_probability_of_the_caller_replaces_the_one_of_the_profile() {
+        let probability = |given: Option<f64>, profile: WeightProfile| {
+            let options = SqlGenOptions {
+                window_function_probability: given,
+                profile,
+                ..SqlGenOptions::default()
+            };
+            SqlGenBackend::new_with_options(1, options)
+                .policy
+                .select_config
+                .window_function_probability
+        };
+        assert_eq!(probability(None, WeightProfile::WindowFunctions), 0.5);
+        assert_eq!(probability(Some(0.0), WeightProfile::WindowFunctions), 0.0);
+        assert_eq!(probability(Some(0.3), WeightProfile::WindowFunctions), 0.3);
+        assert_eq!(probability(None, WeightProfile::Balanced), 0.0);
+        assert_eq!(probability(Some(0.3), WeightProfile::Balanced), 0.3);
     }
 
     #[test]

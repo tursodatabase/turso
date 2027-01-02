@@ -2,7 +2,7 @@
 
 use crate::namespace::PUBLIC_NAMESPACE;
 use turso_core::dialect::{
-    CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnCountCheck,
+    CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnsCheck,
     ForeignKeyFacts, ForeignKeyOrder, FrameOffsetEvaluation, LimitOffsetEvaluation, NameFacts,
     QueryFacts, SchemaFacts, UnchangedChildKeyCheck, UpdateClause, ValueFacts,
     WindowArgumentEvaluation, WriteFacts,
@@ -37,7 +37,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: true,
-        column_count_check: ForeignKeyColumnCountCheck::AfterTargetLookup,
+        columns_check: ForeignKeyColumnsCheck::AfterTargetLookup,
         // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
         // the order of their names. The trigger that a foreign key has on its
         // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
@@ -54,7 +54,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
         // not the changes that those actions cascade to. Turso runs an action
         // together with all that it causes. RESTRICT at its turn would then pass
-        // where PostgreSQL fails, so the check comes first. It fails where
+        // where PostgreSQL fails, so it comes before the actions of its row. It fails where
         // PostgreSQL passes when the action of an older key changes the same
         // child row first: PostgreSQL 18.6 updates the child row of
         // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
@@ -67,7 +67,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // checks the count at the end of the statement, so it passes; the
         // differential fuzzer avoids this as `TursopgChecksNoActionAtStatementEnd`.
         // A queue of trigger events for each statement would replace this.
-        checks_restrict_before_actions: true,
+        runs_actions_after_last_row: true,
         table_removal_runs_actions: false,
         unchanged_child_key_check: UnchangedChildKeyCheck::RowsOfThisTransaction,
     },
@@ -83,6 +83,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
+        update_sets_generated_columns_to_default: true,
         converts_values_before_not_null: true,
         constraint_errors_show_values: true,
         // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the

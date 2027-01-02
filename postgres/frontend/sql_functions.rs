@@ -29,9 +29,8 @@ use turso_core::{walk_expr_mut, CmdContext, Connection, LimboError, WalkControl,
 use turso_pg_catalog::{CatalogTable as _, PgProc, PgTrigger, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_FUNCTION,
-    ERRCODE_UNDEFINED_PARAMETER,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FUNCTION_DEFINITION, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
     FunctionBody, FunctionDefinition, FunctionPlannerHints, FunctionVolatility,
@@ -42,7 +41,7 @@ use crate::depends::{self, Address};
 use crate::error::{not_supported, sqlstate_error};
 use crate::function_catalog::{check_signature_is_free, Function};
 use crate::functions::lsyscache::TRIGGEROID;
-use crate::namespace::acl::lookup_explicit_namespace;
+use crate::namespace::acl::{check_schema_privilege, lookup_explicit_namespace};
 use crate::plpgsql::TriggerFunction;
 use crate::schema_state;
 use crate::typer::PgTyper;
@@ -365,29 +364,15 @@ pub(crate) fn creation_namespace(
     schema: Option<&str>,
     what: &str,
 ) -> turso_core::Result<(String, NamespaceId)> {
-    let qualifier = match schema {
-        // PostgreSQL lets a superuser make a function in these schemas.
-        // tursopg keeps no objects of users in them.
-        Some(schema)
-            if crate::catalog::builtin_schemas().any(|(_, built_in)| built_in == schema) =>
-        {
-            return Err(not_supported(format!("{what} in the schema {schema}")));
-        }
-        Some(schema) => {
-            let namespace = schema_namespace(schema, conn.qualifier(schema))?;
-            return Ok((schema.to_string(), namespace));
-        }
-        None => conn.search_order().into_iter().next().ok_or_else(|| {
-            sqlstate_error(
-                ERRCODE_INVALID_SCHEMA_NAME,
-                "no schema has been selected to create in",
-                None,
-            )
-        })?,
-    };
-    let name = qualifier.name.clone();
-    let namespace = schema_namespace(&name, Some(qualifier))?;
-    Ok((name, namespace))
+    let schema = crate::session::schema_to_create_in(conn, schema)?;
+    // PostgreSQL lets a superuser make the object in these schemas. tursopg keeps no objects of
+    // users in them.
+    if crate::catalog::BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
+        check_schema_privilege(conn, &schema, ast::Privilege::Create)?;
+        return Err(not_supported(format!("{what} in the schema {schema}")));
+    }
+    let namespace = schema_namespace(&schema, conn.qualifier(&schema))?;
+    Ok((schema, namespace))
 }
 
 /// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does, and returns the oids

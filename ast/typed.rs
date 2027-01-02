@@ -68,13 +68,15 @@ pub struct ValueType {
     pub collation: CollationId,
 }
 
-/// How `left IN (subquery)` compares its left side with one column of the subquery.
+/// How `left IN (subquery)` or `left op ANY (subquery)`, or ALL, compares its left side with one
+/// column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InSubqueryColumnTest {
-    /// The `=` operator.
+    /// The operator `op`. It is `=` for IN.
     pub operator: OperatorId,
-    /// The function of `operator`.
+    /// The function of `operator`. With [crate::SubqueryColumnTests::Order], the btree comparison
+    /// function of the pair.
     pub function: FunctionId,
     pub input_collation: CollationId,
     /// The subquery's column, read as a [Typed::CaseTest], with any conversion around it.
@@ -369,12 +371,22 @@ pub enum Unresolved {
         left: Option<Expr>,
         right: Expr,
     },
-    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array or a subquery.
+    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array.
+    /// It can be an array that a subquery returns: `1 = ANY ((SELECT nums FROM t)::int[])`.
     Quantified {
         name: OperatorName,
         all: bool,
         left: Expr,
         right: Expr,
+    },
+    /// `left name ANY (SELECT ..)` or `left name ALL (SELECT ..)`.
+    /// It compares `left` with each row of `subquery`. In the condition of a policy, the value of
+    /// `(SELECT value)` replaces the subquery before the typer runs.
+    QuantifiedSubLink {
+        name: OperatorName,
+        all: bool,
+        left: Expr,
+        subquery: Expr,
     },
     /// `arg IS [NOT] TRUE | FALSE | UNKNOWN`.
     BooleanTest { arg: Expr, test: BooleanTest },
@@ -1609,7 +1621,13 @@ impl Unresolved {
                 }
                 visit(right);
             }
-            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. }
+            | Unresolved::QuantifiedSubLink {
+                left,
+                subquery: right,
+                ..
+            }
+            | Unresolved::NullIf { left, right } => {
                 visit(left);
                 visit(right);
             }
@@ -1660,7 +1678,13 @@ impl Unresolved {
                 }
                 visit(right)?;
             }
-            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. }
+            | Unresolved::QuantifiedSubLink {
+                left,
+                subquery: right,
+                ..
+            }
+            | Unresolved::NullIf { left, right } => {
                 visit(left)?;
                 visit(right)?;
             }
@@ -1733,7 +1757,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 17, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1777,6 +1801,15 @@ mod tests {
                     test: BooleanTest::IsTrue,
                 },
                 1,
+            ),
+            (
+                Unresolved::QuantifiedSubLink {
+                    name: OperatorName::unqualified("="),
+                    all: false,
+                    left: m(1),
+                    subquery: m(2),
+                },
+                2,
             ),
             (
                 Unresolved::NullIf {
@@ -1860,6 +1893,7 @@ mod tests {
         match unresolved {
             Unresolved::Operator { .. } => "Operator",
             Unresolved::Quantified { .. } => "Quantified",
+            Unresolved::QuantifiedSubLink { .. } => "QuantifiedSubLink",
             Unresolved::BooleanTest { .. } => "BooleanTest",
             Unresolved::NullIf { .. } => "NullIf",
             Unresolved::Coalesce(_) => "Coalesce",

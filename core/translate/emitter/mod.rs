@@ -39,7 +39,7 @@ use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::translate_checked_count;
-use crate::translate::fkeys::FkActionCompileStack;
+use crate::translate::fkeys::{FkActionCompileStack, FkStepQueue};
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
@@ -1226,6 +1226,8 @@ pub struct TranslateCtx<'a> {
     pub(super) agg_leaf_columns: Vec<Expr>,
     /// Cursor id for cdc table (if capture_data_changes PRAGMA is set and query can modify the data)
     pub(super) cdc_cursor_id: Option<usize>,
+    /// The foreign key steps of the rows that an UPDATE or DELETE writes.
+    fk_steps: FkStepQueue,
     /// Boxed because only queries with window functions have this metadata,
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
     pub(super) meta_window: Option<Box<WindowMetadata<'a>>>,
@@ -1270,6 +1272,7 @@ impl<'a> TranslateCtx<'a> {
             non_aggregate_expressions: Vec::new(),
             agg_leaf_columns: Vec::new(),
             cdc_cursor_id: None,
+            fk_steps: FkStepQueue::default(),
             meta_window: None,
             meta_in_seeks: (0..table_count).map(|_| None).collect(),
             unsafe_testing,

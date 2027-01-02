@@ -709,10 +709,7 @@ expect {
 
 # PostgreSQL checks an ON DELETE RESTRICT key after the statement deletes
 # all of its rows, so a DELETE of a parent row and of the row of the same
-# table that references it succeeds. The differential fuzzer's KnownGap
-# TursopgChecksRestrictFirst avoids this: it declares no RESTRICT key that
-# references its own table.
-@compat-gap "syntax:foreign-key"
+# table that references it succeeds.
 test fk-self-reference-on-delete-restrict-allows-delete-of-parent-and-child {
     CREATE TABLE t (id bigint PRIMARY KEY, b bigint REFERENCES t (id) ON DELETE RESTRICT);
     INSERT INTO t VALUES (7, NULL), (8, 7);
@@ -721,10 +718,6 @@ test fk-self-reference-on-delete-restrict-allows-delete-of-parent-and-child {
 }
 expect {
     0
-}
-@sqlstate 23001
-expect @tursopg error {
-    update or delete on table "t" violates RESTRICT setting of foreign key constraint "t_b_fkey" on table "t"
 }
 
 test fk-self-reference-on-delete-restrict-blocks-delete-of-referenced-row {
@@ -740,8 +733,7 @@ expect error {}
 # the triggers of one row in the order in which the keys were created. The
 # RESTRICT key comes first here, but the CASCADE of the first row (6) deletes
 # the child row before the RESTRICT check of the second row (5), so
-# PostgreSQL succeeds. tursopg checks the RESTRICT key of each row before it
-# deletes the row, and deletes 5 first. The differential fuzzer's KnownGap
+# PostgreSQL succeeds. tursopg deletes 5 first. The differential fuzzer's KnownGap
 # TursopgChecksRestrictFirst avoids this: no RESTRICT key shares its child
 # table, parent table and event with a key that has an action.
 @compat-gap "syntax:foreign-key"
@@ -764,10 +756,7 @@ expect @tursopg error {
 # The same order with a SET DEFAULT key (seed 3889798853924867031): the
 # action of the first row writes a default that no parent row has, but
 # PostgreSQL checks that write at the end of its trigger queue, after the
-# RESTRICT check of the second row fails. tursopg runs the action of the
-# first row before it goes to the second row, and fails on the default. The
-# differential fuzzer's KnownGap TursopgChecksRestrictFirst avoids this.
-@compat-gap "syntax:foreign-key"
+# RESTRICT check of the second row fails.
 test fk-on-delete-restrict-before-a-set-default-key-of-an-earlier-row {
     CREATE TABLE p (id bigint PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, r bigint REFERENCES p (id) ON DELETE RESTRICT, d bigint DEFAULT 99 REFERENCES p (id) ON DELETE SET DEFAULT);
@@ -778,10 +767,6 @@ test fk-on-delete-restrict-before-a-set-default-key-of-an-earlier-row {
 @sqlstate 23001
 expect error {
     update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
-}
-@sqlstate 23503
-expect @tursopg error {
-    insert or update on table "c" violates foreign key constraint "c_d_fkey"
 }
 
 # PostgreSQL checks an ON DELETE NO ACTION key when its RI trigger runs,
@@ -809,11 +794,6 @@ expect @tursopg {
 
 # PostgreSQL updates all rows of the statement before it runs the actions,
 # so `p + 5` of the second row reads 1 and writes 6, which no row has.
-# tursopg runs the SET NULL action of the first row before it updates the
-# second row, so `p + 5` reads NULL. The differential fuzzer's KnownGap
-# TursopgRunsKeyActionsPerRow avoids this: it gives ON UPDATE NO ACTION to
-# every key to the table itself.
-@compat-gap "syntax:foreign-key"
 test fk-self-reference-on-update-set-null-runs-after-the-statement {
     CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES t ON UPDATE SET NULL);
     INSERT INTO t VALUES (1, NULL), (2, 1);
@@ -823,10 +803,6 @@ test fk-self-reference-on-update-set-null-runs-after-the-statement {
 @sqlstate 23503
 expect error {
     insert or update on table "t" violates foreign key constraint "t_p_fkey"
-}
-expect @tursopg {
-    11|
-    12|
 }
 
 # When one row breaks a unique constraint and a foreign key, PostgreSQL
@@ -856,10 +832,8 @@ expect error {
     duplicate key value violates unique constraint "c_u_key"
 }
 
-# PostgreSQL runs ON UPDATE CASCADE after the last write, so the subquery can
-# give `up` the old key 1, which then becomes 11. tursopg runs it after each
-# row, when no row has the key 1 any more, so it refuses the statement.
-@compat-gap "syntax:foreign-key"
+# ON UPDATE CASCADE runs after the last write, so the subquery can give `up`
+# the old key 1, which then becomes 11.
 test fk-update-set-a-self-reference-to-a-lookup-in-its-table {
     CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
     INSERT INTO t VALUES (1, NULL), (2, 1);
@@ -870,10 +844,7 @@ expect {
     11|
     12|11
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-conflict-set-a-self-reference-to-a-lookup-in-its-table {
     CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
     INSERT INTO t VALUES (1, NULL), (2, 1);
@@ -884,5 +855,174 @@ expect {
     11|
     12|11
 }
-@sqlstate 0A000
-expect @tursopg error {}
+
+# The actions run after the last row, so the statement deletes each row itself,
+# and RETURNING gives the key that the row had before.
+test fk-self-reference-on-delete-cascade-returns-every-row {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON DELETE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2);
+    DELETE FROM t RETURNING id, up;
+}
+expect {
+    1|
+    2|1
+    3|2
+}
+
+test fk-self-reference-on-delete-set-null-returns-the-old-key {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON DELETE SET NULL);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2);
+    DELETE FROM t WHERE id < 3 RETURNING id, up;
+    SELECT id, up FROM t;
+}
+expect {
+    1|
+    2|1
+    3|
+}
+
+test fk-self-reference-on-update-cascade-returns-the-old-key {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10 RETURNING id, up;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|
+    12|1
+    11|
+    12|11
+}
+
+# The CASCADE of row 1 deletes the child row before the RESTRICT check of row 2.
+test fk-on-delete-restrict-after-the-cascade-of-an-earlier-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (r int REFERENCES p (id) ON DELETE RESTRICT, k int REFERENCES p (id) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (2, 1);
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# Row 8 goes away with row 7, and that must not hide that o still has the key 7.
+test fk-self-reference-on-delete-restrict-keeps-the-violation-of-another-table {
+    CREATE TABLE t (id int PRIMARY KEY, b int REFERENCES t (id) ON DELETE RESTRICT);
+    CREATE TABLE o (t int REFERENCES t (id));
+    INSERT INTO t VALUES (7, NULL), (8, 7);
+    INSERT INTO o VALUES (7);
+    DELETE FROM t;
+}
+@sqlstate 23503
+expect error {}
+
+test fk-on-update-cascade-of-several-rows-and-types {
+    CREATE TABLE p (f float8, n numeric, s text, j bytea, PRIMARY KEY (f, n, s, j));
+    CREATE TABLE c (f float8, n numeric, s text, j bytea, FOREIGN KEY (f, n, s, j) REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 2.50, 'é', '\x00ff'), (2, 3, '', '');
+    INSERT INTO c SELECT * FROM p;
+    UPDATE p SET f = f + 2, n = n * 1.10, s = s || 'x', j = j || '\x01';
+    SELECT f, n, s, j FROM c ORDER BY f;
+}
+expect {
+    3|2.7500|éx|\x00ff01
+    4|3.30|x|\x01
+}
+
+# PostgreSQL checks row 1 before the action of row 2, when no row has the key 2.
+test fk-self-reference-set-to-a-key-that-a-later-row-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, NULL);
+    UPDATE t SET id = id + 10, up = 2;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_up_fkey"
+}
+
+test fk-self-reference-set-to-a-key-that-an-earlier-row-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, NULL);
+    UPDATE t SET id = id + 10, up = 1;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|11
+    12|11
+}
+
+# The action of row 1 changes `u` in row 1, so PostgreSQL checks the new version
+# of the row after all actions, when `v` is 12.
+test fk-self-reference-check-of-a-row-that-its-own-action-changes {
+    CREATE TABLE t (id int PRIMARY KEY, u int REFERENCES t (id) ON UPDATE CASCADE, v int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL, NULL), (2, NULL, NULL);
+    UPDATE t SET id = id + 10, u = 1, v = 2;
+    SELECT id, u, v FROM t ORDER BY id;
+}
+expect {
+    11|11|12
+    12|11|12
+}
+
+test fk-self-reference-of-an-inserted-row-to-a-key-that-a-later-conflict-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL);
+    INSERT INTO t VALUES (5, 1), (1, NULL) ON CONFLICT (id) DO UPDATE SET id = t.id + 10;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_up_fkey"
+}
+
+test fk-self-reference-of-an-inserted-row-to-a-key-that-an-earlier-conflict-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL);
+    INSERT INTO t VALUES (1, NULL), (5, 1) ON CONFLICT (id) DO UPDATE SET id = t.id + 10;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    5|11
+    11|
+}
+
+# The CASCADE of row 1 changes `up` after the statement read it.
+test fk-self-reference-set-from-its-old-value {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10, up = CASE WHEN up = 1 THEN 12 ELSE up END;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|
+    12|12
+}
+
+# The CASCADE of row 1 gives the child row the key 7 before the RESTRICT check of
+# row 2, which had no child row when the statement wrote it.
+test fk-on-update-restrict-after-a-cascade-gives-a-child-row-the-old-key {
+    CREATE TABLE p (x int UNIQUE, y int UNIQUE);
+    CREATE TABLE c (a int, FOREIGN KEY (a) REFERENCES p (x) ON UPDATE CASCADE, FOREIGN KEY (a) REFERENCES p (y) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (5, 5), (6, 7), (8, 9);
+    INSERT INTO c VALUES (5);
+    UPDATE p SET x = CASE x WHEN 5 THEN 7 ELSE x END, y = CASE y WHEN 7 THEN 8 WHEN 9 THEN 7 ELSE y END;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_a_fkey1" on table "c"
+}
+
+test fk-on-update-restrict-of-a-row-without-a-child-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (p int REFERENCES p (id) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1), (2), (3);
+    INSERT INTO c VALUES (2);
+    UPDATE p SET id = id + 10 WHERE id <> 2;
+    SELECT id FROM p ORDER BY id;
+}
+expect {
+    2
+    11
+    13
+}

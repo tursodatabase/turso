@@ -657,11 +657,9 @@ fn generate_update_of_one_of<C: Capabilities>(
         // Generate optional WHERE clause
         let where_clause =
             if let (Some(fc), Some(from_table)) = (&from_clause, &from_table_for_scope) {
-                // PostgreSQL hides the name of an aliased target table.
-                let target_qualifier = match (generator.policy().dialect, &target_alias) {
-                    (Dialect::Postgres, Some(alias)) => alias.clone(),
-                    (Dialect::Sqlite | Dialect::Postgres, _) => table.name.clone(),
-                };
+                // An alias hides the name of the target table, in SQLite
+                // and in PostgreSQL.
+                let target_qualifier = target_alias.clone().unwrap_or_else(|| table.name.clone());
                 generate_update_from_where_clause(
                     generator,
                     ctx,
@@ -3206,6 +3204,51 @@ mod tests {
             }
         }
         assert!(found_from, "Should generate UPDATE with FROM");
+    }
+
+    #[test]
+    fn an_update_names_its_aliased_target_by_the_alias() {
+        // `UPDATE users AS t1 ... WHERE users.id = posts.user_id` is not
+        // valid: the alias hides the name of the table.
+        let policy = Policy::default().with_update_config(crate::policy::UpdateConfig {
+            from_probability: 1.0,
+            target_alias_probability: 1.0,
+            where_probability: 0.0,
+            ..Default::default()
+        });
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "users",
+                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+            ))
+            .table(Table::new(
+                "posts",
+                vec![ColumnDef::new("user_id", DataType::Integer)],
+            ))
+            .build();
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+
+        let mut with_alias = 0;
+        for seed in 0..50 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Ok(Stmt::Update(update)) = generate_update(&generator, &mut ctx) else {
+                continue;
+            };
+            let (Some(alias), Some(condition)) = (&update.alias, &update.where_clause) else {
+                continue;
+            };
+            with_alias += 1;
+            let condition = condition.to_string();
+            assert!(
+                condition.contains(&format!("{alias}.")),
+                "seed {seed}: {update}"
+            );
+            assert!(
+                !condition.contains(&format!("{}.", update.table)),
+                "seed {seed}: {update}"
+            );
+        }
+        assert!(with_alias > 10, "{with_alias}");
     }
 
     #[test]

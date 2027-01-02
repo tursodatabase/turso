@@ -154,7 +154,7 @@ use crate::ast::{
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
 use crate::dialect::{
-    ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder,
+    ConstraintIndexName, ForeignKeyColumnsCheck, ForeignKeyComparison, ForeignKeyOrder,
 };
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
@@ -5777,7 +5777,7 @@ impl BTreeTable {
             root_page,
             supports_namespaces,
             rules,
-            ForeignKeyColumnCountCheck::WhenParsed,
+            ForeignKeyColumnsCheck::WhenParsed,
             constraint_index_name,
             typing,
         )
@@ -5912,7 +5912,7 @@ impl BTreeTable {
                 supports_namespaces,
                 rules,
                 // ALTER TABLE does not check the referenced table and columns.
-                ForeignKeyColumnCountCheck::WhenParsed,
+                ForeignKeyColumnsCheck::WhenParsed,
             )?;
             new_foreign_keys.push(Arc::new(fk));
         }
@@ -6417,7 +6417,7 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
-/// `fk_column_count_check` says when a foreign key whose column lists differ
+/// `fk_columns_check` says when a foreign key whose column lists differ
 /// in length is refused. `constraint_index_name` says how the indexes of the
 /// PRIMARY KEY and UNIQUE constraints of the table are named.
 #[expect(clippy::too_many_arguments)]
@@ -6427,7 +6427,7 @@ pub fn create_table(
     root_page: i64,
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
-    fk_column_count_check: ForeignKeyColumnCountCheck,
+    fk_columns_check: ForeignKeyColumnsCheck,
     constraint_index_name: ConstraintIndexName,
     typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
@@ -6518,7 +6518,7 @@ pub fn create_table(
                         foreign_keys.len(),
                         supports_namespaces,
                         rules,
-                        fk_column_count_check,
+                        fk_columns_check,
                     )?;
                     foreign_keys.try_push(Arc::new(fk))?;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
@@ -6696,7 +6696,7 @@ pub fn create_table(
                                 foreign_keys.len(),
                                 supports_namespaces,
                                 rules,
-                                fk_column_count_check,
+                                fk_columns_check,
                             )?;
                             foreign_keys.try_push(Arc::new(fk))?;
                         }
@@ -7088,7 +7088,7 @@ impl ForeignKey {
         decl_order: usize,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
-        column_count_check: ForeignKeyColumnCountCheck,
+        columns_check: ForeignKeyColumnsCheck,
     ) -> Result<Self> {
         let ast::ColumnConstraint::ForeignKey {
             clause,
@@ -7097,8 +7097,7 @@ impl ForeignKey {
         else {
             unreachable!("from_column_constraint called with a constraint that is not REFERENCES");
         };
-        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed && clause.columns.len() > 1
-        {
+        if columns_check == ForeignKeyColumnsCheck::WhenParsed && clause.columns.len() > 1 {
             crate::bail_parse_error!(
                 "foreign key on {} should reference only one column of table {}",
                 child_column,
@@ -7126,7 +7125,7 @@ impl ForeignKey {
         decl_order: usize,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
-        column_count_check: ForeignKeyColumnCountCheck,
+        columns_check: ForeignKeyColumnsCheck,
     ) -> Result<Self> {
         let ast::TableConstraint::ForeignKey {
             columns,
@@ -7138,7 +7137,7 @@ impl ForeignKey {
         };
         // A REFERENCES clause without columns refers to the primary key of the
         // parent table. This function does not know the columns of that key.
-        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed
+        if columns_check == ForeignKeyColumnsCheck::WhenParsed
             && !clause.columns.is_empty()
             && columns.len() != clause.columns.len()
         {
@@ -7794,15 +7793,6 @@ impl Column {
     #[inline]
     pub fn explicit_notnull(&self) -> bool {
         self.explicit_notnull
-    }
-
-    /// Returns an error if this column is a generated column.
-    /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
-    pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
-        if !matches!(self.generated_type(), GeneratedType::NotGenerated) {
-            bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
-        }
-        Ok(())
     }
 
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.
