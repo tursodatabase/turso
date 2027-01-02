@@ -71,7 +71,7 @@ impl TargetBeforeStatement {
         );
         target.btree().is_some().then(|| Self {
             namespace: target.namespace,
-            name: target.table.legacy_name(),
+            name: target.table.name().to_string(),
             copy: None,
             readers: vec![],
         })
@@ -236,7 +236,7 @@ fn copy_of(
         QueryDestination::placeholder_for_subquery(),
     );
     let copy = JoinedTable::new_subquery_from_plan(
-        table.table.legacy_name(),
+        table.table.name().to_string(),
         Plan::Select(Box::new(plan)),
         None,
         source_id,
