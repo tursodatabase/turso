@@ -222,11 +222,15 @@ pub struct WriteFacts {
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
 
-    /// Whether `WITH c AS (..) VALUES (..)` is a query when it is the source of an INSERT.
-    /// Example: `INSERT INTO t WITH c AS (SELECT 1) VALUES ('9')`.
-    /// - PostgreSQL: yes. `'9'` is text, so an integer column refuses it. DEFAULT is an error.
-    /// - SQLite: no, it is a VALUES list. With one row, SQLite ignores the WITH clause.
-    pub insert_values_with_ctes_is_query: bool,
+    /// An INSERT gives each value in VALUES the type of its column. Example: in
+    /// `INSERT INTO t (int_col) VALUES ('9')`, `'9'` becomes the integer 9.
+    ///
+    /// This field says whether VALUES with its own WITH clause is different: its values get their
+    /// types first, as in a SELECT, and only then does the INSERT see them. Example:
+    /// `INSERT INTO t (int_col) WITH c AS (SELECT 1) VALUES ('9')`.
+    /// - PostgreSQL: yes. `'9'` is already text, so this is an error. DEFAULT is an error too.
+    /// - SQLite: no. `'9'` becomes the integer 9.
+    pub insert_types_values_with_ctes_first: bool,
 
     /// Whether an UPDATE or an ON CONFLICT DO UPDATE can set a generated column to DEFAULT,
     /// such as `UPDATE t SET g = DEFAULT`. PostgreSQL takes it and computes the column as for
@@ -350,7 +354,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
-        insert_values_with_ctes_is_query: false,
+        insert_types_values_with_ctes_first: false,
         update_sets_generated_columns_to_default: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
