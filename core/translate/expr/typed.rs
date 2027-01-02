@@ -1233,7 +1233,6 @@ pub(super) fn emit_in_subquery_scan(
     let [next_row, decided, done] = std::array::from_fn(|_| program.allocate_label());
     let [row_order, row_is_null] = std::array::from_fn(|_| program.allocate_label());
     let ast::SubqueryRowTest { columns, all_rows } = row_test;
-    let any_column = columns == ast::SubqueryColumnTests::Any;
     let (row_is_true, row_is_false) = if all_rows {
         (next_row, decided)
     } else {
@@ -1286,21 +1285,25 @@ pub(super) fn emit_in_subquery_scan(
             test.input_collation,
             resolver,
         )?;
-        if let ast::SubqueryColumnTests::Order(_) = columns {
-            // As in a row comparison, a NULL result of the comparison function makes the test of
-            // the row NULL, and the first result that is not zero decides the row.
-            emit_call(program, call, args, row_result);
-            program.emit_insn(Insn::IsNull {
-                reg: row_result,
-                target_pc: row_is_null,
-            });
-            program.emit_insn(Insn::If {
-                reg: row_result,
-                target_pc: row_order,
-                jump_if_null: false,
-            });
-            continue;
-        }
+        let any_column = match columns {
+            ast::SubqueryColumnTests::All => false,
+            ast::SubqueryColumnTests::Any => true,
+            ast::SubqueryColumnTests::Order(_) => {
+                // As in a row comparison, a NULL result of the comparison function makes the
+                // test of the row NULL, and the first result that is not zero decides the row.
+                emit_call(program, call, args, row_result);
+                program.emit_insn(Insn::IsNull {
+                    reg: row_result,
+                    target_pc: row_is_null,
+                });
+                program.emit_insn(Insn::If {
+                    reg: row_result,
+                    target_pc: row_order,
+                    jump_if_null: false,
+                });
+                continue;
+            }
+        };
         let result = if column == 0 { row_result } else { test_result };
         emit_call(program, call, args, result);
         // One true column makes an OR true, and one false column makes an AND false.
@@ -1318,27 +1321,25 @@ pub(super) fn emit_in_subquery_scan(
             });
         }
     }
-    if let ast::SubqueryColumnTests::Order(strategy) = columns {
-        // `row_result` holds the result of the comparison function for the first pair that is not
-        // equal, or zero when all pairs are equal.
-        program.preassign_label_to_next_insn(row_order);
-        let (jump, when_jump) = row_order_jump(strategy, row_result);
-        let (on_jump, otherwise) = if when_jump {
-            (row_is_true, row_is_false)
-        } else {
-            (row_is_false, row_is_true)
-        };
-        program.emit_insn(jump(on_jump));
-        program.emit_insn(Insn::Goto {
-            target_pc: otherwise,
-        });
-    } else {
-        // No column decided the row: an OR is now false or NULL, and an AND is true or NULL.
-        program.emit_insn(if any_column {
-            jump_if_false(row_result)
-        } else {
-            jump_if_true(row_result)
-        });
+    match columns {
+        // No column decided the row: an AND is true or NULL, and an OR is false or NULL.
+        ast::SubqueryColumnTests::All => program.emit_insn(jump_if_true(row_result)),
+        ast::SubqueryColumnTests::Any => program.emit_insn(jump_if_false(row_result)),
+        ast::SubqueryColumnTests::Order(strategy) => {
+            // `row_result` holds the result of the comparison function for the first pair that
+            // is not equal, or zero when all pairs are equal.
+            program.preassign_label_to_next_insn(row_order);
+            let (jump, when_jump) = row_order_jump(strategy, row_result);
+            let (on_jump, otherwise) = if when_jump {
+                (row_is_true, row_is_false)
+            } else {
+                (row_is_false, row_is_true)
+            };
+            program.emit_insn(jump(on_jump));
+            program.emit_insn(Insn::Goto {
+                target_pc: otherwise,
+            });
+        }
     }
     // The test of this row is NULL.
     program.preassign_label_to_next_insn(row_is_null);
