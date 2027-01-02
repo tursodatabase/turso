@@ -2,12 +2,13 @@ use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
     default_column_name, function_value_name, result_column_name_from_subquery, whole_row_name,
-    Distinctness, InSeekSource, JoinOrder, JoinOrderMember, NamedWindowBound, NamedWindowDef,
-    Operation, OuterQueryReference, QueryDestination, Search, TableReferences, Window,
+    Distinctness, InSeekSource, JoinOrder, JoinOrderMember, JoinedTable, NamedWindowBound,
+    NamedWindowDef, Operation, OuterQueryReference, OutputColumnNames, QueryDestination, Search,
+    TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
-use crate::ast::{self, CompoundSelect, Expr};
+use crate::ast::{self, CompoundSelect, Expr, TableInternalId};
 use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
@@ -116,27 +117,39 @@ pub(super) fn compile_query(
     emit_select_plan(plan, resolver, program, connection)
 }
 
-/// Casts each value of an INSERT source to the type of its target column, with the typer.
-/// Example: `INSERT INTO t (i) SELECT 1.6` stores 2 in an int4 column.
+/// Converts each value of an INSERT source to the type of its target column.
+/// Example: `INSERT INTO t (int_col) SELECT 1.6` stores 2.
+///
+/// UNION and DISTINCT run before the conversion. Example: `SELECT 1.4 UNION SELECT 1.2` stores 1
+/// two times in an integer column. So such a source becomes a FROM subquery, and the values are
+/// converted outside it.
 pub(super) fn assign_insert_source(
-    plan: &mut Plan,
+    source: Plan,
     target_column: InsertTargetColumn<'_, '_>,
+    subquery_id: impl FnOnce() -> TableInternalId,
+    resolver: &Resolver,
     typing: &crate::translate::typing::StatementTypingState,
-) -> Result<()> {
-    let Plan::Select(select) = plan else {
-        // FIXME(pg-typer-hooks): PostgreSQL casts the source columns after the set operation, so
-        // `SELECT 1.4 UNION SELECT 1.2` inserts 1 twice into int4. Needs a subquery above it.
-        return Err(crate::dialect::typer::typer_gap_error(
-            "an INSERT whose source is a set operation",
-        ));
+) -> Result<Plan> {
+    let mut select = match source {
+        Plan::Select(select)
+            if !select
+                .bound_clauses
+                .as_ref()
+                .is_some_and(|clauses| clauses.is_distinct()) =>
+        {
+            select
+        }
+        mut source => {
+            assign_distinct_on_constants(&mut source, target_column, typing)?;
+            select_all_from(source, subquery_id(), resolver)?
+        }
     };
     let SelectPlan {
         values,
         result_columns,
         table_references,
-        bound_clauses,
         ..
-    } = &mut **select;
+    } = &mut *select;
     let assign = |value: &mut ast::Expr, position: usize| {
         typing.assign_insert_value(value, target_column(position), Some(&*table_references))
     };
@@ -146,22 +159,118 @@ pub(super) fn assign_insert_source(
                 assign(value, position)?;
             }
         }
-        return Ok(());
-    }
-    if bound_clauses
-        .as_ref()
-        .is_some_and(|clauses| clauses.is_distinct())
-    {
-        // FIXME(pg-typer-hooks): as above, a cast here runs before DISTINCT, not after it.
-        return Err(crate::dialect::typer::typer_gap_error(
-            "an INSERT whose source is a SELECT DISTINCT",
-        ));
+        return Ok(Plan::Select(select));
     }
     for (position, column) in result_columns.iter_mut().enumerate() {
         assign(&mut column.expr, position)?;
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
+    Ok(Plan::Select(select))
+}
+
+/// Converts the constants and parameters in the select list of a DISTINCT ON query to the types
+/// of their target columns. They can have no type yet, and a column of a FROM subquery needs one.
+/// Example: `INSERT INTO t (int_col) SELECT DISTINCT ON (x) '9' FROM s` stores the integer 9.
+fn assign_distinct_on_constants(
+    source: &mut Plan,
+    target_column: InsertTargetColumn<'_, '_>,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    let Plan::Select(select) = source else {
+        return Ok(());
+    };
+    if !select.bound_clauses.as_ref().is_some_and(|clauses| {
+        matches!(
+            clauses.distinctness,
+            Some(ast::SelectDistinctness::DistinctOn(_))
+        )
+    }) {
+        return Ok(());
+    }
+    for (position, column) in select.result_columns.iter_mut().enumerate() {
+        let is_constant = matches!(
+            &column.expr,
+            ast::Expr::Typed(typed)
+                if matches!(**typed, ast::Typed::Const { .. } | ast::Typed::Param { .. })
+        );
+        if is_constant {
+            let tables = Some(&select.table_references);
+            typing.assign_insert_value(&mut column.expr, target_column(position), tables)?;
+            column.value_type = Some(typing.value_type(&column.expr, tables));
+        }
+    }
     Ok(())
+}
+
+/// Returns `SELECT * FROM (source)`.
+fn select_all_from(
+    mut source: Plan,
+    subquery_id: TableInternalId,
+    resolver: &Resolver,
+) -> Result<Box<SelectPlan>> {
+    let result_columns = (0..source.select_result_columns().len())
+        .map(|column| ResultSetColumn {
+            expr: ast::Expr::Column {
+                database: None,
+                table: subquery_id,
+                column,
+                is_rowid_alias: false,
+            },
+            alias: None,
+            implicit_column_name: None,
+            written_name: None,
+            contains_aggregates: false,
+            value_type: None,
+            name_source: NameSource::Text,
+        })
+        .collect::<Vec<_>>();
+    super::compound_select::set_select_plan_destination(
+        &mut source,
+        &QueryDestination::placeholder_for_subquery(),
+    );
+    let subquery = JoinedTable::new_subquery_from_plan(
+        "(insert-source)".to_string(),
+        source,
+        None,
+        subquery_id,
+        None,
+        OutputColumnNames::AsWritten,
+        None,
+        false,
+        resolver,
+    )?;
+    let mut table_references = TableReferences::new(vec![subquery], vec![]);
+    for column in 0..result_columns.len() {
+        table_references.mark_column_used(subquery_id, column);
+    }
+    Ok(Box::new(SelectPlan {
+        join_order: smallvec::smallvec![JoinOrderMember {
+            table_id: subquery_id,
+            original_idx: 0,
+            is_outer: false,
+        }],
+        table_references,
+        result_columns,
+        where_clause: vec![],
+        group_by: None,
+        order_by: vec![],
+        aggregates: vec![],
+        limit: None,
+        offset: None,
+        contains_constant_false_condition: false,
+        query_destination: QueryDestination::Unset,
+        distinctness: Distinctness::NonDistinct,
+        values: vec![],
+        window: None,
+        constant_frame_offsets: vec![],
+        non_from_clause_subqueries: vec![],
+        input_cardinality_hint: None,
+        estimated_output_rows: None,
+        estimated_cost: None,
+        simple_aggregate: None,
+        codegen_error: None,
+        bound_clauses: None,
+    }))
 }
 
 /// Casts the one value of `plan`, a SELECT of one value without FROM, to the type of
@@ -323,6 +432,7 @@ pub(super) fn bind_select_arms(
     result_list_use: crate::dialect::ResultListUse,
 ) -> Result<Plan> {
     let is_insert_source = result_list_use == crate::dialect::ResultListUse::InsertSource;
+    let types_each_value = is_insert_source && insert_types_each_value(with.as_ref(), resolver);
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
@@ -349,7 +459,7 @@ pub(super) fn bind_select_arms(
             outer_query_refs,
             query_destination,
             connection,
-            is_insert_source,
+            types_each_value,
         )?;
         // A VALUES list already has its column types.
         if select.values.is_empty() {
@@ -405,6 +515,12 @@ pub(super) fn bind_select_arms(
         )?
     };
     Ok(plan)
+}
+
+/// Whether an INSERT gives each value of its VALUES list the type of its column.
+/// - `with`: the WITH clause of the VALUES list.
+pub(super) fn insert_types_each_value(with: Option<&ast::With>, resolver: &Resolver) -> bool {
+    with.is_none() || !resolver.facts().writes.insert_types_values_with_ctes_first
 }
 
 /// Binds the first arm of a compound SELECT. The arm can hold the nested FROM
@@ -589,7 +705,7 @@ fn bind_select_arm(
     outer_query_refs: &[OuterQueryReference],
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    insert_types_each_value: bool,
 ) -> Result<Box<SelectPlan>> {
     match select {
         ast::OneSelect::Select {
@@ -635,7 +751,7 @@ fn bind_select_arm(
             resolver,
             binder,
             connection,
-            is_insert_source,
+            insert_types_each_value,
         ),
     }
 }
@@ -1095,6 +1211,20 @@ fn bind_select_clauses(
                     resolver,
                     binder,
                     connection,
+                )?;
+            }
+        }
+
+        // DISTINCT compares the columns, so PostgreSQL makes a column without a type text here,
+        // before it binds LIMIT. So `INSERT INTO t (int_col) SELECT DISTINCT '9'` is an error.
+        if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
+            && !columns_never_evaluated
+        {
+            for column in &mut plan.result_columns {
+                resolver.typing.finish(
+                    &mut column.expr,
+                    crate::dialect::ExprClauseKind::SortOrGroup,
+                    Some(&plan.table_references),
                 )?;
             }
         }
@@ -1911,7 +2041,7 @@ fn bind_values(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    insert_types_each_value: bool,
 ) -> Result<Box<SelectPlan>> {
     if !order_by.is_empty() {
         crate::bail_parse_error!("ORDER BY clause is not allowed with VALUES clause");
@@ -1952,7 +2082,7 @@ fn bind_values(
 
     // A column's values get one common type. An INSERT converts each value to its target
     // column instead.
-    if !is_insert_source {
+    if !insert_types_each_value {
         resolver.typing.unify_values_columns(
             &mut values,
             &mut result_columns,

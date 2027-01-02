@@ -181,3 +181,145 @@ test default-for-fewer-than-the-listed-columns {
 expect error {
     INSERT has more target columns than expressions
 }
+
+# In WITH .. VALUES, the values get their types before the INSERT sees them. So '9' is text, which
+# an int column refuses, and DEFAULT is an error.
+setup default_and_text {
+    CREATE TABLE e (a int DEFAULT 42, b text);
+}
+
+@setup default_and_text
+test values-with-ctes-untyped-values-are-text {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES ('9');
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test values-with-ctes-null-is-text {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES (NULL);
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test values-with-ctes-default {
+    INSERT INTO e (a, b) WITH c AS (SELECT 1) VALUES (DEFAULT, 'x');
+}
+@sqlstate 42601
+expect error {
+    DEFAULT is not allowed in this context
+}
+
+@setup default_and_text
+test values-with-ctes-converts-typed-values {
+    INSERT INTO e WITH c AS (SELECT 5 AS x) VALUES (1.6, 'n');
+    INSERT INTO e WITH c AS (SELECT 5 AS x) VALUES ((SELECT x FROM c), NULL);
+    WITH c AS (SELECT 1) INSERT INTO e VALUES ('10', 'outer');
+    WITH c AS (SELECT 1) INSERT INTO e VALUES (DEFAULT, 'outer');
+    SELECT * FROM e ORDER BY a;
+}
+expect {
+    2|n
+    5|
+    10|outer
+    42|outer
+}
+
+# UNION, EXCEPT and DISTINCT run before the INSERT converts the values. So 1.4 and 1.2 are two
+# different rows, and the int column gets 1 two times.
+setup numbers {
+    CREATE TABLE s (x numeric, y text);
+    INSERT INTO s VALUES (1.4, 'p'), (1.2, 'q'), (1.2, 'q'), (7.6, NULL);
+}
+
+@setup default_and_text
+@setup numbers
+test query-source-converts-after-the-query {
+    INSERT INTO e (a) SELECT 1.4 UNION SELECT 1.2;
+    INSERT INTO e SELECT DISTINCT x, 'd' FROM s;
+    INSERT INTO e SELECT DISTINCT ON (x) x, 'on' FROM s ORDER BY x DESC LIMIT 2;
+    INSERT INTO e (b, a) SELECT y, x FROM s EXCEPT SELECT 'p', 1.4;
+    SELECT a, b, count(*) FROM e GROUP BY a, b ORDER BY a, b;
+}
+expect {
+    1|d|2
+    1|on|1
+    1|q|1
+    1||2
+    8|d|1
+    8|on|1
+    8||1
+}
+
+@setup default_and_text
+test union-source-untyped-literal-is-text {
+    INSERT INTO e (a) SELECT '9' UNION SELECT '8';
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test distinct-source-untyped-literal-is-text {
+    INSERT INTO e (a) SELECT DISTINCT '9';
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+@setup default_and_text
+test union-source-reads-the-table-of-the-insert {
+    INSERT INTO e VALUES (1, 'x'), (2, 'y');
+    INSERT INTO e (a) SELECT a FROM e UNION ALL SELECT a + 100 FROM e;
+    SELECT a FROM e ORDER BY a;
+}
+expect {
+    1
+    1
+    2
+    2
+    101
+    102
+}
+
+# DISTINCT ON (x) does not compare the select list, so '9' has no type until the INSERT makes it an
+# integer.
+@setup default_and_text
+@setup numbers
+test distinct-on-source-untyped-literal-takes-the-column-type {
+    INSERT INTO e SELECT DISTINCT ON (x) '9', y FROM s ORDER BY x, y;
+    INSERT INTO e SELECT DISTINCT ON (x) NULL, 'k' FROM s LIMIT 1;
+    SELECT * FROM e ORDER BY a, b;
+}
+expect {
+    9|p
+    9|q
+    9|
+    |k
+}
+
+@setup default_and_text
+@setup numbers
+test distinct-on-source-invalid-literal {
+    INSERT INTO e (a) SELECT DISTINCT ON (x) 'z' FROM s;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "z"
+}
+
+@setup default_and_text
+test distinct-source-null-is-text {
+    INSERT INTO e (a) SELECT DISTINCT NULL;
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}

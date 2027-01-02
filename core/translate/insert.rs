@@ -468,7 +468,7 @@ pub(super) fn bind_insert_statement(
         do_updates.push(Some(do_update));
     }
 
-    let mut source = bind_insert_source(
+    let source = bind_insert_source(
         body,
         inserting_multiple_rows,
         binder,
@@ -507,19 +507,26 @@ pub(super) fn bind_insert_statement(
         },
         &roles::ColumnsRead::default(),
     );
-    if let InsertSource::Query(query) = &mut source {
+    let source = match source {
         // The typer converts each value to its column's type, for any table.
-        resolver
-            .typing
-            .assign_insert_source(&mut query.plan, &|position| {
-                // The row computes a generated column. The source has a NULL there, which a
-                // domain can refuse.
-                targets
-                    .get(position)
-                    .and_then(|target| target.column(&table))
-                    .filter(|column| !column.is_generated())
-            })?;
-    }
+        InsertSource::Query(query) => {
+            let plan = resolver.typing.assign_insert_source(
+                query.plan,
+                &|position| {
+                    // The INSERT computes a generated column. The source has a NULL there, so do
+                    // not convert it: a domain can refuse NULL.
+                    targets
+                        .get(position)
+                        .and_then(|target| target.column(&table))
+                        .filter(|column| !column.is_generated())
+                },
+                || binder.table_reference_counter.next(),
+                resolver,
+            )?;
+            InsertSource::Query(Box::new(BoundQuery { plan }))
+        }
+        InsertSource::SingleRow => InsertSource::SingleRow,
+    };
     let columns = InsertColumns::bind(&table, targets, rowid, resolver)?;
     let upserts = if upsert_actions.is_empty() {
         turso_assert!(
@@ -2523,7 +2530,7 @@ fn bind_insert_values(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            if select.body.compounds.is_empty() {
+            if is_values_list_of_insert(select, resolver) {
                 // DEFAULT is a value only in a VALUES list that is the source
                 // itself. In a compound SELECT it stays, and binding refuses it.
                 if let OneSelect::Values(values_expr) = &mut select.body.select {
@@ -2647,6 +2654,17 @@ fn bind_insert_source(
             true,
         )?))),
     }
+}
+
+/// Whether the source is the VALUES list of the INSERT itself. Only there can a value be DEFAULT.
+///
+/// INSERT INTO t VALUES (DEFAULT);                          -- true
+/// INSERT INTO t VALUES (1) UNION VALUES (2);               -- false
+/// INSERT INTO t WITH c AS (SELECT 1) VALUES (1);           -- false in PostgreSQL, true in SQLite
+fn is_values_list_of_insert(source: &ast::Select, resolver: &Resolver) -> bool {
+    source.body.compounds.is_empty()
+        && matches!(source.body.select, OneSelect::Values(_))
+        && super::select::insert_types_each_value(source.with.as_ref(), resolver)
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values
