@@ -2944,7 +2944,7 @@ impl BTreeCursor {
             return Ok(false);
         }
         let page = self.stack.top_ref();
-        let contents = page.get_contents();
+        let contents = unsafe { page.get_contents_unchecked() };
         let mut header = contents.btree_free_space_fields();
         // The cursor of an empty table can be before the first cell.
         let cell_idx = self.stack.current_cell_index().max(0) as usize;
@@ -3170,7 +3170,7 @@ impl BTreeCursor {
                     ));
 
                     {
-                        let contents = page.get_contents();
+                        let contents = unsafe { page.get_contents_unchecked() };
                         tracing::debug!(name: "overflow", cell_count = contents.cell_count());
 
                         insert_into_cell(
@@ -3524,7 +3524,7 @@ impl BTreeCursor {
 
         let usable_space = self.usable_space();
         let old_rightmost_leaf = self.stack.top_ref();
-        let old_rightmost_leaf_contents = old_rightmost_leaf.get_contents();
+        let old_rightmost_leaf_contents = unsafe { old_rightmost_leaf.get_contents_unchecked() };
         turso_assert!(
             old_rightmost_leaf_contents.overflow_cells.len() == 1,
             "expected 1 overflow cell",
@@ -3536,7 +3536,7 @@ impl BTreeCursor {
             .get_page_at_level(self.stack.current() - 1)
             .expect("parent page should be on the stack");
         self.pager.add_dirty(parent)?;
-        let parent_contents = parent.get_contents();
+        let parent_contents = unsafe { parent.get_contents_unchecked() };
         let rightmost_pointer = parent_contents
             .rightmost_pointer()?
             .expect("parent should have a rightmost pointer");
@@ -3557,7 +3557,7 @@ impl BTreeCursor {
             "overflow cell must be the last cell in the leaf"
         );
 
-        let new_rightmost_leaf_contents = new_rightmost_leaf.get_contents();
+        let new_rightmost_leaf_contents = unsafe { new_rightmost_leaf.get_contents_unchecked() };
         insert_into_cell(
             new_rightmost_leaf_contents,
             &overflow_cell.payload.as_ref(),
@@ -3892,7 +3892,7 @@ impl BTreeCursor {
                     }
                     // Start balancing.
                     let parent_page = PinGuard::new(self.stack.top_ref().clone());
-                    let parent_contents = parent_page.get_contents();
+                    let parent_contents = unsafe { parent_page.get_contents_unchecked() };
 
                     // Pre-compute parent page parameters for faster cell region lookups.
                     // Note: cell_count cannot be pre-computed as it changes during the loop via drop_cell.
@@ -4053,7 +4053,7 @@ impl BTreeCursor {
                         .enumerate()
                     {
                         let old_page = old_page.as_ref().unwrap();
-                        let old_page_contents = old_page.get_contents();
+                        let old_page_contents = unsafe { old_page.get_contents_unchecked() };
                         debug_validate_cells!(&old_page_contents, usable_space);
                         // This checks the header and the freeblocks, so `collect_cells` can use them.
                         compute_free_space(old_page_contents, usable_space)?;
@@ -4491,7 +4491,7 @@ impl BTreeCursor {
                         .page_type()?;
                     let parent_is_root = !self.stack.has_parent();
                     let parent_page = PinGuard::new(self.stack.top_ref().clone());
-                    let parent_contents = parent_page.get_contents();
+                    let parent_contents = unsafe { parent_page.get_contents_unchecked() };
                     let mut sibling_count_new = *sibling_count_new;
                     let is_table_leaf = matches!(page_type, PageType::TableLeaf);
                     // Reassign page numbers in increasing order
@@ -4812,7 +4812,7 @@ impl BTreeCursor {
                             };
                             let page = pages_to_balance_new[page_idx].as_ref().unwrap();
                             tracing::debug!("pre_edit_page(page={})", page.get().id());
-                            let page_contents = page.get_contents();
+                            let page_contents = unsafe { page.get_contents_unchecked() };
                             if *is_corrupt {
                                 edit_page(
                                     page_contents,
@@ -5444,7 +5444,7 @@ impl BTreeCursor {
         let _ = self.move_to_right_state.1.take();
 
         let root = self.stack.top();
-        let root_contents = root.get_contents();
+        let root_contents = unsafe { root.get_contents_unchecked() };
         let child = return_if_io!(self.pager.do_allocate_page(
             root_contents.page_type()?,
             0,
@@ -5470,7 +5470,7 @@ impl BTreeCursor {
         );
 
         let root_buf = root_contents.as_ptr();
-        let child_contents = child.get_contents();
+        let child_contents = unsafe { child.get_contents_unchecked() };
         let child_buf = child_contents.as_ptr();
         let (root_pointer_start, root_pointer_len) =
             root_contents.cell_pointer_array_offset_and_size();
@@ -6439,7 +6439,7 @@ impl BTreeCursor {
                     }
                     let old_first_overflow_page = *old_first_overflow_page;
                     return_if_io!(self.clear_overflow_pages(old_first_overflow_page));
-                    let contents = page.get_contents();
+                    let contents = unsafe { page.get_contents_unchecked() };
 
                     // if it all fits in local space and old_local_size is enough, do an in-place overwrite
                     if new_payload.len() == *old_local_size {
@@ -6818,7 +6818,7 @@ impl BTreeCursor {
         }
 
         for page in self.stack.stack.iter().flatten() {
-            page.get().clear_overflow_cells();
+            unsafe { page.get_unchecked().clear_overflow_cells() };
         }
 
         // Insert/overwrite can stage overflow cells before balance_info is populated.
@@ -6827,7 +6827,7 @@ impl BTreeCursor {
         match &self.state {
             CursorState::Write(WriteState::Insert { page, .. })
             | CursorState::Write(WriteState::Overwrite { page, .. }) => {
-                page.get().clear_overflow_cells();
+                unsafe { page.get_unchecked().clear_overflow_cells() };
             }
             CursorState::Write(WriteState::Start)
             | CursorState::Write(WriteState::Balancing)
@@ -6842,7 +6842,7 @@ impl BTreeCursor {
         };
         if let Some(balance_info) = &balance_state.balance_info {
             for page in balance_info.pages_to_balance.iter().flatten() {
-                page.get().clear_overflow_cells();
+                unsafe { page.get_unchecked().clear_overflow_cells() };
             }
         }
 
@@ -6856,7 +6856,7 @@ impl BTreeCursor {
             }
             | BalanceSubState::NonRootDoBalancingFinish { context } => {
                 for page in context.pages_to_balance_new.iter().flatten() {
-                    page.get().clear_overflow_cells();
+                    unsafe { page.get_unchecked().clear_overflow_cells() };
                 }
             }
             BalanceSubState::Start
@@ -7254,7 +7254,7 @@ impl CursorTrait for BTreeCursor {
                 DeleteState::DeterminePostBalancingSeekKey => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    let contents = page.get_contents();
+                    let contents = unsafe { page.get_contents_unchecked() };
                     let (cell_start, cell_len, first_overflow_page) =
                         contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
                     let is_root = !self.stack.has_parent();
@@ -7349,7 +7349,7 @@ impl CursorTrait for BTreeCursor {
                     };
 
                     let page = self.stack.top_ref();
-                    let contents = page.get_contents();
+                    let contents = unsafe { page.get_contents_unchecked() };
 
                     if !contents.is_leaf() {
                         self.state = CursorState::Delete(DeleteState::InteriorNodeReplacement {
@@ -7467,7 +7467,7 @@ impl CursorTrait for BTreeCursor {
 
                     // Step 2: Replace the cell in the parent (interior) page.
                     {
-                        let parent_contents = page.get_contents();
+                        let parent_contents = unsafe { page.get_contents_unchecked() };
                         let parent_page_id = page.get().id();
                         let left_child_page = u32::from_be_bytes(
                             cell_payload[..4].try_into().expect("invalid cell payload"),
@@ -7486,7 +7486,7 @@ impl CursorTrait for BTreeCursor {
 
                     // Step 3: Delete the predecessor cell from the leaf page.
                     {
-                        let leaf_contents = leaf_page.get_contents();
+                        let leaf_contents = unsafe { leaf_page.get_contents_unchecked() };
                         drop_cell(leaf_contents, leaf_cell_idx, usable_space)?;
                     }
 
@@ -9430,9 +9430,11 @@ impl PageStack {
         }
     }
 
+    // Pre-existing unsound pattern: &self -> &mut (same class as get_contents_unchecked)
+    #[allow(clippy::mut_from_ref)]
     fn get_page_contents_at_level(&self, level: usize) -> Option<&mut PageContent> {
         self.get_page_at_level(level)
-            .map(|page| page.get_contents())
+            .map(|page| unsafe { page.get_contents_unchecked() })
     }
 
     /// Unpin and remove every page currently held in the stack.
@@ -11713,7 +11715,7 @@ mod tests {
         let page = Arc::new(Page::new(id as i64));
 
         {
-            let inner = page.get();
+            let inner = unsafe { page.get_unchecked() };
             inner.set_buffer(Arc::new(Buffer::new_temporary(4096)));
         }
         page.set_loaded();
@@ -11907,7 +11909,13 @@ mod tests {
             pager,
         )
         .unwrap();
-        insert_into_cell(page.get_contents(), &payload, pos, 4096).unwrap();
+        insert_into_cell(
+            unsafe { page.get_contents_unchecked() },
+            &payload,
+            pos,
+            4096,
+        )
+        .unwrap();
         payload
     }
 
@@ -11951,7 +11959,7 @@ mod tests {
         let regs = &[Register::Value(Value::from_i64(1))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
         let payload = add_record(1, 0, page.clone(), record, &pager);
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         assert_eq!(page_contents.cell_count(), 1);
         let free = compute_free_space(page_contents, 4096).unwrap();
         assert_eq!(free, 4096 - payload.len() - 2 - header_size);
@@ -11969,7 +11977,7 @@ mod tests {
     #[should_panic(expected = "page still has overflow cells")]
     fn btree_init_page_rejects_page_with_overflow_cells() {
         let page = get_page(2);
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let payload = [1u8; 3000];
         insert_into_cell(page_contents, &payload, 0, 4096).unwrap();
         insert_into_cell(page_contents, &payload, 1, 4096).unwrap();
@@ -11984,7 +11992,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let header_size = 8;
 
         let mut total_size = 0;
@@ -13224,7 +13232,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let header_size = 8;
 
         let mut total_size = 0;
@@ -13272,7 +13280,7 @@ mod tests {
 
         for _ in 0..1000 {
             let page = get_page(2);
-            let page_contents = page.get_contents();
+            let page_contents = unsafe { page.get_contents_unchecked() };
             let mut rowid = 0;
             loop {
                 let blob_len = rng.random_range(1..300);
@@ -13946,7 +13954,7 @@ mod tests {
 
         // Configure the root page to point to the two leaf pages
         {
-            let contents = root_page.get_contents();
+            let contents = unsafe { root_page.get_contents_unchecked() };
 
             // Set rightmost pointer to page4
             contents.write_rightmost_ptr(page4.get().id() as u32);
@@ -13968,7 +13976,7 @@ mod tests {
 
         // Add a simple record to each leaf page
         for page in [&page3, &page4] {
-            let contents = page.get_contents();
+            let contents = unsafe { page.get_contents_unchecked() };
 
             // Simple record with just a rowid and payload
             let record_bytes = vec![
@@ -14325,7 +14333,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let header_size = 8;
 
         let mut total_size = 0;
@@ -14365,7 +14373,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let header_size = 8;
 
         let mut total_size = 0;
@@ -14411,7 +14419,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let header_size = 8;
 
         let mut total_size = 0;
@@ -14494,7 +14502,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let header_size = 8;
 
         let mut total_size = 0;
@@ -14582,7 +14590,7 @@ mod tests {
     fn insert_into_page_with_too_many_free_bytes_is_corrupt() {
         let page = get_page(2);
         btree_init_page(&page, PageType::IndexLeaf, 0, 4096);
-        let contents = page.get_contents();
+        let contents = unsafe { page.get_contents_unchecked() };
         insert_into_cell(contents, &[0x03, b'a', b'b', b'c'], 0, 4096).unwrap();
         contents.write_fragmented_bytes_count(5);
 
@@ -14605,7 +14613,7 @@ mod tests {
     fn test_tiny_cell_insert_must_not_overlap_cell_pointer_array() {
         let page = get_page(2);
         btree_init_page(&page, PageType::IndexLeaf, 0, 4096);
-        let contents = page.get_contents();
+        let contents = unsafe { page.get_contents_unchecked() };
         let usable_space = 4096;
 
         // Fill the page so exactly 5 free bytes remain: the empty index leaf
@@ -14646,7 +14654,7 @@ mod tests {
         for page_type in [PageType::TableLeaf, PageType::IndexLeaf] {
             let page = get_page(2);
             btree_init_page(&page, page_type, 0, 4096);
-            let contents = page.get_contents();
+            let contents = unsafe { page.get_contents_unchecked() };
             let usable_space = 4096;
 
             // 681 six-byte slots (a four-byte cell and its pointer) fill 4086 of the 4088 free
@@ -14709,7 +14717,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let usable_space = 4096;
 
         let regs = &[
@@ -14739,7 +14747,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let usable_space = 4096;
 
         let regs = &[
@@ -14771,7 +14779,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let usable_space = 4096;
 
         let regs = &[Register::Value(Value::from_i64(0))];
@@ -14796,7 +14804,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = unsafe { page.get_contents_unchecked() };
         let usable_space = 4096;
 
         let regs = &[Register::Value(Value::from_i64(0))];
@@ -14842,22 +14850,22 @@ mod tests {
         defragment(page.get_contents());
         defragment(page.get_contents());
         insert(0, page.clone());
-        drop(0, page.get_contents());
+        drop(0, unsafe { page.get_contents_unchecked() });
         insert(0, page.clone());
-        drop(0, page.get_contents());
+        drop(0, unsafe { page.get_contents_unchecked() });
         insert(0, page.clone());
         defragment(page.get_contents());
         defragment(page.get_contents());
-        drop(0, page.get_contents());
+        drop(0, unsafe { page.get_contents_unchecked() });
         defragment(page.get_contents());
         insert(0, page.clone());
-        drop(0, page.get_contents());
+        drop(0, unsafe { page.get_contents_unchecked() });
         insert(0, page.clone());
         insert(1, page.clone());
         insert(1, page.clone());
         insert(0, page.clone());
-        drop(3, page.get_contents());
-        drop(2, page.get_contents());
+        drop(3, unsafe { page.get_contents_unchecked() });
+        drop(2, unsafe { page.get_contents_unchecked() });
         compute_free_space(page.get_contents(), usable_space).unwrap();
     }
 
@@ -14904,8 +14912,8 @@ mod tests {
         insert(0, page.clone());
         defragment(page.get_contents());
         insert(0, page.clone());
-        drop(2, page.get_contents());
-        drop(0, page.get_contents());
+        drop(2, unsafe { page.get_contents_unchecked() });
+        drop(0, unsafe { page.get_contents_unchecked() });
         let free = compute_free_space(page.get_contents(), usable_space).unwrap();
         let total_size = payload.len() + 2;
         assert_eq!(
@@ -15095,7 +15103,7 @@ mod tests {
             &pager,
         )
         .unwrap();
-        insert_into_cell(page.get_contents(), &payload, 0, 4096).unwrap();
+        insert_into_cell(unsafe { page.get_contents_unchecked() }, &payload, 0, 4096).unwrap();
         let free = compute_free_space(page.get_contents(), usable_space).unwrap();
         let total_size = payload.len() + 2;
         assert_eq!(
@@ -15948,7 +15956,7 @@ mod tests {
             }
 
             // Create cell array with references to cells inserted
-            let contents = page.get_contents();
+            let contents = unsafe { page.get_contents_unchecked() };
             for cell_idx in 0..contents.cell_count() {
                 let buf = contents.as_ptr();
                 let (start, len) = contents
@@ -16018,7 +16026,7 @@ mod tests {
         let usable_space = pager.usable_space();
         let is_correct = |change: &dyn Fn(&mut PageContent)| {
             let page = page_with_three_cells(&pager);
-            change(page.get_contents());
+            change(unsafe { page.get_contents_unchecked() });
             let mut cells = crate::alloc::vec![];
             collect_cells(page.get_contents(), usable_space, &mut cells).unwrap()
         };
@@ -16172,7 +16180,7 @@ mod tests {
                         let cell_idx = rng.next_u64() % (contents.cell_count() as u64 + 1);
                         insert_cell(cell_idx, size as u16, page.clone(), pager.clone());
                         if rng.next_u64() % 4 == 0 {
-                            let contents = page.get_contents();
+                            let contents = unsafe { page.get_contents_unchecked() };
                             let cell_idx = rng.next_u64() as usize % contents.cell_count();
                             drop_cell(contents, cell_idx, usable_space).unwrap();
                         }
@@ -16201,7 +16209,7 @@ mod tests {
                 end += 1;
             }
             let expected: Vec<Vec<u8>> = cells[first..end].iter().map(|c| c.to_vec()).collect();
-            let contents = pages[1].get_contents();
+            let contents = unsafe { pages[1].get_contents_unchecked() };
             rebuild_page(contents, &cells[first..end], usable_space).unwrap();
 
             #[cfg(debug_assertions)]
@@ -16231,7 +16239,7 @@ mod tests {
         ))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
         let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        let contents = page.get_contents();
+        let contents = unsafe { page.get_contents_unchecked() };
         run_until_done(
             || {
                 fill_cell_payload(
@@ -17217,7 +17225,7 @@ mod tests {
         ) -> FillOutcome {
             let mut expected = Vec::new();
             let mut had_middle_insert = false;
-            let contents = page.get_contents();
+            let contents = unsafe { page.get_contents_unchecked() };
 
             for (i, size) in cell_sizes.iter().copied().enumerate() {
                 let cell = make_table_leaf_cell(i as u64, size);
@@ -17293,7 +17301,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = unsafe{page.get_contents_unchecked()};
                 let mut drops_executed = 0usize;
                 for op in drop_ops.iter().take(200) {
                     // Stop once the model is empty; there is nothing left to drop.
@@ -17338,7 +17346,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = unsafe{page.get_contents_unchecked()};
                 let mut drops_executed = 0usize;
                 // Phase 1: create holes and freeblocks by dropping cells in random positions.
                 for op in drop_ops.iter().take(16) {
@@ -17408,7 +17416,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = unsafe{page.get_contents_unchecked()};
                 let mut drops_executed = 0usize;
                 for op in drop_ops.iter().take(40) {
                     if outcome.expected.len() <= 1 {
@@ -17466,7 +17474,7 @@ mod tests {
 
                 // Clone logical state to second page so both start identical.
                 let page_full = get_page(3);
-                let full_contents = page_full.get_contents();
+                let full_contents = unsafe{page_full.get_contents_unchecked()};
                 for (i, cell) in outcome.expected.iter().enumerate() {
                     insert_into_cell(full_contents, cell, i, PAGE_SIZE).unwrap();
                 }
@@ -17474,7 +17482,7 @@ mod tests {
 
                 // Create a single hole => one freeblock, making fast-path eligibility likely.
                 let idx = drop_op as usize % outcome.expected.len();
-                let fast_contents = page_fast.get_contents();
+                let fast_contents = unsafe{page_fast.get_contents_unchecked()};
                 outcome.expected.remove(idx);
                 drop_cell(fast_contents, idx, PAGE_SIZE).unwrap();
                 drop_cell(full_contents, idx, PAGE_SIZE).unwrap();
@@ -17527,7 +17535,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = unsafe{page.get_contents_unchecked()};
                 while !outcome.expected.is_empty() {
                     // Repeatedly drop from the logical front so model and page stay aligned.
                     outcome.expected.remove(0);
@@ -17627,7 +17635,7 @@ mod tests {
             // Desired invariant: malformed freeblock metadata should return Corrupt errors.
             fn prop_defragment_returns_err_on_malformed_freeblock_chain(seed: u8) -> bool {
                 let page = get_page(2);
-                let contents = page.get_contents();
+                let contents = unsafe{page.get_contents_unchecked()};
 
                 // Ensure page is non-empty so defragmentation doesn't early-return.
                 let cell = make_table_leaf_cell(1, (seed as usize % 24) + 1);

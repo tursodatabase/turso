@@ -413,7 +413,7 @@ impl PageCache {
 
         if clean_page {
             page.clear_loaded();
-            let _ = page.get().take_buffer();
+            let _ = unsafe { page.get_unchecked().take_buffer() };
         }
 
         // Remove from map first
@@ -793,7 +793,7 @@ impl PageCache {
                 self.map.remove(&key);
                 // Clean the page
                 page.clear_loaded();
-                let _ = page.get().take_buffer();
+                let _ = unsafe { page.get_unchecked().take_buffer() };
 
                 // Remove from queue
                 unsafe {
@@ -845,7 +845,7 @@ impl PageCache {
         for &entry_ptr in self.map.values() {
             let entry = unsafe { &*entry_ptr };
             entry.page.clear_loaded();
-            let _ = entry.page.get().take_buffer();
+            let _ = unsafe { entry.page.get_unchecked().take_buffer() };
         }
 
         self.map.clear();
@@ -1310,7 +1310,7 @@ mod tests {
     fn page_with_content(page_id: usize) -> PageRef {
         let page = Arc::new(Page::new(page_id as i64));
         {
-            let inner = page.get();
+            let inner = unsafe { page.get_unchecked() };
             inner.set_buffer(Arc::new(crate::Buffer::new_temporary(4096)));
         }
         page.set_loaded();

@@ -606,7 +606,7 @@ pub(super) fn begin_read_page(
 pub(super) fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
     tracing::trace!("finish_read_page(page_idx = {page_idx})");
     {
-        let inner = page.get();
+        let inner = unsafe { page.get_unchecked() };
         inner.set_buffer(buffer);
         page.clear_locked();
         page.set_loaded();

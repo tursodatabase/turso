@@ -129,11 +129,7 @@ mod page_inner {
 
     pub struct PageInner {
         pub flags: AtomicUsize,
-        id: usize,
-        /// Where the b-tree page header starts: after the database header on
-        /// page 1, at the start of every other page. Kept next to the id so a
-        /// header read does not test the id every time.
-        header_offset: u8,
+        id: AtomicUsize,
         /// If >0, the page is pinned and not eligible for eviction from the page cache.
         /// The reason this is a counter is that multiple nested code paths may signal that
         /// a page must not be evicted from the page cache, so even if an inner code path
@@ -181,8 +177,7 @@ mod page_inner {
         pub(super) fn unloaded(id: usize) -> Self {
             Self {
                 flags: AtomicUsize::new(0),
-                id,
-                header_offset: Self::header_offset_of(id),
+                id: AtomicUsize::new(id),
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
                 buffer: None,
@@ -230,26 +225,35 @@ mod page_inner {
             unsafe { std::slice::from_raw_parts_mut(self.data_ptr.as_ptr(), self.data_len) }
         }
 
-        /// The position where page content starts. It's 100 for page 1 (database file header is 100 bytes),
-        /// 0 for all other pages.
+        /// The position where page content starts. It's 100 for page 1
+        /// (database file header is 100 bytes), 0 for all other pages.
+        /// Ruled out Ideas: Derived from `id` rather than stored cause keeping a separate
+        /// field requires an `id`/`header_offset` pair that is updated atomically
+        /// together, which is a correctness hazard under concurrent readers (a reader
+        /// can observe `id = new` with `header_offset = old`). More often than not the
+        /// page won't be page 1 and so the branch predictor won't have trouble predicting
+        /// that outcome and so a "header_offset" field as a cached value isn't necessary
+        /// and risk staleness for no reason, plus the compiler usually elides such branches with
+        /// branchless instructions.
         #[inline(always)]
         pub fn offset(&self) -> usize {
-            self.header_offset as usize
+            Self::header_offset_of(self.id())
         }
 
         #[inline]
         pub fn id(&self) -> usize {
-            self.id
+            self.id.load(Ordering::Relaxed)
         }
 
-        pub(in crate::storage) fn set_id(&mut self, id: usize) {
-            self.id = id;
-            self.header_offset = Self::header_offset_of(id);
+        pub(in crate::storage) fn set_id(&self, id: usize) {
+            self.id.store(id, Ordering::Relaxed);
         }
-
-        const fn header_offset_of(id: usize) -> u8 {
+        /// this has been inlined to make sure that it gets optimized by the compiler into
+        /// branchless operations when called from offset
+        #[inline]
+        const fn header_offset_of(id: usize) -> usize {
             if id == 1 {
-                DatabaseHeader::SIZE as u8
+                DatabaseHeader::SIZE
             } else {
                 0
             }
@@ -1077,8 +1081,12 @@ pub struct Page {
     pub inner: UnsafeCell<PageInner>,
 }
 
-// SAFETY: Page is thread-safe because we use atomic page flags to serialize
-// concurrent modifications.
+// SAFETY: Page is Sync conditional on callers upholding the exclusivity
+// contract documented on `get_unchecked` / `get_contents_unchecked`. The
+// atomic flags on `PageInner` are the intended serialization mechanism,
+// but those accessors do not consult them, exclusivity is a caller side
+// invariant, not enforced by this type.
+
 unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
 crate::assert::assert_send_sync!(Page);
@@ -1104,14 +1112,16 @@ impl Page {
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> &mut PageInner {
+    pub fn get_mut(&mut self) -> &mut PageInner {
         unsafe { &mut *self.inner.get() }
     }
 
-    /// Returns a mutable reference to PageInner for accessing page contents.
+    pub fn get(&self) -> &PageInner {
+        unsafe { &*self.inner.get() }
+    }
+
     /// Panics if the page buffer is not loaded.
-    pub fn get_contents(&self) -> &mut PageInner {
+    pub fn get_contents(&self) -> &PageInner {
         let inner = self.get();
         turso_debug_assert!(
             inner.buffer().is_some(),
@@ -1119,6 +1129,42 @@ impl Page {
             { "page_id": inner.id() }
         );
         inner
+    }
+
+    /// # Safety
+    ///
+    /// Satisfies all safety requirements of [`Self::get_unchecked`] (exclusive
+    /// access to `PageInner` for the returned lifetime with no concurrent
+    /// references or raw-pointer aliases), and additionally requires the page's
+    /// buffer to be loaded (`buffer().is_some()`), panics otherwise.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn get_contents_unchecked(&self) -> &mut PageInner {
+        let inner = unsafe { self.get_unchecked() };
+        turso_debug_assert!(
+            inner.buffer().is_some(),
+            "page buffer not loaded",
+            { "page_id": inner.id() }
+        );
+        inner
+    }
+
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to this page's `PageInner` for
+    /// the lifetime of the returned `&mut`: no other `&PageInner`,
+    /// `&mut PageInner`, or raw pointer to these bytes may be read or written
+    /// on any thread or task during that time.
+    ///
+    /// `Page` is shared via `Arc<Page>`, so the type system cannot enforce
+    /// this through a `&self` receiver. Satisfying it usually means holding a
+    /// lock or exclusive cache ownership that excludes every other reader and
+    /// writer of this page for the duration.
+    ///
+    /// Prefer [`get_mut`] when you have `&mut Page` — it provides this
+    /// guarantee structurally.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn get_unchecked(&self) -> &mut PageInner {
+        unsafe { &mut *self.inner.get() }
     }
 
     #[inline]
@@ -3355,7 +3401,7 @@ impl Pager {
 
         let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
         {
-            let inner = page.get();
+            let inner = unsafe { page.get_unchecked() };
             inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
         }
 
@@ -5991,7 +6037,7 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
-                    page.get().clear_overflow_cells();
+                    unsafe { page.get_unchecked().clear_overflow_cells() };
                     header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
@@ -6702,7 +6748,7 @@ pub(super) fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> 
 fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
-        let inner = page.get();
+        let inner = unsafe { page.get_unchecked() };
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
         page.clear_wal_tag();
@@ -6728,7 +6774,7 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
     let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
     {
-        let inner = page.get();
+        let inner = unsafe { page.get_unchecked() };
         inner.set_buffer(Arc::new(Buffer::new_temporary(
             default_header.page_size.get() as usize,
         )));
@@ -6776,36 +6822,36 @@ impl CreateBTreeFlags {
 }
 
 /*
-** The pointer map is a lookup table that identifies the parent page for
-** each child page in the database file.  The parent page is the page that
-** contains a pointer to the child.  Every page in the database contains
-** 0 or 1 parent pages. Each pointer map entry consists of a single byte 'type'
-** and a 4 byte parent page number.
-**
-** The PTRMAP_XXX identifiers below are the valid types.
-**
-** The purpose of the pointer map is to facilitate moving pages from one
-** position in the file to another as part of autovacuum.  When a page
-** is moved, the pointer in its parent must be updated to point to the
-** new location.  The pointer map is used to locate the parent page quickly.
-**
-** PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not
-**                  used in this case.
-**
-** PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number
-**                  is not used in this case.
-**
-** PTRMAP_OVERFLOW1: The database page is the first page in a list of
-**                   overflow pages. The page number identifies the page that
-**                   contains the cell with a pointer to this overflow page.
-**
-** PTRMAP_OVERFLOW2: The database page is the second or later page in a list of
-**                   overflow pages. The page-number identifies the previous
-**                   page in the overflow page list.
-**
-** PTRMAP_BTREE: The database page is a non-root btree page. The page number
-**               identifies the parent page in the btree.
-*/
+ ** The pointer map is a lookup table that identifies the parent page for
+ ** each child page in the database file.  The parent page is the page that
+ ** contains a pointer to the child.  Every page in the database contains
+ ** 0 or 1 parent pages. Each pointer map entry consists of a single byte 'type'
+ ** and a 4 byte parent page number.
+ **
+ ** The PTRMAP_XXX identifiers below are the valid types.
+ **
+ ** The purpose of the pointer map is to facilitate moving pages from one
+ ** position in the file to another as part of autovacuum.  When a page
+ ** is moved, the pointer in its parent must be updated to point to the
+ ** new location.  The pointer map is used to locate the parent page quickly.
+ **
+ ** PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not
+ **                  used in this case.
+ **
+ ** PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number
+ **                  is not used in this case.
+ **
+ ** PTRMAP_OVERFLOW1: The database page is the first page in a list of
+ **                   overflow pages. The page number identifies the page that
+ **                   contains the cell with a pointer to this overflow page.
+ **
+ ** PTRMAP_OVERFLOW2: The database page is the second or later page in a list of
+ **                   overflow pages. The page-number identifies the previous
+ **                   page in the overflow page list.
+ **
+ ** PTRMAP_BTREE: The database page is a non-root btree page. The page number
+ **               identifies the parent page in the btree.
+ */
 #[cfg(feature = "autovacuum")]
 pub(crate) mod ptrmap {
     #[allow(unused_imports)]
@@ -7093,7 +7139,7 @@ mod tests {
 
     #[test]
     fn page_id_changes_keep_header_access_at_the_correct_offset() {
-        let mut page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
+        let page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
         for id in [1, 2, 1, 0, usize::MAX] {
             page.set_id(id);
             assert_eq!(page.id(), id);
