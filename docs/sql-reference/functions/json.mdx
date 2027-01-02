@@ -14,6 +14,8 @@ SQL REAL arguments are converted to JSON numbers with up to 15 significant decim
 
 A BLOB argument is read as JSONB when its first header gives the size of the whole BLOB. Other BLOB arguments are read as JSON text. Like SQLite, `->`, `->>`, `json_extract`, `jsonb_extract`, `json_type` and `json_array_length` with a path, and `json_each` and `json_tree` with a root path, read only the part of a JSONB argument that the path selects. Thus a malformed value outside the path does not cause an error.
 
+Like SQLite, the functions also read the JSON5 literals `NaN`, which becomes `null`, and `Infinity`, which becomes `9e999`. The names `QNaN`, `SNaN` and `inf` are accepted too. The names can be in any case, and `Infinity` and `inf` can have a sign. With one argument, `json_valid` returns 0 for text that contains them.
+
 ## JSON Path Syntax
 
 Many JSON functions accept a **path** argument that identifies a specific element within a JSON document.

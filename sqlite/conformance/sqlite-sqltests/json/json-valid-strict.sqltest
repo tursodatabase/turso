@@ -256,6 +256,93 @@ expect {
     2|1|4|1|2
 }
 
+# A letter or digit directly after a literal makes the literal malformed,
+# and the error is at its first character. After any other character, the
+# literal is complete and the error is at that character.
+test json_error_position_reports_literal_with_letter_or_digit_after_it {
+    SELECT json_error_position('true0'), json_error_position('[true0]'),
+           json_error_position('[nullx]'), json_error_position('[1,falsea]'),
+           json_error_position('{"a":NaN0}'), json_error_position('[Infinityx]'),
+           json_error_position('{"a" nullx}'), json_error_position('[true_]'),
+           json_error_position('[nullé]'), json_error_position('[true/**/]');
+}
+expect {
+    1|2|2|4|6|2|6|6|6|0
+}
+
+# Infinity with a sign does not have this rule: the letter after it is
+# reported as the next token.
+test json_error_position_reports_letter_after_signed_infinity {
+    SELECT json_error_position('[-Infinityx]'), json_error_position('[+infinity0]');
+}
+expect {
+    11|11
+}
+
+# Infinity cannot follow the digit 0. A sign with no number or Infinity after
+# it is reported at the sign.
+test json_infinity_after_zero_is_malformed {
+    SELECT json_valid('0Infinity', 2), json_valid('[-0Infinity]', 2),
+           json_error_position('[0Infinity]'), json_error_position('[-i]');
+}
+expect {
+    0|0|3|2
+}
+
+# A digit after a leading zero is reported at the second character of the
+# number: the digit, or the zero when the number has a sign.
+test json_error_position_reports_leading_zero {
+    SELECT json_error_position('[05]'), json_error_position('[-05]'),
+           json_error_position('+012'), json_error_position('{"a":-00.5}');
+}
+expect {
+    3|3|2|7
+}
+
+# Text after a complete value is reported at the start of the input and not
+# at the text.
+test json_error_position_reports_text_after_value_at_start {
+    SELECT json_error_position('true_'), json_error_position('true 0'),
+           json_error_position('[1] x'), json_error_position(' [1]]'),
+           json_error_position('1 /* c */ 2'), json_error_position(CAST('{"a":1} x' AS BLOB));
+}
+expect {
+    1|1|1|1|1|1
+}
+
+# A block comment with no end is not a comment: the JSON is malformed, and the
+# error is at the start of the comment. The * of the start cannot also be the
+# * of the end.
+test json_block_comment_without_end_is_malformed {
+    SELECT json_valid('[1/*]', 2), json_valid('1/*', 2), json_valid('[1]/*x', 2),
+           json_error_position('[1/*]'), json_error_position('1/*'),
+           json_error_position('/*'), json_error_position('[1]/*x'),
+           json_error_position('{"a":1/*}'), json_error_position('[/*/1]'),
+           json_error_position('[1,/* c *]'), json_error_position('[1/**/,/***/2/*/*/]');
+}
+expect {
+    0|0|0|3|1|1|1|7|2|4|0
+}
+
+# After a key or a value, SQLite skips only spaces, tabs and line ends before
+# it sets the error position. A comment or other JSON5 whitespace comes after
+# that position. A malformed value after a key keeps its own position.
+test json_error_position_reports_start_of_comment_after_key_or_value {
+    SELECT json_error_position('[1/**/x]'), json_error_position('[1 /**/ x]'),
+           json_error_position('[1//]'), json_error_position('[1/**/'),
+           json_error_position('[1' || char(160) || 'x]'),
+           json_error_position('[1' || char(10, 11) || 'x]');
+    SELECT json_error_position('{a:1/**/x}'), json_error_position('{a:1 //}'),
+           json_error_position('{a:1' || char(160) || 'x}');
+    SELECT json_error_position('{a/**/1}'), json_error_position('{"a" /**/,1}'),
+           json_error_position(char(123) || 'a//'), json_error_position('{a/**/x}');
+}
+expect {
+    3|4|3|3|3|4
+    5|6|5
+    3|6|3|7
+}
+
 # A bad escape is reported at the character after the backslash.
 test json_error_position_reports_bad_escape_after_backslash {
     SELECT json_error_position('"\q"'), json_error_position('"ab\q"'),
@@ -727,6 +814,48 @@ expect {
     9e999|{"x":-9e999}|{"x":9e999}|9.0e+999
 }
 
+# jsonb() stores the text 9e999 in a FLOAT element (type 5), which is
+# canonical JSON, not in a FLOAT5 element (type 6).
+test json5_infinity_is_stored_as_float {
+    SELECT hex(jsonb('Infinity')), hex(jsonb('+Infinity')), hex(jsonb('-Infinity'));
+}
+expect {
+    553965393939|553965393939|652D3965393939
+}
+
+# SQLite also accepts the names inf, QNaN and SNaN in any case.
+test json_accepts_inf_qnan_and_snan {
+    SELECT json('[inf,INF,-inf,+Inf,1]'), json('{a:QNaN,b:snan}'),
+           hex(jsonb('inf')), hex(jsonb('-inf')), json_extract('[-inf]', '$[0]'),
+           json_type('[qnan]', '$[0]'), json_valid('inf'), json_valid('inf', 2);
+}
+expect {
+    [9e999,9e999,-9e999,9e999,1]|{"a":null,"b":null}|553965393939|652D3965393939|-Inf|null|0|1
+}
+
+# These names follow the same rule for a letter or digit after them. With
+# a sign, inf is complete and the rest is the next token.
+test json_error_position_reports_letter_after_inf_qnan_and_snan {
+    SELECT json_error_position('[infi]'), json_error_position('[QNaN0]'),
+           json_error_position('[snanx]'), json_error_position('[inf_]'),
+           json_error_position('[+Infinit]'), json_error_position('[-inf0]');
+}
+expect {
+    2|2|2|5|6|6
+}
+
+# The plus sign is JSON5 but it is not stored, so the element has the type of
+# the number without it: INT (3) or FLOAT (5). Only a hexadecimal number is
+# INT5 (4), and only a dot with no digit on one side is FLOAT5 (6).
+test json5_plus_sign_does_not_change_the_element_type {
+    SELECT hex(jsonb('+1')), hex(jsonb('+1.5')), hex(jsonb('+0x1')),
+           hex(jsonb('+.5')), hex(jsonb('+5.')),
+           json(jsonb('+123')), json_valid('+1'), json_valid('+1', 2);
+}
+expect {
+    1331|35312E35|34307831|262E35|26352E|123|0|1
+}
+
 # A leading-plus overflow number is an ordinary JSON5 number, not the
 # Infinity literal: its text must survive rendering unchanged even
 # though its value is infinite.
@@ -1067,6 +1196,38 @@ test json_error_position_blob_stops_at_nul {
 }
 expect {
     0
+}
+
+# In a blob that is read as text, the position counts characters and not
+# bytes, also after a byte that is not UTF-8.
+test json_error_position_blob_counts_characters {
+    SELECT json_error_position(CAST('["é",x]' AS BLOB)), json_error_position('["é",x]'),
+           json_error_position(x'5B22FF222C785D');
+}
+expect {
+    6|6|6
+}
+
+# A single-quoted string that contains an unescaped " is a TEXT5 element, also
+# when an escape comes before or after the ". JSONB with a " in a TEXT or TEXTJ
+# element is malformed. An escaped " does not need TEXT5.
+test json5_double_quote_in_single_quotes_is_stored_as_text5 {
+    SELECT hex(jsonb('''a"b''')), json(jsonb('''a"b'''));
+    SELECT hex(jsonb('''a"b\n''')), json(jsonb('''a"b\n'''));
+    SELECT hex(jsonb('''\n"b''')), json(jsonb('''\n"b'''));
+    SELECT hex(jsonb('''a\"b''')), json(jsonb('''a\"b'''));
+    SELECT json(jsonb('''é, a string of more than 16 bytes "b'''));
+    SELECT hex(jsonb('{''a"b'':1}')), json_valid(jsonb('{''a"b'':1}'), 8);
+    SELECT json_extract(jsonb('{''a"b'':''c"d''}'), '$.a"b');
+}
+expect {
+    39612262|"a\"b"
+    596122625C6E|"a\"b\n"
+    495C6E2262|"\n\"b"
+    48615C2262|"a\"b"
+    "é, a string of more than 16 bytes \"b"
+    6C396122621331|1
+    c"d
 }
 
 # A blob that looks like JSONB reports the byte offset of its first

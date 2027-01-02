@@ -14,7 +14,6 @@ const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
 const SIZE_MARKER_32BIT: u8 = 14;
 const MAX_JSON_DEPTH: usize = 1000;
-const INFINITY_CHAR_COUNT: u8 = 5;
 /// The bytes that the parser reserves after the input length. Each container
 /// reserves the rest of the input and 3 bytes (see [Jsonb::start_container]).
 /// With this space, that reservation does not allocate for most documents. For
@@ -1805,34 +1804,24 @@ impl Jsonb {
                 pos += 1; // consume '['
                 pos = self.deserialize_array(input, pos, depth + 1, info)?;
             }
-            b't' => {
-                pos = self.deserialize_true(input, pos)?;
-            }
-            b'f' => {
-                pos = self.deserialize_false(input, pos)?;
-            }
-            b'n' | b'N' => {
-                pos = self.deserialize_null_or_nan(input, pos, info)?;
-            }
             b'"' => {
                 pos = self.deserialize_double_quoted(input, pos, info)?;
             }
             b'\'' => {
                 pos = self.deserialize_string(input, pos, info)?;
             }
-            c if c.is_ascii_digit()
-                || c == b'-'
-                || c == b'+'
-                || c == b'.'
-                || c.eq_ignore_ascii_case(&b'i') =>
-            {
+            // This is a guard and not a pattern: with a pattern for the digits,
+            // the compiler tested the bytes one after the other instead of
+            // using a jump table, and numbers got slower by about 10%.
+            c if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.') => {
                 pos = self.deserialize_number(input, pos, info)?;
             }
             b'}' | b']' | b',' | b':' if depth > 0 => {
                 return Err(parse_error("Missing value", value_start));
             }
+            // As in SQLite, any other byte must start a literal
             _ => {
-                return Err(parse_error("Unexpected character", pos));
+                pos = self.deserialize_literal(input, pos, info)?;
             }
         }
 
@@ -1882,10 +1871,12 @@ impl Jsonb {
                 return Err(parse_error("Object key must be a string", key_start));
             }
 
+            let key_end = pos;
             pos = skip_whitespace_tracking(input, pos, info);
             if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, pos, pos, depth + 1, info)?;
-                return Err(parse_error("Expected : after object key", pos));
+                let error_pos = skip_plain_spaces(input, key_end);
+                self.deserialize_value(input, error_pos, pos, depth + 1, info)?;
+                return Err(parse_error("Expected : after object key", error_pos));
             }
             pos += 1; // consume ':'
 
@@ -1894,15 +1885,14 @@ impl Jsonb {
             pos = self.deserialize_value(input, value_start, pos, depth + 1, info)?;
             first = false;
 
+            let value_end = pos;
             pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b'}' => break,
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b'}') => break,
                 _ => {
-                    return Err(parse_error("Should be , or }", pos));
+                    let error_pos = skip_plain_spaces(input, value_end);
+                    return Err(parse_error("Should be , or }", error_pos));
                 }
             }
         }
@@ -1941,15 +1931,14 @@ impl Jsonb {
             pos = self.deserialize_value(input, element_start, pos, depth + 1, info)?;
             first = false;
 
+            let value_end = pos;
             pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b']' => break,
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b']') => break,
                 _ => {
-                    return Err(parse_error("Should be , or ]", pos));
+                    let error_pos = skip_plain_spaces(input, value_end);
+                    return Err(parse_error("Should be , or ]", error_pos));
                 }
             }
         }
@@ -1969,21 +1958,15 @@ impl Jsonb {
     /// the real header is written, as it does after a 1-byte placeholder.
     ///
     /// `remaining` is the number of input bytes after the opening bracket. The
-    /// parser reserves the input length and pushes the payload bytes with no
-    /// check of the capacity, because each payload byte comes from one input
-    /// byte. The placeholder uses one byte more than the bracket, so it takes
-    /// the space of a payload byte, and a push of the payload can then grow the
-    /// buffer. That allocation cannot report a failure, and the process aborts
-    /// when it fails. For this reason, the function reserves space for all the
-    /// remaining input bytes after the placeholder, and for the header that a
-    /// number writes before its digits.
+    /// placeholder uses one byte more than the bracket, so the function
+    /// reserves space again (see [Self::reserve_with_rest]).
     ///
     /// The function is inlined always: when the compiler chose not to inline
     /// it into the recursive parser, the parser got slower by about 2%.
     #[inline(always)]
     fn start_container(&mut self, element_type: ElementType, remaining: usize) -> Result<usize> {
         let header_pos = self.len();
-        self.data.try_reserve(remaining + 3)?;
+        self.reserve_with_rest(2, remaining)?;
         self.data.push(element_type as u8 | (SIZE_MARKER_8BIT << 4));
         self.data.push(0);
         Ok(header_pos)
@@ -2066,10 +2049,11 @@ impl Jsonb {
         }
 
         // A string with no escape and no control character ends at the first
-        // quote, and its payload is the bytes before the quote.
+        // quote, and its payload is the bytes before the quote. A
+        // single-quoted string that contains a `"` needs another element type.
         let rest = &input[pos..];
         let len = plain_part_len(rest, quote);
-        if rest.get(len) == Some(&quote) {
+        if rest.get(len) == Some(&quote) && !(quote == b'\'' && rest[..len].contains(&b'"')) {
             let end_pos = pos + len;
             let header_pos = self.data.len();
 
@@ -2123,10 +2107,11 @@ impl Jsonb {
     }
 
     /// Parses the rest of a quoted string that [Self::deserialize_string]
-    /// cannot copy as it is: a string with an escape or a control character,
-    /// or an unclosed string. `start` is the offset after `quote`, `special` is
-    /// the offset of the first byte that ends the plain part of the string, and
-    /// `string_start` is the offset of the element in the document.
+    /// cannot copy as it is: a string with an escape or a control character, a
+    /// single-quoted string with a `"`, or an unclosed string. `start` is the
+    /// offset after `quote`, `special` is the offset of the first byte that ends
+    /// the plain part of the string, and `string_start` is the offset of the
+    /// element in the document.
     ///
     /// The payload of the element is the input between the quotes, because
     /// JSONB keeps the escapes as they are. Thus the function checks the
@@ -2146,8 +2131,14 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         let mut element_type = ElementType::TEXT;
+        let mut plain_start = start;
         let mut pos = special;
         loop {
+            // TEXT and TEXTJ cannot hold an unescaped `"`, so SQLite stores a
+            // single-quoted string that contains one as TEXT5.
+            if quote == b'\'' && input[plain_start..pos].contains(&b'"') {
+                element_type = ElementType::TEXT5;
+            }
             let Some(&c) = input.get(pos) else {
                 return Err(parse_error("Unexpected end of input", input.len()));
             };
@@ -2217,6 +2208,7 @@ impl Jsonb {
                 element_type = ElementType::TEXT5;
                 pos += 1;
             }
+            plain_start = pos;
             pos += plain_part_len(&input[pos..], quote);
         }
 
@@ -2320,7 +2312,8 @@ impl Jsonb {
         // Handle sign
         if pos < input.len() && (input[pos] == b'-' || input[pos] == b'+') {
             if input[pos] == b'+' {
-                is_json5 = true;
+                // The plus sign is JSON5, but the element does not store it
+                info.has_json5 = true;
                 pos += 1;
             } else {
                 self.data.push(input[pos]);
@@ -2374,58 +2367,14 @@ impl Jsonb {
                     })?;
                 return Ok(pos);
             } else if pos < input.len() && input[pos].is_ascii_digit() {
-                // Leading zero followed by digit is not allowed in standard JSON
+                // Leading zero followed by digit is not allowed in standard JSON.
+                // SQLite reports the second byte of the number: the digit, or
+                // the zero after a sign.
                 return Err(PError::Message {
                     msg: "Leading zero is not allowed".to_string(),
-                    location: Some(pos),
+                    location: Some(text_start + 1),
                 });
             }
-        }
-
-        // Check for Infinity
-        if pos < input.len() && (input[pos] == b'I' || input[pos] == b'i') {
-            // Try to match "Infinity"
-            let infinity = b"infinity";
-            let mut i = 0;
-
-            while i < infinity.len() && pos + i < input.len() {
-                if input[pos + i].to_ascii_lowercase() != infinity[i] {
-                    return Err(PError::Message {
-                        msg: "Invalid number".to_string(),
-                        location: Some(pos),
-                    });
-                }
-                i += 1;
-            }
-
-            if i < infinity.len() {
-                return Err(PError::Message {
-                    msg: "incomplete infinity".to_string(),
-                    location: Some(pos),
-                });
-            }
-
-            pos += infinity.len();
-
-            info.has_json5 = true;
-
-            // Store Infinity as the payload text 9e999, like SQLite. A
-            // leading-plus number such as +9e999 stores the same
-            // payload; both meanings render as 9e999 and extract as an
-            // infinite REAL, so they never need to be told apart.
-            self.data.extend_from_slice(b"9e999");
-            self.write_element_header(
-                num_start,
-                ElementType::FLOAT5,
-                len + INFINITY_CHAR_COUNT as usize,
-                false,
-            )
-            .map_err(|_| PError::Message {
-                msg: "Failed to write header".to_string(),
-                location: Some(pos),
-            })?;
-
-            return Ok(pos);
         }
 
         // Regular number parsing
@@ -2497,6 +2446,27 @@ impl Jsonb {
         // JSON5: '.5' and '5.' are numbers, '+', '-' and '-e1' are
         // not. SQLite reports these at the start of the number.
         if !has_digit {
+            // SQLite accepts any byte after a signed Infinity, and reports a
+            // letter or digit there as the next token. Without a sign, Infinity
+            // must be a full word, which deserialize_literal checks. The longer
+            // name is first because `inf` is a prefix of it.
+            let infinity = ["infinity", "inf"].into_iter().find(|name| {
+                input
+                    .get(pos..pos + name.len())
+                    .is_some_and(|word| word.eq_ignore_ascii_case(name.as_bytes()))
+            });
+            if let Some(infinity) = infinity {
+                info.has_json5 = true;
+                pos += infinity.len();
+                // Like SQLite, store the text 9e999, which reads as an infinite
+                // REAL. It is longer than `inf`, so reserve space again.
+                let payload = b"9e999";
+                self.reserve_with_rest(payload.len(), input.len() - pos)?;
+                self.data.extend_from_slice(payload);
+                len += payload.len();
+                self.data[num_start] = ElementType::FLOAT as u8 | ((len as u8) << 4);
+                return Ok(pos);
+            }
             return Err(PError::Message {
                 msg: "Not a digit".to_string(),
                 location: Some(text_start),
@@ -2508,14 +2478,10 @@ impl Jsonb {
         }
 
         // Determine the appropriate element type
-        let element_type = if is_float {
-            if is_json5 {
-                ElementType::FLOAT5
-            } else {
-                ElementType::FLOAT
-            }
-        } else if is_json5 {
-            ElementType::INT5
+        let element_type = if is_json5 {
+            ElementType::FLOAT5
+        } else if is_float {
+            ElementType::FLOAT
         } else {
             ElementType::INT
         };
@@ -2535,82 +2501,74 @@ impl Jsonb {
         Ok(pos)
     }
 
-    fn deserialize_true(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let true_lit = b"true";
-        for i in 0..true_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != true_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected true".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += true_lit.len();
-        self.data.push(ElementType::TRUE as u8);
-
-        Ok(pos)
+    /// Reserves space for `new_bytes` bytes that the caller writes now, and for
+    /// the elements of the `remaining` input bytes after them.
+    ///
+    /// The parser reserves the input length and pushes the payload bytes with
+    /// no check of the capacity, because each payload byte comes from one input
+    /// byte. When it writes more bytes than it read, they take the space of
+    /// later payload bytes, and a push of the payload can then grow the buffer.
+    /// That allocation cannot report a failure, and the process aborts when it
+    /// fails. For this reason, code that writes more bytes than it read calls
+    /// this function first. The one byte more is for the header that a number
+    /// writes before its digits.
+    #[inline(always)]
+    fn reserve_with_rest(
+        &mut self,
+        new_bytes: usize,
+        remaining: usize,
+    ) -> std::result::Result<(), TryReserveError> {
+        self.data.try_reserve(new_bytes + remaining + 1)?;
+        Ok(())
     }
 
-    fn deserialize_false(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let false_lit = b"false";
-        for i in 0..false_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != false_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected false".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += false_lit.len();
-        self.data.push(ElementType::FALSE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_null_or_nan(
+    /// Parses the literal at `pos`: true, false or null, or the JSON5 literals
+    /// NaN and Infinity in any case, for which SQLite also accepts the names
+    /// QNaN, SNaN and inf. As in SQLite, a letter or digit directly after the
+    /// name makes it malformed, so `true0` is an error at its first byte.
+    fn deserialize_literal(
         &mut self,
         input: &[u8],
-        mut pos: usize,
+        pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        // First check if we have enough bytes remaining for "nan" (minimum 3 bytes)
-        if pos + 3 > input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected end of input".to_string(),
-                location: Some(pos),
-            });
+        let rest = &input[pos..];
+        // Most literals are one of these three. A test of the one byte after
+        // the name is faster than a scan of the full word.
+        let is_word = |name: &[u8]| {
+            rest.starts_with(name) && !rest.get(name.len()).is_some_and(u8::is_ascii_alphanumeric)
+        };
+        if is_word(b"true") {
+            self.data.push(ElementType::TRUE as u8);
+            return Ok(pos + 4);
         }
-
-        // Fast path for "null"
-        if pos + 4 <= input.len()
-            && input[pos] == b'n'
-            && input[pos + 1] == b'u'
-            && input[pos + 2] == b'l'
-            && input[pos + 3] == b'l'
-        {
-            pos += 4;
+        if is_word(b"false") {
+            self.data.push(ElementType::FALSE as u8);
+            return Ok(pos + 5);
+        }
+        if is_word(b"null") {
             self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
+            return Ok(pos + 4);
         }
 
-        // Fast path for "nan"
-        if pos + 3 <= input.len()
-            && (input[pos] == b'n' || input[pos] == b'N')
-            && (input[pos + 1] == b'a' || input[pos + 1] == b'A')
-            && (input[pos + 2] == b'n' || input[pos + 2] == b'N')
-        {
-            pos += 3;
-            info.has_json5 = true;
-            self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
+        let len = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric())
+            .count();
+        match &rest[..len] {
+            word if word.eq_ignore_ascii_case(b"nan")
+                || word.eq_ignore_ascii_case(b"qnan")
+                || word.eq_ignore_ascii_case(b"snan") =>
+            {
+                info.has_json5 = true;
+                self.data.push(ElementType::NULL as u8);
+            }
+            word if word.eq_ignore_ascii_case(b"infinity") || word.eq_ignore_ascii_case(b"inf") => {
+                return self.deserialize_number(input, pos, info);
+            }
+            _ => return Err(parse_error("Unknown literal", pos)),
         }
-
-        Err(PError::Message {
-            msg: "Expected null or nan".to_string(),
-            location: Some(pos),
-        })
+        Ok(pos + len)
     }
 
     fn write_element_header(
@@ -2705,12 +2663,11 @@ impl Jsonb {
         // Skip any trailing whitespace
         pos = skip_whitespace_tracking(input, pos, &mut info);
 
-        // Check for any non-whitespace characters after the JSON value
+        // Check for any non-whitespace characters after the JSON value. The
+        // error is at the start of the input and not at `pos`: SQLite sets a
+        // position only for an error in the value (jsonConvertTextToBlob).
         if pos < input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected input after json".to_string(),
-                location: Some(pos),
-            });
+            return Err(parse_error("Unexpected input after json", 0));
         }
 
         Ok(info)
@@ -4946,16 +4903,14 @@ fn skip_whitespace_and_comments(input: &[u8], mut pos: usize, info: &mut ParseIn
                     }
                 }
                 b'*' => {
-                    // Block comment - skip until "*/"
+                    // Block comment - skip until "*/". Without it, this is
+                    // not a comment, and the caller reports the '/'.
+                    let text = &input[pos + 2..];
+                    let Some(text_len) = text.windows(2).position(|w| w == b"*/") else {
+                        break;
+                    };
                     info.has_json5 = true;
-                    pos += 2;
-                    while pos + 1 < len {
-                        if input[pos] == b'*' && input[pos + 1] == b'/' {
-                            pos += 2;
-                            break;
-                        }
-                        pos += 1;
-                    }
+                    pos += text_len + 4;
                 }
                 _ => {
                     // Not a comment
@@ -4969,6 +4924,14 @@ fn skip_whitespace_and_comments(input: &[u8], mut pos: usize, info: &mut ParseIn
     }
 
     pos
+}
+
+/// Returns the position after the spaces, tabs and line ends at `pos`. After a
+/// key or a value in a container, SQLite reports an error at this position,
+/// before any comment or JSON5 whitespace.
+fn skip_plain_spaces(input: &[u8], pos: usize) -> usize {
+    let is_plain_space = |byte: &&u8| WS_TABLE[**byte as usize] & 1 != 0;
+    pos + input[pos..].iter().take_while(is_plain_space).count()
 }
 
 #[inline]
@@ -5258,6 +5221,8 @@ mod tests {
             "4.",           // trailing decimal point
             "Infinity",     // JSON5 infinity literal
             "NaN",          // JSON5 not-a-number literal
+            "-inf",         // short name of Infinity that SQLite accepts
+            "QNaN",         // quiet NaN, which SQLite accepts
             "\"\\x41\"",    // JSON5 \x escape
             "\"\\v\"",      // JSON5 \v escape
             "\"a\u{1}b\"",  // raw control byte in a string
@@ -5786,9 +5751,9 @@ mod tests {
         let parsed = Jsonb::from_str("-Infinity").unwrap();
         assert_eq!(parsed.to_string().unwrap(), "-9e999");
 
-        // Verify correct type
+        // SQLite stores the payload -9e999 as FLOAT, not as FLOAT5
         let header = JsonbHeader::from_slice(0, &parsed.data).unwrap().0;
-        assert!(matches!(header.0, ElementType::FLOAT5));
+        assert!(matches!(header.0, ElementType::FLOAT));
     }
 
     #[test]
