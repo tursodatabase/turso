@@ -1230,23 +1230,11 @@ pub enum Insn {
         error: Box<HaltError>,
     },
 
-    /// Fail the statement because a row it writes fails a condition of a
-    /// row-level security policy.
-    RowSecurityViolation {
-        denial: Box<crate::security::permission::PermissionDenied>,
-    },
-
     /// Fail the statement if the role that runs it does not have every
     /// privilege that the statement needs on a relation. The statement runs
     /// this each time it starts, after its transactions start.
     CheckPermissions {
         relation: Box<crate::security::permission::RelationPermissions>,
-    },
-
-    /// Fail the statement with [crate::LimboError::NotSupported], because
-    /// it needs what Turso cannot do as its dialect requires.
-    NotSupported {
-        message: String,
     },
 
     /// Start a transaction.
@@ -2612,9 +2600,7 @@ impl InsnVariants {
             InsnVariants::Prev => execute::op_prev,
             InsnVariants::Halt => execute::op_halt,
             InsnVariants::HaltIfNull => execute::op_halt_if_null,
-            InsnVariants::RowSecurityViolation => execute::op_row_security_violation,
             InsnVariants::CheckPermissions => execute::op_check_permissions,
-            InsnVariants::NotSupported => execute::op_not_supported,
             InsnVariants::Transaction => execute::op_transaction,
             InsnVariants::AutoCommit => execute::op_auto_commit,
             InsnVariants::Savepoint => execute::op_savepoint,

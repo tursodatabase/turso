@@ -1031,11 +1031,11 @@ pub(super) fn translate_alter_table(
                     // each existing row. This rewrite only copies old values. A rewrite
                     // that computes generated columns would replace this refusal.
                     emit_if_table_has_rows(program, &original_btree, database_id, |program| {
-                        program.emit_insn(Insn::NotSupported {
-                            message: "ADD COLUMN of a stored generated column on a table \
-                                      that has rows is not supported"
+                        program.emit_halt_err(LimboError::NotSupported(
+                            "ADD COLUMN of a stored generated column on a table that has \
+                             rows is not supported"
                                 .to_string(),
-                        });
+                        ));
                         Ok(())
                     })?;
                 } else {

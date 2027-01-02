@@ -3616,17 +3616,6 @@ fn halt_with_error(
     Err(error.into())
 }
 
-pub(super) fn op_row_security_violation(
-    _program: &Program,
-    _state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(RowSecurityViolation { denial }, insn);
-    Err(LimboError::PermissionDenied(denial.clone()).into())
-}
-
 pub(super) fn op_check_permissions(
     _program: &Program,
     state: &mut ProgramState,
@@ -3638,17 +3627,6 @@ pub(super) fn op_check_permissions(
     crate::translate::roles::check_relation_permissions(connection, relation)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-pub(super) fn op_not_supported(
-    _program: &Program,
-    _state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(NotSupported { message }, insn);
-    Err(LimboError::NotSupported(message.clone()).into())
 }
 
 #[derive(Debug, Clone, Copy)]

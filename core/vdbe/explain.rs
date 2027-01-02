@@ -899,15 +899,6 @@ fn insn_to_row(
                 let (p1, p4, comment) = halt_error_to_row(error);
                 ("HaltIfNull", p1, 0, *target_reg as i64, p4, 0, comment)
             }
-            Insn::RowSecurityViolation { denial } => (
-                "RowSecurityViolation",
-                0,
-                0,
-                0,
-                Value::build_text(denial.to_string()),
-                0,
-                "".to_string(),
-            ),
             Insn::CheckPermissions { relation } => (
                 "CheckPermissions",
                 0,
@@ -916,15 +907,6 @@ fn insn_to_row(
                 Value::build_text(relation.object.to_string()),
                 0,
                 format!("needs {:?}", relation.required),
-            ),
-            Insn::NotSupported { message } => (
-                "NotSupported",
-                0,
-                0,
-                0,
-                Value::build_text(message.clone()),
-                0,
-                "".to_string(),
             ),
             Insn::Transaction { db, tx_mode, schema_cookie} => (
                 "Transaction",

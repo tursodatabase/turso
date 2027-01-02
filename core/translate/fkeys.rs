@@ -1735,12 +1735,10 @@ fn emit_unchanged_child_key_failure(
         new_reg,
         changed,
     )?;
-    program.emit_insn(Insn::NotSupported {
-        message: format!(
-            "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
-            fk_ref.fk.child_columns.join(", "),
-        ),
-    });
+    program.emit_halt_err(LimboError::NotSupported(format!(
+        "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
+        fk_ref.fk.child_columns.join(", "),
+    )));
     program.preassign_label_to_next_insn(changed);
     Ok(())
 }
