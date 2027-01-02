@@ -1427,7 +1427,8 @@ pub(super) fn plan_bound_select(
         let is_aggregate_query = has_group_by
             || plan.has_one_group()
             || plan.result_columns.iter().any(|c| c.contains_aggregates);
-        // Check these terms here, because an EXISTS query drops them later.
+        // DISTINCT ON cannot have an aggregate here. Check it now, because an EXISTS query
+        // drops DISTINCT ON below.
         if !is_aggregate_query {
             for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
                 if let Some(name) = first_aggregate_without_over_clause(expr, resolver)? {
