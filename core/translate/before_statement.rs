@@ -61,8 +61,15 @@ impl TargetBeforeStatement {
     /// Returns None in a dialect whose subqueries see the changes of their own
     /// statement.
     pub(super) fn of_statement(target: &JoinedTable, resolver: &Resolver) -> Option<Self> {
-        let writes = &resolver.facts().writes;
-        (writes.subqueries_read_tables_before_statement && target.btree().is_some()).then(|| Self {
+        let facts = resolver.facts();
+        if !facts.writes.subqueries_read_tables_before_statement {
+            return None;
+        }
+        assert!(
+            facts.foreign_keys.runs_actions_after_last_row,
+            "an action that runs between the writes changes child tables, which have no copy"
+        );
+        target.btree().is_some().then(|| Self {
             namespace: target.namespace,
             name: target.table.legacy_name(),
             copy: None,
