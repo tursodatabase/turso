@@ -66,8 +66,8 @@ pub(super) fn translate_select(
     compile_query(query, resolver, program, connection)
 }
 
-/// What reads the result columns of a query. It gives a type to a column that has none, such as
-/// the `NULL` in `SELECT NULL`.
+/// Who reads the result columns of a query. This decides the type of a column that has none, such
+/// as the `NULL` in `SELECT NULL`.
 #[derive(Clone, Copy)]
 pub(super) enum QueryUse<'a, 'c> {
     /// See [ResultListUse::Query].
@@ -76,16 +76,16 @@ pub(super) enum QueryUse<'a, 'c> {
     SetOperationInput,
     /// See [ResultListUse::SetOperationArm].
     SetOperationArm,
-    /// An INSERT stores the rows. Binding converts each value to the type of its column.
+    /// The query is the source of an INSERT. Each value is converted to the type of its column.
     InsertSource(InsertTargetColumn<'a, 'c>),
-    /// A trigger assigns the one value to a column of NEW. The caller converts it with
+    /// A trigger assigns the value to a column of NEW. The caller converts it with
     /// [assign_query_value].
     AssignedValue,
 }
 
-/// Finds the column that an INSERT value goes to, from the number of values in a row and the
-/// position of the value. None for a value with no column, such as a rowid. Fails when the INSERT
-/// does not take that number of values.
+/// Returns the column that an INSERT value goes to. The arguments are the number of values in the
+/// row, and the position of the value. Returns None for a value without a column, such as a rowid.
+/// Fails if the INSERT does not accept that number of values.
 pub(super) type InsertTargetColumn<'a, 'c> = &'a dyn Fn(usize, usize) -> Result<Option<&'c Column>>;
 
 /// A SELECT whose names are bound and whose execution plan is pending.
@@ -132,12 +132,12 @@ pub(super) fn compile_query(
     emit_select_plan(plan, resolver, program, connection)
 }
 
-/// Casts each value of an INSERT source to the type of its target column, with the typer.
-/// Example: `INSERT INTO t (i) SELECT 1.6` stores 2 in an int4 column.
+/// Converts each value of an INSERT source to the type of its target column.
+/// Example: `INSERT INTO t (int_col) SELECT 1.6` stores 2.
 ///
-/// The cast comes after a set operation and after DISTINCT, as in PostgreSQL: `SELECT 1.4 UNION
-/// SELECT 1.2` inserts 1 twice into an int4 column. So these sources become a subquery, and the
-/// INSERT casts the columns that it reads from there.
+/// UNION and DISTINCT run before the conversion. Example: `SELECT 1.4 UNION SELECT 1.2` stores 1
+/// two times in an integer column. So such a source becomes a FROM subquery, and the values are
+/// converted outside it.
 pub(super) fn assign_insert_source(
     source: Plan,
     target_column: InsertTargetColumn<'_, '_>,
@@ -181,7 +181,7 @@ pub(super) fn assign_insert_source(
     Ok(Plan::Select(select))
 }
 
-/// Returns a SELECT of all columns of the bound query `source`, which becomes a FROM subquery.
+/// Returns `SELECT * FROM (source)`.
 fn select_all_from(
     mut source: Plan,
     subquery_id: TableInternalId,
@@ -498,7 +498,7 @@ pub(super) fn bind_select_arms(
             connection,
         )?
     };
-    // [bind_values_row] converts each row of a VALUES source before it reads the next row.
+    // [bind_values_row] already converted the rows of a VALUES list.
     let is_converted = matches!(&plan, Plan::Select(select) if !select.values.is_empty());
     if let (QueryUse::InsertSource(target_column), false) = (query_use, is_converted) {
         plan = resolver.typing.assign_insert_source(

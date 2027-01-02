@@ -307,7 +307,8 @@ pub struct ProgramBuilder {
     /// The maps that only some programs fill. None until the first insert:
     /// see [BuilderMaps].
     maps: Option<Box<BuilderMaps>>,
-    /// If this ProgramBuilder is building trigger subprogram, a ref to the trigger is stored here.
+    /// The trigger, if this program is the body of a trigger. Also set while the WHEN clause of
+    /// a trigger is planned.
     pub(crate) trigger: Option<Arc<Trigger>>,
     pub(crate) table_reference_counter: TableRefIdCounter,
     capture_data_changes_info: Option<CaptureDataChangesInfo>,

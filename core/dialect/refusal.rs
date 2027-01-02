@@ -105,7 +105,7 @@ pub enum Refusal<'a> {
         columns: usize,
         values: usize,
     },
-    /// DEFAULT is not a value of the VALUES list of an INSERT. Example: `SELECT DEFAULT`.
+    /// DEFAULT in a place that does not allow it. Example: `SELECT DEFAULT`.
     MisplacedDefault,
     /// An INSERT gives the generated column `column` a value other than DEFAULT.
     InsertIntoGeneratedColumn { column: &'a str },
