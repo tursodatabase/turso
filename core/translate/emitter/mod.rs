@@ -573,6 +573,14 @@ impl<'a> Resolver<'a> {
         fork
     }
 
+    /// Runs `bind`, which binds a query that the statement does not run, such as a CTE that no
+    /// query uses. Drops what the query records about its run: the relations that it reads and its
+    /// volatile calls.
+    pub(super) fn bind_without_running<T>(&self, bind: impl FnOnce() -> T) -> T {
+        self.typing
+            .without_volatile_calls_of(|| self.required_permissions.without_relations_of(bind))
+    }
+
     /// Counts a SELECT until the binder leaves its scope.
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.fork_shared.query_nesting_depth.get();

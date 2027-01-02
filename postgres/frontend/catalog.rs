@@ -903,6 +903,15 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
+    fn check_cte_column_names(&self, cte: &str, names: usize, columns: usize) -> Result<()> {
+        if names > columns {
+            return Err(LimboError::InvalidColumnReference(format!(
+                "WITH query \"{cte}\" has {columns} columns available but {names} columns specified"
+            )));
+        }
+        Ok(())
+    }
+
     fn check_insert_fewer_values(&self, _refusal: turso_core::dialect::Refusal<'_>) -> Result<()> {
         Ok(())
     }

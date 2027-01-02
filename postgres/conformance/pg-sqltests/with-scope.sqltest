@@ -186,3 +186,52 @@ test unused-with-query-that-reads-a-private-column-of-the-query-around-it {
 expect error {
     permission denied for table ws_partly_private
 }
+
+# No query reads `c`, so its volatile call does not run.
+test unused-with-query-with-a-volatile-call-in-a-window-argument {
+    CREATE TABLE ws_two_rows (a int);
+    INSERT INTO ws_two_rows VALUES (1), (2);
+    SELECT count((WITH c AS (SELECT random()) SELECT 1)) OVER () FROM ws_two_rows;
+}
+expect {
+    2
+    2
+}
+
+@compat-gap "syntax:window-function"
+test with-query-with-a-volatile-call-that-a-window-argument-reads {
+    CREATE TABLE ws_two_rows (a int);
+    INSERT INTO ws_two_rows VALUES (1), (2);
+    SELECT count((WITH c AS (SELECT random()) SELECT 1 FROM c)) OVER () FROM ws_two_rows;
+}
+expect {
+    2
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function in a subquery of a window function call is not supported
+}
+
+# A column list can name fewer columns than the query has. The others keep their names.
+test column-list-with-fewer-names-than-columns {
+    WITH c(x) AS (SELECT 1, 2) SELECT 1;
+    WITH c(x) AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM c;
+    WITH c(x) AS (VALUES (3, 4)) SELECT * FROM c;
+    WITH RECURSIVE c(x) AS (SELECT 1, 2 AS y UNION ALL SELECT x + 1, y + 1 FROM c WHERE x < 2) SELECT * FROM c;
+}
+expect {
+    1
+    1|2
+    3|4
+    1|2
+    2|3
+}
+
+test error-column-list-with-more-names-than-columns {
+    WITH c(x, y, z) AS (SELECT 1, 2) SELECT 1;
+}
+@sqlstate 42P10
+expect error {
+    WITH query "c" has 2 columns available but 3 columns specified
+}

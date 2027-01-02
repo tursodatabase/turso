@@ -152,6 +152,17 @@ impl TyperHandle {
             .map_or(0, |typing| typing.volatile_calls.get())
     }
 
+    /// Runs `bind`, which binds a query that the statement does not run, and then drops the
+    /// volatile calls of that query from [Self::volatile_calls].
+    pub(super) fn without_volatile_calls_of<T>(&self, bind: impl FnOnce() -> T) -> T {
+        let before = self.volatile_calls();
+        let result = bind();
+        if let Some(typing) = &self.0 {
+            typing.volatile_calls.set(before);
+        }
+        result
+    }
+
     /// The columns of the row of `table`, when the statement names the row: `t` or `(t).a`.
     pub(super) fn whole_row_columns(&self, table: TableInternalId) -> Option<Vec<usize>> {
         self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()

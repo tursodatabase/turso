@@ -20,6 +20,11 @@ cargo run --bin differential_fuzzer -- loop 50                     # 50 runs wit
 
 Run with `--help` for all options (statement count, tables, columns, `--profile`, `--verbose`).
 
+`--profile window-functions` makes half of the result columns window
+functions. `--window-function-probability 0.3` sets that share for each
+profile: it adds window functions to another profile, and `0` removes them
+from `window-functions`.
+
 ## Findings
 
 A run does not stop at the first failure. For each failure the fuzzer:
@@ -233,8 +238,9 @@ All output goes to `simulator-output/` directory:
 
 A difference is a warning, not a failure, when SQL does not define the
 result. The fuzzer finds this out from SQLite itself: it runs the query
-again on SQLite with `PRAGMA reverse_unordered_selects=ON`, and with the
-ties of each ORDER BY broken in both directions. When both engines give
+again on SQLite with `PRAGMA reverse_unordered_selects=ON`, with the
+ties of each ORDER BY broken in both directions, and with the rows of each
+table in ascending and in descending order of their rowids. When both engines give
 rows and SQLite then gives other rows than before, the rows depend on the
 order in which the engine reads them. Turso must still give the rows of
 SQLite in each column that SQLite does not change: for
@@ -249,6 +255,7 @@ fails.
 ```sql
 SELECT a FROM t LIMIT 1;                      -- which row is first?
 SELECT group_concat(a ORDER BY b) FROM t;     -- two rows with the same b
+SELECT lead(a) OVER (ORDER BY b) FROM t;      -- two rows with the same b
 SELECT sum(n) FROM big;                       -- integer overflow for 1, MAX, -1 and not for -1, 1, MAX
 ```
 

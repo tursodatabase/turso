@@ -1177,3 +1177,33 @@ test error-type-of-a-query-column-comes-before-the-generated-column {
 expect error {
     column "g" is of type integer but expression is of type boolean
 }
+
+# PostgreSQL refuses a value for a generated column after it reads all clauses of the statement.
+test error-in-returning-comes-before-the-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t VALUES (1, 5) RETURNING nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+test error-in-on-conflict-comes-before-the-identity-column {
+    CREATE TABLE t (a int PRIMARY KEY, i int GENERATED ALWAYS AS IDENTITY);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET a = 'x';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+# DEFAULT is a NULL among the values of the row. It must not replace the computed value.
+test insert-default-for-a-constant-generated-column-in-several-rows {
+    CREATE TABLE sgc (a int, b int GENERATED ALWAYS AS (1) STORED, c int);
+    INSERT INTO sgc VALUES (7, DEFAULT, 3), (8, DEFAULT, 4);
+    SELECT a, b, c FROM sgc ORDER BY a;
+}
+expect {
+    7|1|3
+    8|1|4
+}

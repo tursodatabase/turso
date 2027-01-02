@@ -387,8 +387,9 @@ impl<'a> CteScope<'a> {
         connection: &Arc<crate::Connection>,
     ) -> Result<()> {
         for cte in self.definitions_by_dependency(binder.rules) {
-            // PostgreSQL does not check the privileges of a CTE that no query uses.
-            resolver.required_permissions.without_relations_of(|| {
+            // PostgreSQL does not run a CTE that no query uses, and does not check its privileges.
+            // Each use binds the body again, and records what it needs.
+            resolver.bind_without_running(|| {
                 bind_cte(
                     cte,
                     self,
@@ -774,23 +775,7 @@ fn cte_table_from_plan(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
 ) -> Result<Box<JoinedTable>> {
-    let explicit_columns = if cte_definition.explicit_columns.is_empty() {
-        None
-    } else {
-        Some(cte_definition.explicit_columns.as_slice())
-    };
-
-    if let Some(columns) = explicit_columns {
-        let result_column_count = cte_query_plan.select_result_columns().len();
-        if columns.len() != result_column_count {
-            crate::bail_parse_error!(
-                "table {} has {} columns but {} column names were provided",
-                cte_definition.name,
-                result_column_count,
-                columns.len()
-            );
-        }
-    }
+    let explicit_columns = cte_column_names(cte_definition, &cte_query_plan, resolver)?;
 
     match cte_query_plan {
         Plan::Select(_) | Plan::CompoundSelect { .. } | Plan::RecursiveCte(_) => {
@@ -1005,20 +990,7 @@ fn set_recursive_input_table(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
 ) -> Result<TableInternalId> {
-    let explicit_columns = (!cte_definition.explicit_columns.is_empty())
-        .then_some(cte_definition.explicit_columns.as_slice());
-    if let Some(columns) = explicit_columns {
-        let result_column_count = initial_query.select_result_columns().len();
-        if columns.len() != result_column_count {
-            crate::bail_parse_error!(
-                "table {} has {} values for {} columns",
-                cte_definition.name,
-                result_column_count,
-                columns.len()
-            );
-        }
-    }
-
+    let explicit_columns = cte_column_names(cte_definition, initial_query, resolver)?;
     let input_table = JoinedTable::new_recursive_cte_input(
         cte_definition.name.clone(),
         initial_query,
@@ -1031,6 +1003,24 @@ fn set_recursive_input_table(
         .recursive_input
         .replace(Some((input_table.table, input_table_id)));
     Ok(input_table_id)
+}
+
+/// The names in the column list of a CTE whose columns are those of `query`. None without a list.
+fn cte_column_names<'a>(
+    cte_definition: &'a CteDefinition,
+    query: &Plan,
+    resolver: &Resolver,
+) -> Result<Option<&'a [String]>> {
+    let names = cte_definition.explicit_columns.as_slice();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    resolver.catalog.dialect.checks().check_cte_column_names(
+        &cte_definition.name,
+        names.len(),
+        query.select_result_columns().len(),
+    )?;
+    Ok(Some(names))
 }
 
 /// The typed `left = right` condition of a JOIN USING.

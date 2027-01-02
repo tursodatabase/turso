@@ -717,14 +717,18 @@ fn render(expr: &Expr) -> String {
             };
             match (tests.as_slice(), row_fields) {
                 // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`,
-                // or the OR of one `<>` per field.
+                // or the OR of one `<>` per field, or a row comparison for an order such as `<`.
                 (_, Some(args)) => {
                     let pairs: String = tests
                         .iter()
                         .zip(args)
                         .map(|(test, left)| format!(" ({})", pair(test, left)))
                         .collect();
-                    let boolop = if row_test.any_column { "or" } else { "and" };
+                    let boolop = match row_test.columns {
+                        ast::SubqueryColumnTests::All => "and".to_string(),
+                        ast::SubqueryColumnTests::Any => "or".to_string(),
+                        ast::SubqueryColumnTests::Order(strategy) => format!("{strategy:?}"),
+                    };
                     format!("({kind}_sublink_row {boolop}{pairs})")
                 }
                 ([test], _) => format!("({kind}_sublink {})", pair(test, lhs)),

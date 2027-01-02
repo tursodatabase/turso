@@ -202,6 +202,13 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
+    /// Checks the column list of the CTE `cte`, which has `names` names for the `columns` columns
+    /// of its query.
+    ///
+    /// Example: `WITH c(x) AS (SELECT 1, 2) SELECT * FROM c`. In PostgreSQL the other columns keep
+    /// their names, and only too many names are an error (42P10). SQLite refuses each difference.
+    fn check_cte_column_names(&self, cte: &str, names: usize, columns: usize) -> Result<()>;
+
     /// Checks an INSERT without a column list that has fewer values than the table has
     /// columns, such as `INSERT INTO t VALUES (1)` into a table of 3 columns. PostgreSQL
     /// gives the other columns their defaults. SQLite refuses with `refusal`.

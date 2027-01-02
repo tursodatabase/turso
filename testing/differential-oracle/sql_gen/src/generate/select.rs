@@ -1223,31 +1223,53 @@ fn generate_select_columns<C: Capabilities>(
 
 /// The set of built-in window functions Turso supports. Mirrors
 /// SQLite's built-in list at `window.c:610-625`.
-const BUILTIN_WINDOW_FUNCS: &[(&str, WindowFnArity)] = &[
-    ("row_number", WindowFnArity::ZeroArg),
-    ("rank", WindowFnArity::ZeroArg),
-    ("dense_rank", WindowFnArity::ZeroArg),
-    ("percent_rank", WindowFnArity::ZeroArg),
-    ("cume_dist", WindowFnArity::ZeroArg),
-    ("ntile", WindowFnArity::Ntile),
-    ("lag", WindowFnArity::LagLead),
-    ("lead", WindowFnArity::LagLead),
-    ("first_value", WindowFnArity::OneArg),
-    ("last_value", WindowFnArity::OneArg),
-    ("nth_value", WindowFnArity::NthValue),
+const BUILTIN_WINDOW_FUNCS: &[(&str, WindowFnArity, Peers)] = &[
+    ("row_number", WindowFnArity::ZeroArg, Peers::ResultByPlace),
+    ("rank", WindowFnArity::ZeroArg, Peers::SameResult),
+    ("dense_rank", WindowFnArity::ZeroArg, Peers::SameResult),
+    ("percent_rank", WindowFnArity::ZeroArg, Peers::SameResult),
+    ("cume_dist", WindowFnArity::ZeroArg, Peers::SameResult),
+    ("ntile", WindowFnArity::Ntile, Peers::ResultByPlace),
+    ("lag", WindowFnArity::LagLead, Peers::ResultByPlace),
+    ("lead", WindowFnArity::LagLead, Peers::ResultByPlace),
+    ("first_value", WindowFnArity::OneArg, Peers::ResultByPlace),
+    ("last_value", WindowFnArity::OneArg, Peers::ResultByPlace),
+    ("nth_value", WindowFnArity::NthValue, Peers::ResultByPlace),
 ];
 
-const AGGREGATE_WINDOW_FUNCS: &[(&str, WindowFnArity)] = &[
-    ("sum", WindowFnArity::OneArg),
-    ("total", WindowFnArity::OneArg),
-    ("count", WindowFnArity::OneArg),
-    ("avg", WindowFnArity::OneArg),
-    ("min", WindowFnArity::OneArg),
-    ("max", WindowFnArity::OneArg),
-    ("group_concat", WindowFnArity::Concat),
-    ("string_agg", WindowFnArity::Concat),
-    ("json_group_array", WindowFnArity::OneArg),
+// The generator uses these only with a frame clause. With a RANGE or GROUPS
+// frame the peers of a row are in its frame together. A ROWS frame makes
+// the result of each function depend on the place of the row (see
+// `generate_window_function`).
+const AGGREGATE_WINDOW_FUNCS: &[(&str, WindowFnArity, Peers)] = &[
+    ("sum", WindowFnArity::OneArg, Peers::SameResult),
+    ("total", WindowFnArity::OneArg, Peers::SameResult),
+    ("count", WindowFnArity::OneArg, Peers::SameResult),
+    ("avg", WindowFnArity::OneArg, Peers::SameResult),
+    ("min", WindowFnArity::OneArg, Peers::SameResult),
+    ("max", WindowFnArity::OneArg, Peers::SameResult),
+    ("group_concat", WindowFnArity::Concat, Peers::ResultByPlace),
+    ("string_agg", WindowFnArity::Concat, Peers::ResultByPlace),
+    (
+        "json_group_array",
+        WindowFnArity::OneArg,
+        Peers::ResultByPlace,
+    ),
 ];
+
+/// What a window function gives for the peers of a window without a frame
+/// clause. Peers are the rows of a partition that are equal in the ORDER BY
+/// of the window. SQL does not define their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Peers {
+    /// Each peer gets the same result (`rank`, `sum`), so the order of the
+    /// peers changes nothing.
+    SameResult,
+    /// The result depends on the order of the peers: on the place of the
+    /// row among them (`row_number`, `lag`), or on the order in which the
+    /// function reads them (`group_concat`).
+    ResultByPlace,
+}
 
 #[derive(Clone, Copy)]
 enum WindowFnArity {
@@ -1271,7 +1293,7 @@ fn generate_window_function(
     let functions: Vec<_> = if with_explicit_frame {
         AGGREGATE_WINDOW_FUNCS
             .iter()
-            .filter(|(name, _)| {
+            .filter(|(name, ..)| {
                 allow_order_dependent_aggregates || !aggregate_result_depends_on_input_order(name)
             })
             .copied()
@@ -1279,7 +1301,7 @@ fn generate_window_function(
     } else {
         BUILTIN_WINDOW_FUNCS.to_vec()
     };
-    let (name, arity) = *ctx
+    let (name, arity, peers) = *ctx
         .choose(&functions)
         .expect("window function sets are non-empty");
     let frame = with_explicit_frame.then(|| generate_window_frame(ctx, frame_policy));
@@ -1353,9 +1375,33 @@ fn generate_window_function(
     } else {
         OrderDirection::Desc
     };
-    let order_by: Vec<(Expr, OrderDirection)> = (0..n_ord)
+    let mut order_by: Vec<(Expr, OrderDirection)> = (0..n_ord)
         .map(|_| pick_scoped_column_ref(ctx).map(|e| (e, dir)))
         .collect::<Result<_, _>>()?;
+    // SQL does not define the order of the rows of a partition that are
+    // equal in the ORDER BY terms. A function with `Peers::ResultByPlace`,
+    // and each function with a ROWS frame, gives another result when those
+    // rows change places: `lead(a) OVER (ORDER BY b)` gives the `a` of
+    // either row after a row when two rows have the same `b`. With every
+    // column and its type in the ORDER BY, only rows that have the same
+    // value of the same type in every column stay equal, and those can
+    // change places without a change of the result. The type is a term
+    // because 0 and 0.0 are equal in an ORDER BY.
+    let depends_on_order_of_equal_rows = peers == Peers::ResultByPlace
+        || frame.is_some_and(|frame| matches!(frame.mode, WindowFrameMode::Rows));
+    if depends_on_order_of_equal_rows {
+        let terms: Vec<String> = order_by.iter().map(|(term, _)| term.to_string()).collect();
+        for (qualifier, column) in scoped_columns(ctx) {
+            let value = Expr::column_ref(ctx, qualifier.clone(), column.clone());
+            let argument = Expr::column_ref(ctx, qualifier, column);
+            let type_of_value = Expr::function_call(ctx, "typeof".to_string(), vec![argument]);
+            for term in [value, type_of_value] {
+                if !terms.contains(&term.to_string()) {
+                    order_by.push((term, dir));
+                }
+            }
+        }
+    }
 
     // Some functions return floats whose default formatting differs
     // between SQLite and Turso (e.g. percent_rank = 1/3). Wrap them in
@@ -1494,38 +1540,31 @@ fn generate_offset_free_range_frame(ctx: &mut Context) -> WindowFrame {
 ///
 /// Returns an error if the scope is empty — this indicates a generation bug.
 fn pick_scoped_column_ref(ctx: &mut Context) -> Result<Expr, GenError> {
-    let multi = ctx.has_multiple_tables();
-    if multi {
-        let qualified_cols: Vec<(String, String)> = ctx
-            .tables_in_scope()
-            .iter()
-            .flat_map(|st| {
-                let q = st.qualifier.clone();
-                st.table
-                    .columns
-                    .iter()
-                    .map(move |c| (q.clone(), c.name.clone()))
-            })
-            .collect();
-        if !qualified_cols.is_empty() {
-            let (q, name) = ctx.choose(&qualified_cols).unwrap().clone();
-            return Ok(Expr::column_ref(ctx, Some(q), name));
-        }
-    }
-    // Single table from scope
-    let col_names: Vec<String> = ctx
-        .tables_in_scope()
-        .iter()
-        .flat_map(|st| st.table.columns.iter().map(|c| c.name.clone()))
-        .collect();
-    if col_names.is_empty() {
+    let columns = scoped_columns(ctx);
+    let Some((qualifier, name)) = ctx.choose(&columns).cloned() else {
         return Err(GenError::exhausted(
             "column_ref",
             "no tables in scope (generation bug)",
         ));
-    }
-    let name = ctx.choose(&col_names).unwrap().clone();
-    Ok(Expr::column_ref(ctx, None, name))
+    };
+    Ok(Expr::column_ref(ctx, qualifier, name))
+}
+
+/// The columns of the tables in scope, as (qualifier, name). A column has a
+/// qualifier when more than one table is in scope.
+fn scoped_columns(ctx: &Context) -> Vec<(Option<String>, String)> {
+    let multi = ctx.has_multiple_tables();
+    ctx.tables_in_scope()
+        .iter()
+        .flat_map(|scoped| {
+            let qualifier = multi.then(|| scoped.qualifier.clone());
+            scoped
+                .table
+                .columns
+                .iter()
+                .map(move |column| (qualifier.clone(), column.name.clone()))
+        })
+        .collect()
 }
 
 /// Generate ORDER BY clause.
@@ -2683,6 +2722,98 @@ mod tests {
         }
 
         assert!(generated_aggregate);
+    }
+
+    #[test]
+    fn each_window_function_states_what_sqlite_gives_for_its_peers() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a, b); INSERT INTO t VALUES ('x', 0), ('y', 0);")
+            .unwrap();
+        for (name, arity, peers) in BUILTIN_WINDOW_FUNCS.iter().chain(AGGREGATE_WINDOW_FUNCS) {
+            let args = match arity {
+                WindowFnArity::ZeroArg => "",
+                WindowFnArity::OneArg | WindowFnArity::LagLead => "a",
+                WindowFnArity::Ntile => "2",
+                WindowFnArity::NthValue => "a, 1",
+                WindowFnArity::Concat => "a, ','",
+            };
+            // The result of the function for the rows 'x' and 'y', which
+            // are peers, when the window reads them in the order
+            // `direction` of their rowids.
+            let results = |direction: &str| -> Vec<Option<String>> {
+                let sql = format!(
+                    "WITH u AS MATERIALIZED (SELECT * FROM t ORDER BY rowid {direction}) \
+                     SELECT CAST({name}({args}) OVER (ORDER BY b) AS TEXT) FROM u ORDER BY a"
+                );
+                let mut statement = conn.prepare(&sql).unwrap();
+                statement
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            let by_place = results("ASC") != results("DESC");
+            assert_eq!(
+                by_place,
+                *peers == Peers::ResultByPlace,
+                "{name}: {:?} and {:?}",
+                results("ASC"),
+                results("DESC")
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_function_that_reads_neighbor_rows_orders_by_every_column() {
+        let generator = test_generator();
+        let table = generator.schema().tables[0].clone();
+        let mut with_neighbors = 0;
+        let mut with_equal_rows = 0;
+
+        for seed in 0..200 {
+            let mut ctx = Context::new_with_seed(seed);
+            ctx.with_table_scope([(table.clone(), None)], |ctx| -> Result<(), GenError> {
+                let expr = generate_window_function(ctx, WindowFramePolicy::Exclude, false)?;
+                let Expr::WindowFunction(window) = expr else {
+                    // percent_rank and cume_dist are inside printf.
+                    return Ok(());
+                };
+                let (.., peers) = BUILTIN_WINDOW_FUNCS
+                    .iter()
+                    .chain(AGGREGATE_WINDOW_FUNCS)
+                    .find(|(name, ..)| *name == window.name)
+                    .unwrap();
+                let reads_neighbors = *peers == Peers::ResultByPlace
+                    || window
+                        .frame
+                        .is_some_and(|frame| matches!(frame.mode, WindowFrameMode::Rows));
+                let terms: Vec<String> = window
+                    .order_by
+                    .iter()
+                    .map(|(term, _)| term.to_string())
+                    .collect();
+                let every_column = table.columns.iter().all(|column| {
+                    terms.contains(&column.name)
+                        && terms.contains(&format!("typeof({})", column.name))
+                });
+                if reads_neighbors {
+                    with_neighbors += 1;
+                    assert!(
+                        every_column,
+                        "seed {seed}: {} orders by {terms:?} only",
+                        window.name
+                    );
+                } else if !every_column {
+                    with_equal_rows += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        assert!(with_neighbors > 20, "{with_neighbors}");
+        // The other functions keep an ORDER BY in which rows can be equal.
+        assert!(with_equal_rows > 20, "{with_equal_rows}");
     }
 
     #[test]
