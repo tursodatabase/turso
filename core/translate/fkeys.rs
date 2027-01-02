@@ -2365,7 +2365,7 @@ fn new_row_check_columns(
     // Only an MVCC transaction checks its reads, and the temp database never
     // uses MVCC. For an attached database in the WAL mode, the instruction does
     // nothing.
-    if !search.only_new_rows_can_break_read()
+    if !search.only_new_rows_can_invalidate()
         || !program.is_mvcc_enabled()
         || database_id == crate::TEMP_DB_ID
     {
@@ -2896,7 +2896,7 @@ impl ChildRowsSearch {
         }
     }
 
-    fn only_new_rows_can_break_read(self) -> bool {
+    fn only_new_rows_can_invalidate(self) -> bool {
         match self {
             Self::CountViolations | Self::RestrictTrigger => true,
             Self::RepairViolations => false,
