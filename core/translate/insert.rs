@@ -2659,12 +2659,14 @@ fn bind_insert_source(
     }
 }
 
-/// Returns true if the values already have a type before the INSERT converts them. Examples:
+/// Returns true if the values already have a type before the INSERT converts them. Examples in
+/// PostgreSQL:
 ///
 /// INSERT INTO t (int_col) SELECT '9';                  -- false: '9' becomes the integer 9
 /// INSERT INTO t (int_col) SELECT '9' UNION SELECT '8'; -- true: '9' is already text, an error
 ///
 /// It is true for UNION, INTERSECT, EXCEPT and DISTINCT, and in PostgreSQL for WITH .. VALUES.
+/// SQLite has no such error: it stores 9 in both cases.
 fn source_is_already_typed(source: &ast::Select, resolver: &Resolver) -> bool {
     !source.body.compounds.is_empty()
         || match &source.body.select {
