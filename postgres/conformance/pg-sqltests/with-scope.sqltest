@@ -212,3 +212,26 @@ expect {
 expect @tursopg error {
     a volatile function in a subquery of a window function call is not supported
 }
+
+# A column list can name fewer columns than the query has. The others keep their names.
+test column-list-with-fewer-names-than-columns {
+    WITH c(x) AS (SELECT 1, 2) SELECT 1;
+    WITH c(x) AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM c;
+    WITH c(x) AS (VALUES (3, 4)) SELECT * FROM c;
+    WITH RECURSIVE c(x) AS (SELECT 1, 2 AS y UNION ALL SELECT x + 1, y + 1 FROM c WHERE x < 2) SELECT * FROM c;
+}
+expect {
+    1
+    1|2
+    3|4
+    1|2
+    2|3
+}
+
+test error-column-list-with-more-names-than-columns {
+    WITH c(x, y, z) AS (SELECT 1, 2) SELECT 1;
+}
+@sqlstate 42P10
+expect error {
+    WITH query "c" has 2 columns available but 3 columns specified
+}

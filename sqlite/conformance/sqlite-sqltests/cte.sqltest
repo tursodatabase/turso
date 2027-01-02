@@ -2003,3 +2003,10 @@ test cte-of-delete-read-by-where-subquery {
 expect {
     2|20
 }
+
+test cte-column-list-with-fewer-names-than-columns {
+    WITH c(x) AS (SELECT 1, 2) SELECT * FROM c;
+}
+expect error {
+    table c has 2 values for 1 columns
+}
