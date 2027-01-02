@@ -1,0 +1,25 @@
+# Table::legacy_name gives a lowercase copy of the name of a B-tree table. Old
+# code compares such names as text. Each call allocates, and it loses the name
+# that the user wrote.
+id: legacy-table-name
+language: rust
+severity: warning
+message: "Use Table::name, and compare names with schema::ident::same."
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+      regex: '^legacy_name(_ref)?$'
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: use_declaration
+            - kind: mod_item
+              has:
+                field: name
+                regex: ^tests$
