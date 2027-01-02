@@ -474,6 +474,7 @@ impl Connection {
                         .with_views(self.db.experimental_views_enabled())
                         .with_index_method(self.db.experimental_index_method_enabled())
                         .with_vacuum(self.db.experimental_vacuum_enabled())
+                        .with_autovacuum(self.db.experimental_autovacuum_enabled())
                         .with_without_rowid(self.db.experimental_without_rowid_enabled());
                     let is_memory_db = is_memory_like(path);
                     let io: Arc<dyn IO> = if is_memory_db {
