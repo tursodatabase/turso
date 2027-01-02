@@ -645,8 +645,9 @@ pub enum ResultAliases {
     /// Nowhere.
     None,
     /// Only as a term that is only a name, with a COLLATE counted as a part
-    /// of the term. A subquery in the clause cannot name them. In ORDER BY it
-    /// is an error when result columns with different expressions have the
+    /// of the term. A subquery in the clause cannot name them. The term can
+    /// also be the name of a result column without an alias: `a` names `t.a`.
+    /// It is an error when result columns with different expressions have the
     /// name. This is PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
     WholeTerm,
     /// Anywhere in the clause, the subqueries in it included. In ORDER BY,

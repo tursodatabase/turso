@@ -23,6 +23,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         create_table_as_renames_repeated_columns: false,
         binding_stops_at_first_error: true,
         checks_window_clause: true,
+        trigger_body_looks_up_tables_as_statement: true,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,

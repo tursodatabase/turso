@@ -137,7 +137,7 @@ fn only_turso_feature_refusals_depend_on_oracle_mode() {
 }
 
 fn analyze(conn: &Connection, sql: &str) -> Signature {
-    let (columns, slots) = conn.analyze(sql).map_err(|e| e.sqlstate.to_owned())?;
+    let (columns, slots) = conn.analyze(sql).map_err(|e| e.sqlstate.to_string())?;
     // OID zero is InvalidOid. Keep unknown positions in the signature so
     // neither a missing type nor a missing parameter can compare equal.
     Ok((

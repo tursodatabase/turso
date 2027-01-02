@@ -2108,11 +2108,16 @@ mod visit_mut {
         V: FnMut(&mut ast::Expr) -> Result<()>,
     {
         visitor(expr)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            visit_select_mut(select, visitor)?;
+        match expr {
+            ast::Expr::Subquery(select)
+            | ast::Expr::Exists(select)
+            | ast::Expr::InSelect { rhs: select, .. } => visit_select_mut(select, visitor)?,
+            ast::Expr::Unresolved(node) => {
+                if let ast::Unresolved::ArraySubLink(select) = &mut **node {
+                    visit_select_mut(select, visitor)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

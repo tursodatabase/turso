@@ -838,6 +838,7 @@ fn result_is_out_of_range() -> LimboError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
     use crate::functions::tests::{call, error_of, i, int32, run};
 
     fn inet_of(text: &str) -> Value {
@@ -891,10 +892,9 @@ mod tests {
 
     /// The DETAIL of the error of a call.
     fn detail_of(symbol: &str, args: &[Value]) -> Option<String> {
-        match call(symbol, args).unwrap_err() {
-            LimboError::Dialect(error) => error.detail,
-            other => panic!("{other:?}"),
-        }
+        PgError::expect(&call(symbol, args).unwrap_err())
+            .detail
+            .clone()
     }
 
     #[test]

@@ -280,6 +280,7 @@ fn hex2_to_uchar(hi: u8, lo: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
     use crate::functions::tests::{call, error_of, i, int32, run};
 
     fn mac8(text: &str) -> Value {
@@ -439,10 +440,8 @@ mod tests {
             run("macaddr_out", &[mac]),
             Value::build_text("08:00:2b:02:03:04")
         );
-        let error = match call("macaddr8tomacaddr", &[mac8("08:00:2b:01:02:03:04:05")]) {
-            Err(LimboError::Dialect(error)) => error,
-            other => panic!("{other:?}"),
-        };
+        let error = call("macaddr8tomacaddr", &[mac8("08:00:2b:01:02:03:04:05")]).unwrap_err();
+        let error = PgError::expect(&error);
         assert_eq!(error.code, "22003");
         assert_eq!(
             error.message,

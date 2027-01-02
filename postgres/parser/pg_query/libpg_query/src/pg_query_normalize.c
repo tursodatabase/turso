@@ -680,6 +680,8 @@ PgQueryNormalizeResult pg_query_normalize_ext(const char* input, bool normalize_
 		error->context   = NULL;
 		error->lineno    = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();
@@ -708,6 +710,7 @@ void pg_query_free_normalize_result(PgQueryNormalizeResult result)
     free(result.error->message);
     free(result.error->filename);
     free(result.error->funcname);
+    free(result.error->hint);
     free(result.error);
   }
 

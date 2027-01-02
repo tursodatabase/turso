@@ -656,14 +656,13 @@ fn int_sum(call: &Call<'_>, newval: impl Fn(&Call<'_>) -> i64) -> Result<Value> 
 
 #[cfg(test)]
 mod tests {
-    use turso_core::LimboError;
     use turso_pg_catalog::{PgAggregate, PgProc, PG_AGGREGATE};
 
     use super::super::numeric_out_internal;
     use super::*;
     use crate::functions::arrayfuncs::tests::{array, out};
     use crate::functions::lsyscache::{INT2OID, INT4OID, INT8OID};
-    use crate::functions::tests::{call, i, run};
+    use crate::functions::tests::{call, i, run, Raised};
 
     /// `'text'::int8[]`.
     fn state(text: &str) -> Value {
@@ -727,10 +726,7 @@ mod tests {
     /// server. SQL can call a function of the aggregate with any `int8[]`.
     #[test]
     fn the_functions_of_the_array_state_refuse_another_array() {
-        let error = |symbol: &str, args: &[Value]| match call(symbol, args).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        };
+        let error = |symbol: &str, args: &[Value]| Raised::from(call(symbol, args).unwrap_err());
         let expected = ("XX000", "expected 2-element int8 array".to_string());
         for text in [
             "{1,2,3}",

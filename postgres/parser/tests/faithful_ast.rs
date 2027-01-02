@@ -639,7 +639,8 @@ fn a_type_of_another_database_setof_and_percent_type_are_not_supported() {
     let sql = "CREATE FUNCTION f(a t.c%TYPE) RETURNS int LANGUAGE sql AS 'SELECT 1'";
     assert!(matches!(
         frontend_stmt(sql, &parse(sql).unwrap()),
-        Err(ParseError::Sqlstate { sqlstate: "0A000", message, .. }) if message.contains("%TYPE")
+        Err(ParseError::Sqlstate { sqlstate, message, .. })
+            if sqlstate == "0A000" && message.contains("%TYPE")
     ));
 }
 

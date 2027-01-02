@@ -436,8 +436,8 @@ expect {
     u|keep|11
 }
 
-# The function assigns to NEW, which tursopg cannot do yet.
-@compat-gap "syntax:plpgsql-assignment"
+# Each table has its own names of triggers, so two tables can have a trigger
+# with the same name.
 test trigger-name-on-two-tables {
     CREATE TABLE users (a int, updated int);
     CREATE TABLE posts (a int, updated int);
@@ -454,9 +454,6 @@ test trigger-name-on-two-tables {
 }
 expect {
     0|0
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # A trigger fires only for the event that it names.

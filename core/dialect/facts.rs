@@ -91,6 +91,15 @@ pub struct NameFacts {
     /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
     /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
     pub checks_window_clause: bool,
+
+    /// Whether the body of a trigger looks up a table as a statement of the session does: a name
+    /// without a qualifier by the search path, and each name with the USAGE checks of the role
+    /// that fires the trigger. If not, the body finds a table without a qualifier in the database
+    /// of the trigger, and checks no USAGE, as the body of a stored view. Example: a trigger on
+    /// `s.t` whose function reads `u` reads `public.u` in PostgreSQL with the default search
+    /// path, and reads `p.u` only when the role has USAGE on `p`. In SQLite, a trigger of an
+    /// attached database reads the `u` of that database.
+    pub trigger_body_looks_up_tables_as_statement: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -304,6 +313,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         create_table_as_renames_repeated_columns: true,
         binding_stops_at_first_error: false,
         checks_window_clause: false,
+        trigger_body_looks_up_tables_as_statement: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,

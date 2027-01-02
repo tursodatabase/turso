@@ -295,10 +295,11 @@ fn check_deterministic_collation(collid: Oid) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use crate::functions::datum;
     use crate::functions::tests::{error_of, i, int32, row_of, run};
     use crate::functions::{oid_function_call, FixedSession, Site};
-    use turso_core::{LimboError, Value};
+    use turso_core::Value;
 
     fn text(value: &str) -> Value {
         Value::build_text(value.to_string())
@@ -491,9 +492,8 @@ mod tests {
         for symbol in ["hashtext", "hashtextextended"] {
             let args = [text("abc"), i(1)];
             let args = &args[..row_of(symbol).proargtypes.len()];
-            let LimboError::Dialect(error) = with_collation(symbol, 0, args).unwrap_err() else {
-                panic!("not an error of PostgreSQL");
-            };
+            let error = with_collation(symbol, 0, args).unwrap_err();
+            let error = PgError::expect(&error);
             assert_eq!(error.code, "42P22");
             assert_eq!(
                 error.message,
@@ -504,10 +504,8 @@ mod tests {
                 Some("Use the COLLATE clause to set the collation explicitly.")
             );
             // A collation that `CREATE COLLATION` made is not known here.
-            let LimboError::Dialect(error) = with_collation(symbol, 70000, args).unwrap_err()
-            else {
-                panic!("not an error of PostgreSQL");
-            };
+            let error = with_collation(symbol, 70000, args).unwrap_err();
+            let error = PgError::expect(&error);
             assert_eq!(error.code, "0A000");
         }
         assert_eq!(error_of("hashtext", &[text("abc")]).0, "42P22");

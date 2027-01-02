@@ -381,3 +381,65 @@ fn dump_of_extensions_restores_into_postgres() {
         ]
     );
 }
+
+const COMPOSITE_STATEMENTS: [&str; 5] = [
+    "CREATE TYPE pair AS (a integer, b text)",
+    "CREATE TYPE nested AS (p pair, n integer)",
+    "CREATE TABLE t (id integer PRIMARY KEY, p pair, n nested, ps pair[])",
+    "INSERT INTO t VALUES (1, '(1,x)', '(\"(2,y)\",3)', ARRAY['(4,z)'::pair])",
+    "INSERT INTO t VALUES (2, NULL, NULL, NULL)",
+];
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_a_composite_type_before_the_table_that_uses_it() {
+    let dump = dump_after(&COMPOSITE_STATEMENTS);
+    let position = |text: &str| {
+        dump.find(text)
+            .unwrap_or_else(|| panic!("the dump has no {text}:\n{dump}"))
+    };
+    assert!(dump.contains("CREATE TYPE public.pair AS (\n\ta integer,\n\tb text\n);"));
+    assert!(position("CREATE TYPE public.pair AS") < position("CREATE TYPE public.nested AS"));
+    assert!(position("CREATE TYPE public.nested AS") < position("CREATE TABLE public.t "));
+    assert!(!dump.contains("CREATE TABLE public.pair"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql, pg_dump and PG_DSN; run by make test-pgdump"]
+fn dump_of_composite_types_restores_into_postgres() {
+    let dsn = std::env::var("PG_DSN").expect("PG_DSN names the PostgreSQL server");
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("dump.sql");
+    fs::write(&file, dump_after(&COMPOSITE_STATEMENTS)).unwrap();
+
+    let database = format!("restore_composite_{}", std::process::id());
+    reference_psql(
+        &dsn,
+        "postgres",
+        &["--command", &format!("CREATE DATABASE \"{database}\"")],
+    );
+    let restored = std::panic::catch_unwind(|| {
+        reference_psql(
+            &dsn,
+            &database,
+            &["--set", "ON_ERROR_STOP=1", "--file", file.to_str().unwrap()],
+        );
+        reference_psql(
+            &dsn,
+            &database,
+            &["--command", "SELECT id, p, n, ps FROM t ORDER BY id"],
+        )
+    });
+    reference_psql(
+        &dsn,
+        "postgres",
+        &[
+            "--command",
+            &format!("DROP DATABASE \"{database}\" WITH (FORCE)"),
+        ],
+    );
+    assert_eq!(
+        restored.unwrap().lines().collect::<Vec<_>>(),
+        ["1|(1,x)|(\"(2,y)\",3)|{\"(4,z)\"}", "2|||"]
+    );
+}

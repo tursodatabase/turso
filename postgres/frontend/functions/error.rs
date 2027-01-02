@@ -24,9 +24,12 @@
 //! error. A port returns the same `Err`, and the caller that wants a soft
 //! error reads it.
 
-use turso_core::{DialectError, LimboError};
+use turso_core::{DialectErrorType, LimboError};
+
+use crate::error::PgError;
 
 pub(crate) use turso_pg_parser::errcodes::*;
+use turso_pg_parser::SqlState;
 
 /// The result of a function that can report an error softly: PostgreSQL's
 /// `ErrorSaveContext`. A function that returns `Result<SoftResult<T>>`
@@ -36,16 +39,16 @@ pub(crate) use turso_pg_parser::errcodes::*;
 pub(crate) type SoftResult<T> = std::result::Result<T, LimboError>;
 
 /// An error with the SQLSTATE `code` and the primary message `message`.
-pub(crate) fn ereport(code: &'static str, message: impl Into<String>) -> LimboError {
+pub(crate) fn ereport(code: SqlState, message: impl Into<String>) -> LimboError {
     Report::new(code, message).into()
 }
 
 /// An error that has a DETAIL or a HINT.
-pub(crate) struct Report(DialectError);
+pub(crate) struct Report(PgError);
 
 impl Report {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self(DialectError {
+    pub(crate) fn new(code: SqlState, message: impl Into<String>) -> Self {
+        Self(PgError {
             code,
             message: message.into(),
             detail: None,
@@ -79,6 +82,6 @@ impl Report {
 
 impl From<Report> for LimboError {
     fn from(report: Report) -> Self {
-        LimboError::Dialect(Box::new(report.0))
+        report.0.encode()
     }
 }
