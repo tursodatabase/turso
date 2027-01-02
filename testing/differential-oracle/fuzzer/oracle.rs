@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, OnceLock};
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
 };
 
@@ -449,10 +449,9 @@ impl DifferentialOracle {
     /// The query that reads every row of `table`. The name is in quotes,
     /// because a script can name a table `"order"` or `"a b"`.
     fn snapshot_query(table: &sql_gen::Table, rowids: HiddenRowids) -> String {
-        let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let name = match &table.database {
-            Some(database) => format!("{}.{}", quote(database), quote(&table.name)),
-            None => quote(&table.name),
+            Some(database) => format!("{}.{}", quoted(database), quoted(&table.name)),
+            None => quoted(&table.name),
         };
         match rowids {
             HiddenRowids::Compare => format!("SELECT rowid, * FROM {name} ORDER BY rowid"),
@@ -835,7 +834,7 @@ fn check_differential_inner(
 ///   order. Example: sum() fails with "integer overflow" for 1, MAX, -1
 ///   and not for -1, 1, MAX.
 ///
-/// The probe runs the query again on SQLite in two ways:
+/// The probe runs the query again on SQLite in three ways:
 ///
 /// - With `PRAGMA reverse_unordered_selects`, which makes SQLite read each
 ///   table and index backwards where no ORDER BY asks for an order. This
@@ -845,11 +844,20 @@ fn check_differential_inner(
 ///   ascending and once descending. This shows a LIMIT, a scalar subquery
 ///   or an ordered aggregate that cuts or orders rows which are equal in
 ///   the ORDER BY terms.
+/// - With the rows of each table in the order of their rowids (see
+///   [`with_tables_in_order`]), once ascending and once descending. This
+///   shows a window function that reads the rows next to a row, such as
+///   `lead(a) OVER (ORDER BY b)`, when rows are equal in `b`. The pragma
+///   does not show it: SQLite sorts the input of a window that has an
+///   ORDER BY or a PARTITION BY, and it reads a table backwards only for a
+///   query without a sort.
 ///
-/// A query that passes both can still be undefined, so the generator's own
-/// analysis (`GeneratedStatement::has_unordered_limit`) stays in use. The
-/// probe covers statements that have no such analysis: the candidates of
-/// the shrinker and the scripts of the probe tool.
+/// A query that passes all three can still be undefined, so the generator
+/// keeps its own rules: the analysis of a LIMIT
+/// (`GeneratedStatement::has_unordered_limit`), and an ORDER BY with every
+/// column for a window function that reads the rows next to a row. The
+/// probe covers statements that have no such rules: the candidates of the
+/// shrinker and the scripts of the probe tool.
 fn reference_result_is_unstable(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
@@ -878,17 +886,31 @@ fn reference_result_is_unstable(
     );
 
     let tokens = tokenize(sql);
-    let ties = with_ties_broken(&tokens, "ASC")
-        .zip(with_ties_broken(&tokens, "DESC"))
-        .map(|(ascending, descending)| {
-            (
-                DifferentialOracle::execute_sqlite(sqlite_conn, &render(&ascending)),
-                DifferentialOracle::execute_sqlite(sqlite_conn, &render(&descending)),
-            )
-        })
-        // When the rewrite is not valid for the query, both fail, and the
-        // rewrite shows nothing.
-        .filter(|(ascending, descending)| !(ascending.is_error() && descending.is_error()));
+    // The results of a rewrite of the query in its two directions.
+    let in_both_directions = |rewrite: &dyn Fn(&str) -> Option<Vec<Token>>| {
+        rewrite("ASC")
+            .zip(rewrite("DESC"))
+            .map(|(ascending, descending)| {
+                (
+                    DifferentialOracle::execute_sqlite(sqlite_conn, &render(&ascending)),
+                    DifferentialOracle::execute_sqlite(sqlite_conn, &render(&descending)),
+                )
+            })
+            // When the rewrite is not valid for the query, both fail, and
+            // the rewrite shows nothing.
+            .filter(|(ascending, descending)| !(ascending.is_error() && descending.is_error()))
+    };
+    let ties = in_both_directions(&|direction| with_ties_broken(&tokens, direction));
+    // The copies of the tables have no indexes, so SQLite can choose
+    // another plan for them, and a plan can change a result that no order
+    // of the rows changes: the error of an expression that SQLite computes
+    // from an index for a row that the rest of the WHERE clause removes.
+    // Only a result that differs between the two directions depends on the
+    // order of the rows.
+    let tables =
+        in_both_directions(&|direction| with_tables_in_order(sqlite_conn, &tokens, direction))
+            .filter(|(ascending, descending)| query_results_differ(ascending, descending));
+    let rewrites: Vec<(QueryResult, QueryResult)> = [ties, tables].into_iter().flatten().collect();
 
     match (turso, baseline) {
         (QueryResult::Error(_), _) | (_, QueryResult::Error(_)) => {
@@ -899,13 +921,13 @@ fn reference_result_is_unstable(
                 QueryResult::Rows(_) | QueryResult::Ok => !query_results_differ(turso, other),
             };
             explains(&reversed)
-                || ties.as_ref().is_some_and(|(ascending, descending)| {
-                    explains(ascending) || explains(descending)
-                })
+                || rewrites
+                    .iter()
+                    .any(|(ascending, descending)| explains(ascending) || explains(descending))
         }
         (QueryResult::Rows(turso), QueryResult::Rows(baseline)) => {
             let mut others = vec![&reversed];
-            if let Some((ascending, descending)) = &ties {
+            for (ascending, descending) in &rewrites {
                 if query_results_differ(ascending, descending) {
                     others.extend([ascending, descending]);
                 }
@@ -914,9 +936,9 @@ fn reference_result_is_unstable(
         }
         (QueryResult::Rows(_) | QueryResult::Ok, QueryResult::Rows(_) | QueryResult::Ok) => {
             query_results_differ(baseline, &reversed)
-                || ties.as_ref().is_some_and(|(ascending, descending)| {
-                    query_results_differ(ascending, descending)
-                })
+                || rewrites
+                    .iter()
+                    .any(|(ascending, descending)| query_results_differ(ascending, descending))
         }
     }
 }
@@ -1156,6 +1178,91 @@ pub(crate) fn with_ties_broken(tokens: &[Token], direction: &str) -> Option<Vec<
         out.splice(at..at, terms);
     }
     Some(out)
+}
+
+/// `tokens` with a WITH clause in front that gives each table that the query
+/// names the rows of that table in the order `direction` of their rowids:
+///
+/// ```sql
+/// WITH "t" AS MATERIALIZED (SELECT * FROM "main"."t" ORDER BY rowid DESC)
+/// SELECT lead(a) OVER (ORDER BY b) FROM t
+/// ```
+///
+/// The query reads the same rows and columns, with the column types and
+/// collations of the table, in another order. The copy has no indexes, so
+/// SQLite can also choose another plan: the caller uses the two directions
+/// only when their results differ. A query that names a table with its
+/// database (`main.t`) reads that table itself. A query that the WITH clause makes invalid, such as one that
+/// reads `t.rowid`, fails in both directions.
+///
+/// Returns `None` when the statement is not a query or names no table with
+/// rowids.
+fn with_tables_in_order(
+    sqlite_conn: &rusqlite::Connection,
+    tokens: &[Token],
+    direction: &str,
+) -> Option<Vec<Token>> {
+    let has_with = tokens.first()?.is_keyword("WITH");
+    if !has_with && !tokens[0].is_keyword("SELECT") {
+        return None;
+    }
+    // A name without a database is the table of the temp database first,
+    // then of main, then of each attached database in the order of ATTACH.
+    let tables: Vec<(String, String)> = sqlite_conn
+        .prepare(
+            "SELECT list.schema, list.name
+             FROM pragma_table_list AS list
+             JOIN pragma_database_list AS database ON database.name = list.schema
+             WHERE list.type = 'table' AND list.wr = 0 AND substr(list.name, 1, 7) <> 'sqlite_'
+             ORDER BY database.name <> 'temp', database.seq",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .ok()?;
+    let named: HashSet<String> = tokens.iter().filter_map(Token::name).collect();
+    let mut copied = HashSet::new();
+    let copies: Vec<String> = tables
+        .iter()
+        .filter(|(_, table)| {
+            let name = table.to_lowercase();
+            named.contains(&name) && copied.insert(name)
+        })
+        .map(|(database, table)| {
+            format!(
+                "{} AS MATERIALIZED (SELECT * FROM {}.{} ORDER BY rowid {direction})",
+                quoted(table),
+                quoted(database),
+                quoted(table)
+            )
+        })
+        .collect();
+    if copies.is_empty() {
+        return None;
+    }
+    let mut clause = tokenize(&copies.join(", "));
+    // The copies go in front of the WITH clause of the query, if it has one.
+    let at = if has_with {
+        clause.push(Token::new(TokenKind::Punct, ",".to_string()));
+        1 + usize::from(
+            tokens
+                .get(1)
+                .is_some_and(|token| token.is_keyword("RECURSIVE")),
+        )
+    } else {
+        clause.insert(0, Token::word("WITH"));
+        0
+    };
+    let mut out = tokens.to_vec();
+    out.splice(at..at, clause);
+    Some(out)
+}
+
+/// `name` in double quotes, so that any name is a valid identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The warning for a row mismatch on a query whose rows SQLite itself
@@ -2307,6 +2414,168 @@ mod tests {
         ));
         // Turso gives another value than SQLite gives in any order.
         assert!(!unstable("SELECT sum(n) FROM early", &run("SELECT 5")));
+    }
+
+    #[test]
+    fn a_window_over_equal_rows_is_unstable_only_in_the_column_that_reads_neighbor_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t0 (c0);
+             INSERT INTO t0 VALUES (0), (0);
+             CREATE TABLE t1 (c1, c2);
+             INSERT INTO t1 VALUES (0, 'x'), (1, 'y');",
+        )
+        .unwrap();
+        let run = |sql: &str| DifferentialOracle::execute_sqlite(&conn, sql);
+        // `turso` is a query that gives the rows of Turso.
+        let unstable = |sql: &str, turso: &str| {
+            reference_result_is_unstable(&conn, sql, &run(sql), &run(turso))
+        };
+
+        // The four rows of the join are equal in the ORDER BY of `lead`, so
+        // `lead` gives the c2 of any other row. SQLite reads t0 in the outer
+        // loop. An engine that reads t1 there gives the rows of `turso`.
+        let join = "SELECT c1, lead(c2) OVER (ORDER BY 0) FROM t0 JOIN t1";
+        assert!(!query_results_differ(
+            &run(join),
+            &run("VALUES (0, 'y'), (1, 'x'), (0, 'y'), (1, NULL)")
+        ));
+        let turso = "VALUES (0, 'x'), (0, 'y'), (1, 'y'), (1, NULL)";
+        assert!(unstable(join, turso));
+        // The first column is the same in each order of the rows.
+        assert!(!unstable(
+            join,
+            "VALUES (5, 'x'), (0, 'y'), (1, 'y'), (1, NULL)"
+        ));
+
+        // No two rows are equal in this ORDER BY, so each difference is a
+        // failure.
+        let ordered = "SELECT c1, lead(c2) OVER (ORDER BY c1) FROM t1";
+        assert!(!unstable(ordered, "VALUES (0, NULL), (1, 'x')"));
+        // rank() gives equal rows the same number in each order.
+        let rank = "SELECT c1, rank() OVER (ORDER BY 0) FROM t0 JOIN t1";
+        assert!(!unstable(rank, "VALUES (0, 1), (1, 2), (0, 3), (1, 4)"));
+    }
+
+    #[test]
+    fn tables_in_order_gives_each_named_table_a_copy_in_a_with_clause() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a);
+             CREATE TABLE \"two words\" (a);
+             CREATE TABLE other (a);
+             CREATE TABLE keyed (a PRIMARY KEY) WITHOUT ROWID;
+             CREATE VIEW v AS SELECT a FROM t;
+             CREATE TEMP TABLE shadow (a);
+             CREATE TABLE main.shadow (a);",
+        )
+        .unwrap();
+        let rewrite = |sql: &str| {
+            with_tables_in_order(&conn, &tokenize(sql), "DESC").map(|tokens| render(&tokens))
+        };
+        // `render` writes no space between a word and a bracket.
+        let copy = |database: &str, table: &str| {
+            format!(
+                "\"{table}\" AS MATERIALIZED(SELECT * FROM \"{database}\".\"{table}\" ORDER BY rowid DESC)"
+            )
+        };
+
+        assert_eq!(
+            rewrite("SELECT a FROM T"),
+            Some(format!("WITH {} SELECT a FROM T", copy("main", "t")))
+        );
+        assert_eq!(
+            rewrite("SELECT 1 FROM \"two words\""),
+            Some(format!(
+                "WITH {} SELECT 1 FROM \"two words\"",
+                copy("main", "two words")
+            ))
+        );
+        // The copies go in front of the WITH clause of the query.
+        assert_eq!(
+            rewrite("WITH c AS (SELECT a FROM t) SELECT a FROM c"),
+            Some(format!(
+                "WITH {}, c AS (SELECT a FROM t) SELECT a FROM c",
+                copy("main", "t")
+            ))
+        );
+        assert_eq!(
+            rewrite("WITH RECURSIVE c AS (SELECT a FROM t) SELECT a FROM c"),
+            Some(format!(
+                "WITH RECURSIVE {}, c AS (SELECT a FROM t) SELECT a FROM c",
+                copy("main", "t")
+            ))
+        );
+        // A name without a database is the temp table.
+        assert_eq!(
+            rewrite("SELECT a FROM shadow"),
+            Some(format!(
+                "WITH {} SELECT a FROM shadow",
+                copy("temp", "shadow")
+            ))
+        );
+        // A table without rowids and a view have no copy, and a statement
+        // that is not a query has no WITH clause.
+        assert_eq!(rewrite("SELECT a FROM keyed JOIN v"), None);
+        assert_eq!(rewrite("SELECT 1"), None);
+        assert_eq!(rewrite("PRAGMA table_info(t)"), None);
+        assert_eq!(rewrite("INSERT INTO other SELECT a FROM t"), None);
+    }
+
+    #[test]
+    fn a_query_that_the_copies_of_the_tables_make_invalid_is_not_unstable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a, b); INSERT INTO t VALUES ('x', 0), ('y', 0);")
+            .unwrap();
+        let run = |sql: &str| DifferentialOracle::execute_sqlite(&conn, sql);
+        let error = QueryResult::Error("no such column".to_string());
+
+        // The copy of `t` has no rowid, so the query fails with the copy in
+        // each direction. That does not show that SQLite fails in another
+        // order of the rows.
+        let sql = "SELECT t.rowid, lead(a) OVER (ORDER BY b, rowid) FROM t";
+        assert!(!run(sql).is_error());
+        assert!(!reference_result_is_unstable(&conn, sql, &run(sql), &error));
+        assert!(!reference_result_is_unstable(
+            &conn,
+            sql,
+            &run(sql),
+            &run("VALUES (1, 'x'), (2, NULL)")
+        ));
+    }
+
+    #[test]
+    fn a_result_that_only_the_plan_of_the_copies_changes_is_not_unstable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a, b);
+             INSERT INTO t VALUES (1, 5), (2, -9223372036854775808);
+             CREATE INDEX i ON t (b);",
+        )
+        .unwrap();
+        let run = |sql: &str| DifferentialOracle::execute_sqlite(&conn, sql);
+
+        // SQLite computes abs(b) from the index for the second row, before
+        // it reads the row and sees that `a = 1` removes it. The copies of
+        // `t` have no index, so SQLite reads the terms from the left and
+        // gives the row in both directions. No order of the rows gives the
+        // row with the index, so the error is not a result of the order.
+        let sql = "SELECT a FROM t WHERE b <= 5 AND a = 1 AND abs(b) > 0";
+        assert!(run(sql).is_error());
+        let tokens = tokenize(sql);
+        for direction in ["ASC", "DESC"] {
+            let copy = with_tables_in_order(&conn, &tokens, direction).unwrap();
+            assert!(!query_results_differ(
+                &run(&render(&copy)),
+                &run("SELECT 1")
+            ));
+        }
+        assert!(!reference_result_is_unstable(
+            &conn,
+            sql,
+            &run(sql),
+            &run("SELECT 1")
+        ));
     }
 
     #[test]
