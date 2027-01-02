@@ -624,27 +624,22 @@ pub(super) fn unify_compound_columns(
             .iter()
             .map(|arm| {
                 arm.result_columns[column]
-                    .name(&arm.table_references)
+                    .name_in_query(&arm.table_references)
                     .map(Into::into)
             })
             .collect();
-        let mut common = None;
+        let mut common = arms[0].result_columns[column]
+            .value_type
+            .expect("a finished typed result list has its types");
         // The column type at each UNION, INTERSECT or EXCEPT that removes duplicates.
         let mut key_types: Vec<ast::ValueType> = Vec::new();
-        for last in 1..arms.len() {
-            let place = unify_place(operators[last - 1]);
-            let mut inputs: Vec<&mut Expr> = Vec::new();
-            let mut tables: Vec<Option<&TableReferences>> = Vec::new();
-            for arm in arms[..=last].iter_mut() {
-                push_column_inputs(arm, column, &mut inputs, &mut tables);
+        for (index, operator) in operators.iter().enumerate() {
+            let (left, right) = arms.split_at_mut(index + 1);
+            common = unify_set_operation(left, common, right[0], *operator, column, typing)?;
+            if *operator != ast::CompoundOperator::UnionAll {
+                key_types.push(common);
             }
-            let ty = typing.unify(&mut inputs, &tables, place)?;
-            if operators[last - 1] != ast::CompoundOperator::UnionAll {
-                key_types.push(ty);
-            }
-            common = Some(ty);
         }
-        let common = common.expect("a set operation has two arms or more");
         // FIXME(pg-setop-tree): PostgreSQL removes duplicates in each operation's own column type.
         // We convert every arm to the last type first, so two different values can become equal:
         // `bigint UNION bigint UNION ALL double precision`. A plan node per operation fixes this.
@@ -667,7 +662,9 @@ pub(super) fn unify_compound_columns(
             result_column.value_type = Some(common);
             // A column that is cast to the common type keeps its name.
             // Example: `SELECT a FROM t UNION SELECT 1.5` has a column `a`.
+            // No column gets the name `a:1`, which we give to the second column `a` of a subquery.
             if result_column.name(table_references) != name.as_deref() {
+                result_column.alias = None;
                 result_column.implicit_column_name = name;
                 result_column.name_source = crate::translate::plan::NameSource::Text;
             }
@@ -676,40 +673,117 @@ pub(super) fn unify_compound_columns(
     Ok(())
 }
 
-/// Returns the [crate::dialect::StatementTyper::unify] kind for the inputs of `operator`.
-pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyKind {
+/// Types column `column` of the set operation `operator` between `left` and `right`. Casts the
+/// expressions of both to the common type and returns it. `left` has the SELECTs of the operations
+/// before this one, and `left_type` is the type of its column.
+pub(super) fn unify_set_operation(
+    left: &mut [&mut SelectPlan],
+    left_type: ast::ValueType,
+    right: &mut SelectPlan,
+    operator: ast::CompoundOperator,
+    column: usize,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<ast::ValueType> {
     use crate::dialect::UnifyKind;
-    match operator {
+    let place = match operator {
         ast::CompoundOperator::Union => UnifyKind::Union,
         ast::CompoundOperator::UnionAll => UnifyKind::UnionAll,
         ast::CompoundOperator::Intersect => UnifyKind::Intersect,
         ast::CompoundOperator::Except => UnifyKind::Except,
+    };
+    let right_type = right.result_columns[column]
+        .value_type
+        .expect("a finished typed result list has its types");
+    // The typer sees a SELECT as its expression, and any other input as a column.
+    let left_is_select = left.len() == 1 && left[0].values.is_empty();
+    let right_is_select = right.values.is_empty();
+    let mut left_node = column_node(left_type);
+    let mut right_node = column_node(right_type);
+    let (left_input, left_tables) = if left_is_select {
+        select_column(left[0], column)
+    } else {
+        (&mut left_node, None)
+    };
+    let (right_input, right_tables) = if right_is_select {
+        select_column(right, column)
+    } else {
+        (&mut right_node, None)
+    };
+    let common = typing.unify(
+        &mut [left_input, right_input],
+        &[left_tables, right_tables],
+        place,
+    )?;
+    if left_type.ty.id != common.ty.id {
+        for select in left {
+            cast_column_values(select, column, common, typing)?;
+        }
     }
+    if right_type.ty.id != common.ty.id {
+        cast_column_values(right, column, common, typing)?;
+    }
+    Ok(common)
 }
 
-/// Adds the expressions that give column `column` of `select` its values to `inputs`, and
-/// their tables to `tables`. A VALUES list adds the value of each row.
-pub(super) fn push_column_inputs<'a>(
-    select: &'a mut SelectPlan,
+/// A node for a column of type `ty` whose rows come from more than one expression.
+pub(super) fn column_node(ty: ast::ValueType) -> Expr {
+    Expr::Typed(Box::new(ast::Typed::CaseTest {
+        ty: ty.ty,
+        collation: ty.collation,
+    }))
+}
+
+/// Whether `expr` is a [column_node], with nothing around it.
+pub(super) fn is_column_node(expr: &Expr) -> bool {
+    matches!(expr, Expr::Typed(typed) if matches!(**typed, ast::Typed::CaseTest { .. }))
+}
+
+fn select_column(select: &mut SelectPlan, column: usize) -> (&mut Expr, Option<&TableReferences>) {
+    let SelectPlan {
+        result_columns,
+        table_references,
+        ..
+    } = select;
+    (&mut result_columns[column].expr, Some(&*table_references))
+}
+
+/// Casts the values of column `column` of `select` to `ty`, the type of a set operation that it is
+/// in. PostgreSQL's planner does this (generate_setop_tlist). Skips a value that has the type
+/// already, as the expression of a SELECT that the typer saw.
+fn cast_column_values(
+    select: &mut SelectPlan,
     column: usize,
-    inputs: &mut Vec<&'a mut Expr>,
-    tables: &mut Vec<Option<&'a TableReferences>>,
-) {
+    ty: ast::ValueType,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
     let SelectPlan {
         result_columns,
         table_references,
         values,
         ..
     } = select;
-    if values.is_empty() {
-        inputs.push(&mut result_columns[column].expr);
-        tables.push(Some(&*table_references));
-    } else {
-        for row in values.iter_mut() {
-            inputs.push(&mut *row[column]);
-            tables.push(Some(&*table_references));
+    let tables = Some(&*table_references);
+    let mut node = column_node(ty);
+    let mut cast = |value: &mut Expr| {
+        if typing.value_type(value, tables).ty.id == ty.ty.id {
+            return Ok(());
         }
+        // `ty` is first, because the first of two types that convert to each other wins.
+        let cast_to = typing.unify(
+            &mut [&mut node, value],
+            &[None, tables],
+            crate::dialect::UnifyKind::UnionAll,
+        )?;
+        assert_eq!(
+            cast_to.ty.id, ty.ty.id,
+            "a value of a set operation converts to the type of its column"
+        );
+        Ok(())
+    };
+    if values.is_empty() {
+        return cast(&mut result_columns[column].expr);
     }
+    values.iter_mut().try_for_each(|row| cast(&mut row[column]))
 }
 
 /// Casts each VALUES column to the common type of its values, with the typer.

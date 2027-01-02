@@ -5336,7 +5336,7 @@ fn typer_unifies_set_operations_and_values() {
             "finish Result",
             "finish_result_list SetOperationArm 1",
             "unify Union integer, integer",
-            "unify Except integer, integer, integer",
+            "unify Except integer, integer",
             "finish_statement",
         ],
         None,
@@ -5355,7 +5355,7 @@ fn typer_unifies_set_operations_and_values() {
             "finish Result",
             "finish_result_list SetOperationArm 1",
             "unify UnionAll integer, integer",
-            "unify Union integer, integer, integer",
+            "unify Union integer, integer",
             "finish_statement",
         ],
         None,
@@ -5857,6 +5857,29 @@ fn typer_checks_the_columns_of_a_recursive_cte() {
             "finish Result",
             "finish_result_list SetOperationArm 1",
             "unify UnionAll unknown, text",
+            "check_recursive_column r 0",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    // The first part is a set operation, and one input of the recursive one.
+    check(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 5 UNION ALL SELECT n FROM r) SELECT n FROM r",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, integer",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, integer",
             "check_recursive_column r 0",
             "type_node Column",
             "finish Result",
@@ -8616,12 +8639,12 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         // A column name of the second SELECT.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
-            "column \"y\" does not exist",
+            "no such column: y",
         ),
         // A table column name that the result column does not have.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
-            "column \"a\" does not exist",
+            "no such column: a",
         ),
         (
             "SELECT a AS x, a AS x FROM t UNION ALL SELECT 0, 0 ORDER BY x",
@@ -8629,11 +8652,11 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         ),
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY x + 1",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            "ORDER BY term does not match any column in the result set",
         ),
         (
             "SELECT b AS x FROM t UNION ALL SELECT 'q' ORDER BY x COLLATE nocase",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            "ORDER BY term does not match any column in the result set",
         ),
     ] {
         let found = typed_error(&conn, sql).to_string();

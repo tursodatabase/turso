@@ -13,6 +13,7 @@ use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
 use crate::translate::bind::BindContext;
+use crate::translate::collate::{column_node, is_column_node};
 use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
@@ -594,7 +595,7 @@ fn finish_compound_binding(
         )
     })?;
     last.non_from_clause_subqueries
-        .extend(query.subqueries.into_inner());
+        .extend(query.subqueries.take());
 
     // PostgreSQL merges the arms of a UNION ALL into one query and forgets their WINDOW clauses,
     // but not of an arm that calls a window function.
@@ -614,7 +615,19 @@ fn finish_compound_binding(
         .map(|(plan, _)| plan)
         .chain(std::iter::once(&*last))
         .collect();
-    let order_by = resolve_compound_order_by(&order_by, &all_plans, &root, resolver)?;
+    let order_by = match resolver.facts().queries.compound_order_by_terms {
+        crate::dialect::CompoundOrderByTerms::AnyArm => {
+            resolve_compound_order_by(&order_by, &all_plans, &root, resolver)?
+        }
+        crate::dialect::CompoundOrderByTerms::FirstArmName => resolve_order_by_result_columns(
+            &order_by,
+            all_plans[0],
+            &scope,
+            resolver,
+            binder,
+            connection,
+        )?,
+    };
 
     Ok(Plan::CompoundSelect {
         left,
@@ -2585,45 +2598,19 @@ fn resolve_compound_order_by_expr(
     resolver: &Resolver,
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
-    let num_result_columns = all_plans[0].result_columns.len();
-    let first_arm_name = match resolver.facts().queries.compound_order_by_terms {
-        crate::dialect::CompoundOrderByTerms::AnyArm => false,
-        crate::dialect::CompoundOrderByTerms::FirstArmName => true,
-    };
-    match expr {
-        // An explicit COLLATE wraps the column reference. Resolve the inner
-        // reference and carry the collation so it overrides the referenced
-        // column's own collation when the compound result is sorted.
-        ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
-            let (col_idx, _) =
-                resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
-            let collation = TextCollation::new(collation_name.as_str())?;
-            return Ok((col_idx, Some(CollationSeq::Text(collation))));
-        }
-        // Case 1: Numeric column reference (e.g., ORDER BY 1). As in SQLite's
-        // sqlite3ExprIsInteger, only literals that fit a 32-bit int count as
-        // column positions.
-        ast::Expr::Literal(ast::Literal::Numeric(num)) => {
-            if let Ok(column_number) = num.parse::<i32>() {
-                if column_number <= 0 || column_number as usize > num_result_columns {
-                    return Err(resolver.catalog.dialect.refusal_error(
-                        Refusal::PositionNotInSelectList {
-                            clause: "ORDER BY",
-                            position: i64::from(column_number),
-                            columns: num_result_columns,
-                            compound: true,
-                        },
-                    ));
-                }
-                return Ok((column_number as usize - 1, None));
-            }
-        }
-        _ => {}
+    // An explicit COLLATE wraps the column reference. Resolve the inner
+    // reference and carry the collation so it overrides the referenced
+    // column's own collation when the compound result is sorted.
+    if let ast::Expr::Collate(inner, collation_name) = expr {
+        let (col_idx, _) =
+            resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
+        let collation = TextCollation::new(collation_name.as_str())?;
+        return Ok((col_idx, Some(CollationSeq::Text(collation))));
     }
-    if first_arm_name {
-        if let Some(index) = compound_order_by_first_arm_name(expr, all_plans[0], root, resolver)? {
-            return Ok((index, None));
-        }
+    if let Some(index) =
+        compound_order_by_position(expr, all_plans[0].result_columns.len(), resolver)?
+    {
+        return Ok((index, None));
     }
 
     for plan in all_plans {
@@ -2687,98 +2674,31 @@ fn resolve_compound_order_by_expr(
     );
 }
 
-/// The index of the first SELECT's result column that the ORDER BY term names.
-/// The term must name exactly one column. None when the term is a cast of such a column,
-/// which the rule of the SQLite dialect decides.
-fn compound_order_by_first_arm_name(
+/// The 0-based index of the result column that `expr` is the number of, as in `ORDER BY 1`. As in
+/// SQLite's sqlite3ExprIsInteger, only a literal that fits a 32-bit int is a column number.
+fn compound_order_by_position(
     expr: &ast::Expr,
-    first_arm: &SelectPlan,
-    root: &BindScope,
+    columns: usize,
     resolver: &Resolver,
 ) -> Result<Option<usize>> {
-    let name = match result_columns_with_name(expr, first_arm, resolver) {
-        Some((name, indexes)) => match indexes[..] {
-            [index] => return Ok(Some(index)),
-            [_, _, ..] => {
-                crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous")
-            }
-            [] => Some(name),
-        },
-        None => None,
-    };
-    // FIXME(pg-typer-hooks): PostgreSQL takes a cast of a result column as that column when
-    // the cast is to the type of the set operation's column, and refuses any other cast
-    // with 0A000 (transformSetOperationStmt). Example: with `a` an int column,
-    // `SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric` sorts by `a`, and
-    // `ORDER BY a::bigint` fails. That needs the type of the set operation's column, which
-    // the typer of the statement will give. Until then a cast of a column of the first
-    // SELECT follows the rule of the SQLite dialect.
-    if let ast::Expr::Cast { expr: operand, .. } = expr {
-        compound_order_by_first_arm_name(operand, first_arm, root, resolver)?;
+    let ast::Expr::Literal(ast::Literal::Numeric(number)) = expr else {
         return Ok(None);
-    }
-    if name.is_none()
-        && !matches!(
-            expr,
-            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
-        )
-    {
-        return Err(invalid_compound_order_by_term());
-    }
-    // PostgreSQL looks for any other name in the enclosing queries only, and refuses the
-    // term when it finds a column there. Example: `ORDER BY t.a` in `SELECT a FROM t UNION
-    // SELECT 9 ORDER BY t.a` fails with 42P01, because the tables of an arm are not
-    // visible in the ORDER BY.
-    let mut term = expr.clone();
-    let mut enclosing_tables = TableReferences::new(
-        Vec::new(),
-        first_arm.table_references.outer_query_refs().to_vec(),
-    );
-    let term_scope = BindScope {
-        completion: crate::translate::expr::FinishMode::Place(
-            crate::dialect::ExprClauseKind::SortOrGroup,
-        ),
-        ..*root
     };
-    match (
-        bind_and_rewrite_expr(
-            &mut term,
-            Some(&mut enclosing_tables),
-            &term_scope,
-            resolver,
-        ),
-        name,
-    ) {
-        (Ok(()), _) => Err(invalid_compound_order_by_term()),
-        (Err(crate::LimboError::UndefinedColumn(_)), Some(name)) => {
-            crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist")
-        }
-        (Err(error), _) => Err(error),
+    let Ok(position) = number.parse::<i32>() else {
+        return Ok(None);
+    };
+    if position <= 0 || position as usize > columns {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::PositionNotInSelectList {
+                clause: "ORDER BY",
+                position: i64::from(position),
+                columns,
+                compound: true,
+            }));
     }
-}
-
-/// The error of PostgreSQL for an ORDER BY term of a set operation that is not a result column
-/// of the first SELECT.
-fn invalid_compound_order_by_term() -> crate::LimboError {
-    crate::LimboError::NotSupported("invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string())
-}
-
-/// The name that `expr` is, and the indexes of the result columns of `plan` that have this
-/// name. `None` when `expr` is not a bare name.
-fn result_columns_with_name(
-    expr: &ast::Expr,
-    plan: &SelectPlan,
-    resolver: &Resolver,
-) -> Option<(String, Vec<usize>)> {
-    let name = normalize_ident(resolver.schema().ident_rules(), bare_name(expr)?.as_str());
-    let indexes = plan
-        .result_columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| column.name(&plan.table_references) == Some(name.as_str()))
-        .map(|(index, _)| index)
-        .collect();
-    Some((name, indexes))
+    Ok(Some(position as usize - 1))
 }
 
 fn resolve_compound_order_by(
@@ -2805,6 +2725,123 @@ fn resolve_compound_order_by(
         })
         .collect::<Result<Vec<_>>>()
         .map(Some)
+}
+
+/// Resolves the ORDER BY of a set operation for
+/// [crate::dialect::CompoundOrderByTerms::FirstArmName]. A term is a column number, or an expression
+/// that the typer makes into a result column. Example: `a::int` for an int column `a`.
+fn resolve_order_by_result_columns(
+    order_by: &[ast::SortedColumn],
+    first_arm: &SelectPlan,
+    scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<Option<Vec<super::plan::CompoundOrderByKey>>> {
+    if order_by.is_empty() {
+        return Ok(None);
+    }
+    let mut keys = Vec::with_capacity(order_by.len());
+    for term in order_by {
+        let column =
+            match compound_order_by_position(&term.expr, first_arm.result_columns.len(), resolver)?
+            {
+                Some(column) => Some(column),
+                None => result_column_of_term(
+                    &term.expr, first_arm, scope, resolver, binder, connection,
+                )?,
+            };
+        keys.push(column.map(|column| {
+            let order = term.order.unwrap_or(ast::SortOrder::Asc);
+            (column, order, term.nulls, None)
+        }));
+    }
+    // An error of any term comes before the refusal of a term that is not a column.
+    let keys: Option<Vec<_>> = keys.into_iter().collect();
+    match keys {
+        Some(keys) => Ok(Some(keys)),
+        None => Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::SetOperationSortTerm)),
+    }
+}
+
+/// The index of the result column that `term` is. None for any other valid term, such as `a + 1`.
+/// The names of the result columns are those of `first_arm`. The tables of the SELECTs are not
+/// visible.
+fn result_column_of_term(
+    term: &ast::Expr,
+    first_arm: &SelectPlan,
+    scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<Option<usize>> {
+    // Neither can be a result column. PostgreSQL first reports some mistakes in them. Example:
+    // `(SELECT nosuch)`.
+    if contains_over_clause(term) || expr_contains_subquery(term) {
+        return Ok(None);
+    }
+    let rules = resolver.schema().ident_rules();
+    let is_name = bare_name(term).is_some();
+    let mut term = term.clone();
+    let mut named = None;
+    walk_expr_mut(&mut term, &mut |expr| {
+        let ast::Expr::Id(name) = &*expr else {
+            return Ok(WalkControl::Continue);
+        };
+        let mut columns = first_arm
+            .result_columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| {
+                column
+                    .name(&first_arm.table_references)
+                    .is_some_and(|other| crate::schema::ident::same(rules, other, name.as_str()))
+            });
+        let Some((index, column)) = columns.next() else {
+            return Ok(WalkControl::Continue);
+        };
+        if columns.next().is_some() {
+            let name = normalize_ident(rules, name.as_str());
+            if is_name {
+                crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous");
+            }
+            crate::bail_error!(AmbiguousColumn, "column reference \"{name}\" is ambiguous");
+        }
+        let ty = column
+            .value_type
+            .expect("a finished typed result list has its types");
+        *expr = column_node(ty);
+        named = Some(index);
+        Ok(WalkControl::SkipChildren)
+    })?;
+    // An aggregate or a set-returning call is valid by itself, and then the term is refused because
+    // it is not a column. So nothing reads what the term adds to `query`.
+    let query = QueryBindContext::default();
+    let scope = BindScope {
+        query: Some(&query),
+        clause: SubqueryOrigin::SelectOrderBy,
+        allows_aggregates: true,
+        allows_set_returning: true,
+        completion: crate::translate::expr::FinishMode::ByCaller,
+        ..*scope
+    };
+    let mut enclosing_tables = TableReferences::new(
+        Vec::new(),
+        first_arm.table_references.outer_query_refs().to_vec(),
+    );
+    // A set-returning call needs `binder`, because it adds a table.
+    bind_names_and_subqueries(
+        &mut term,
+        Some(&mut enclosing_tables),
+        &scope,
+        resolver,
+        binder,
+        connection,
+    )?;
+    Ok(named.filter(|_| is_column_node(&term)))
 }
 
 pub(super) fn resolve_recursive_cte_queue_order(

@@ -159,6 +159,12 @@ impl ResultSetColumn {
         self.expr_name(unwrap_parens(&self.expr).unwrap_or(&self.expr), tables)
     }
 
+    /// Like [Self::name]. But a column that reads a renamed column of a subquery under its new name,
+    /// as `SELECT *` does, has the name that the subquery gave it: `a` and not `a:1`.
+    pub(super) fn name_in_query<'a>(&'a self, tables: &'a TableReferences) -> Option<&'a str> {
+        Some(column_name_in_query(&self.expr, self.name(tables)?, tables))
+    }
+
     /// The name of the column this result column gives a view or CREATE
     /// TABLE AS. SQLite's sqlite3ColumnsFromExprList() names it after it resolves
     /// names: unlike `name`, it also looks through COLLATE, so
@@ -3787,24 +3793,23 @@ fn output_column_names_in_query(
             if explicit_columns.is_some_and(|names| index < names.len()) {
                 return column.name.clone();
             }
-            let Expr::Column {
-                table,
-                column: source_index,
-                ..
-            } = &result_column.expr
-            else {
-                return column.name.clone();
-            };
-            let Some((_, source)) = table_references.find_table_by_internal_id(*table) else {
-                return column.name.clone();
-            };
-            if source.columns()[*source_index].name == column.name {
-                source.column_name_in_query(*source_index).to_string()
-            } else {
-                column.name.clone()
-            }
+            column_name_in_query(&result_column.expr, &column.name, table_references).to_string()
         })
         .collect()
+}
+
+/// The name that the query gave the column `expr`, whose name is `name`. It differs from `name` when
+/// `expr` reads a renamed column of a subquery under its new name.
+fn column_name_in_query<'a>(expr: &Expr, name: &'a str, tables: &'a TableReferences) -> &'a str {
+    let Expr::Column { table, column, .. } = expr else {
+        return name;
+    };
+    match tables.find_table_by_internal_id(*table) {
+        Some((_, source)) if source.columns()[*column].name == name => {
+            source.column_name_in_query(*column)
+        }
+        _ => name,
+    }
 }
 
 /// The name of a result column without a name whose bound expression `expr` is the row of a
