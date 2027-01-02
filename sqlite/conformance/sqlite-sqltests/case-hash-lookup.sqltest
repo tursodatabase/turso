@@ -1,0 +1,64 @@
+# CASE base WHEN const THEN const with many constant arms builds a one-time
+# ephemeral lookup index and seeks it per row, instead of a linear chain of
+# comparisons per arm per row.
+
+@database :memory:
+
+setup tags {
+    CREATE TABLE Tags (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        namespace INTEGER NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO Tags VALUES (1, 'a', 1, 5), (2, 'b', 1, 7), (3, 'c', 2, 0);
+}
+
+@setup tags
+test case-hash-match-and-else {
+    SELECT CASE id WHEN 1 THEN 100 WHEN 2 THEN 200 WHEN 3 THEN 300 WHEN 4 THEN 400 WHEN 5 THEN 500 WHEN 6 THEN 600 WHEN 7 THEN 700 WHEN 8 THEN 800 ELSE -1 END FROM Tags ORDER BY id;
+}
+expect {
+    100
+    200
+    300
+}
+
+@setup tags
+test case-hash-null-base-takes-else {
+    SELECT CASE NULL WHEN 1 THEN 100 WHEN 2 THEN 200 WHEN 3 THEN 300 WHEN 4 THEN 400 WHEN 5 THEN 500 WHEN 6 THEN 600 WHEN 7 THEN 700 WHEN 8 THEN 800 ELSE -2 END;
+    SELECT CASE NULL WHEN NULL THEN 100 ELSE -3 END;
+}
+expect {
+    -2
+    -3
+}
+
+@setup tags
+test case-hash-first-arm-wins-on-duplicate-when {
+    SELECT CASE 2 WHEN 1 THEN 10 WHEN 2 THEN 20 WHEN 2 THEN 99 WHEN 3 THEN 30 WHEN 4 THEN 40 WHEN 5 THEN 50 WHEN 6 THEN 60 WHEN 7 THEN 70 WHEN 8 THEN 80 ELSE 0 END;
+}
+expect {
+    20
+}
+
+@setup tags
+test case-few-arms-stay-linear {
+    SELECT CASE id WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 0 END FROM Tags ORDER BY id;
+}
+expect {
+    10
+    20
+    0
+}
+
+@setup tags
+test case-hash-inside-update {
+    UPDATE Tags SET count = count + CASE id WHEN 1 THEN 10 WHEN 2 THEN 20 WHEN 3 THEN 30 WHEN 4 THEN 40 WHEN 5 THEN 50 WHEN 6 THEN 60 WHEN 7 THEN 70 WHEN 8 THEN 80 ELSE 0 END WHERE id IN (1, 2, 3);
+    SELECT id, count FROM Tags ORDER BY id;
+}
+expect {
+    1|15
+    2|27
+    3|30
+}
