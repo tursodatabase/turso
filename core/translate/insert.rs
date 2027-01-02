@@ -181,10 +181,17 @@ pub(super) struct InsertEmitCtx<'a> {
     /// When present, RETURNING rows are buffered into an ephemeral table during the DML loop,
     /// then scanned back and yielded to the caller after all DML is complete.
     pub(super) returning_buffer: Option<ReturningBufferCtx>,
-    /// Ephemeral table of the rowids this statement inserted or updated, used
-    /// when a DO UPDATE must fail on such a row (see
-    /// [crate::dialect::WriteFacts::upsert_rejects_row_written_by_same_statement]).
-    pub(super) written_rowids_cursor_id: Option<usize>,
+    /// The rows that this statement inserted or updated, when a DO UPDATE must
+    /// fail on them.
+    pub(super) written_rows: Option<WrittenRows>,
+}
+
+/// See [crate::dialect::DialectChecks::check_do_update_of_written_row].
+pub(super) struct WrittenRows {
+    /// Ephemeral table of the rowids of the rows.
+    pub(super) rowids_cursor_id: usize,
+    /// The error of a DO UPDATE of one of the rows.
+    pub(super) error: LimboError,
 }
 
 impl<'a> InsertEmitCtx<'a> {
@@ -234,7 +241,7 @@ impl<'a> InsertEmitCtx<'a> {
             autoincrement_meta: None,
             namespace,
             returning_buffer: None,
-            written_rowids_cursor_id: None,
+            written_rows: None,
         })
     }
 }
@@ -757,20 +764,23 @@ pub(super) fn compile_insert(
         )?);
     }
 
-    if resolver
-        .facts()
-        .writes
-        .upsert_rejects_row_written_by_same_statement
-        && upsert_actions
-            .iter()
-            .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
+    if upsert_actions
+        .iter()
+        .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
     {
-        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(btree_table.clone()));
-        program.emit_insn(Insn::OpenEphemeral {
-            cursor_id,
-            is_table: true,
-        });
-        ctx.written_rowids_cursor_id = Some(cursor_id);
+        let checks = resolver.catalog.dialect.checks();
+        if let Err(error) = checks.check_do_update_of_written_row() {
+            let rowids_cursor_id =
+                program.alloc_cursor_id(CursorType::BTreeTable(btree_table.clone()));
+            program.emit_insn(Insn::OpenEphemeral {
+                cursor_id: rowids_cursor_id,
+                is_table: true,
+            });
+            ctx.written_rows = Some(WrittenRows {
+                rowids_cursor_id,
+                error,
+            });
+        }
     }
 
     if ctx.table.has_autoincrement && !is_mvcc {
@@ -1446,7 +1456,7 @@ pub(super) fn emit_remember_written_rowid(
     ctx: &InsertEmitCtx,
     rowid_reg: usize,
 ) {
-    let Some(cursor_id) = ctx.written_rowids_cursor_id else {
+    let Some(written_rows) = &ctx.written_rows else {
         return;
     };
     let empty_record_reg = program.alloc_register();
@@ -1458,7 +1468,7 @@ pub(super) fn emit_remember_written_rowid(
         affinity_str: None,
     });
     program.emit_insn(Insn::Insert {
-        cursor: cursor_id,
+        cursor: written_rows.rowids_cursor_id,
         key_reg: rowid_reg,
         record_reg: empty_record_reg,
         // The rowid comes from the row, not from NewRowid, so the insert has to

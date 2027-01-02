@@ -738,6 +738,26 @@ fn upsert_do_update_primary_key_violation_reports_structured_fields() {
 }
 
 #[test]
+fn upsert_that_writes_a_row_twice_has_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 1), (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+    );
+    assert_eq!(e.sqlstate, "21000");
+    assert_eq!(
+        e.message,
+        "ON CONFLICT DO UPDATE command cannot affect row a second time"
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")
+    );
+}
+
+#[test]
 fn foreign_key_update_keeps_key_values_when_later_rows_reuse_registers() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")

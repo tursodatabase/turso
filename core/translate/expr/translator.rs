@@ -614,13 +614,13 @@ fn translate_subquery_result_expr(
                 ));
             }
             if let Some(row_count_reg) = *row_count_reg {
-                program.emit_halt_err_if_null(
-                    row_count_reg,
-                    LimboError::SqlError(
-                        "more than one row returned by a subquery used as an expression"
-                            .to_string(),
-                    ),
-                );
+                let error = resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_second_row_of_scalar_subquery()
+                    .expect_err("core counts the rows only if the dialect refuses a second one");
+                program.emit_halt_err_if_null(row_count_reg, error);
             }
             program.emit_insn(Insn::Copy {
                 src_reg: result_reg_start + column,

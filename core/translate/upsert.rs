@@ -15,7 +15,7 @@ use super::emitter::gencol::{
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::error::{ErrorAction, LimboError};
+use crate::error::ErrorAction;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
@@ -572,16 +572,14 @@ pub(super) fn emit_upsert(
     // The messages and the instructions below have the lowercase name.
     let table_name = table.legacy_name();
 
-    if let Some(written_rowids_cursor_id) = ctx.written_rowids_cursor_id {
+    if let Some(written_rows) = &ctx.written_rows {
         let row_not_written = program.allocate_label();
         program.emit_insn(Insn::NotExists {
-            cursor: written_rowids_cursor_id,
+            cursor: written_rows.rowids_cursor_id,
             rowid_reg: ctx.conflict_rowid_reg,
             target_pc: row_not_written,
         });
-        program.emit_halt_err(LimboError::SqlError(
-            "ON CONFLICT DO UPDATE command cannot affect row a second time".to_string(),
-        ));
+        program.emit_halt_err(written_rows.error.clone());
         program.preassign_label_to_next_insn(row_not_written);
     }
     let num_cols = ctx.table.columns().len();
