@@ -387,8 +387,9 @@ impl<'a> CteScope<'a> {
         connection: &Arc<crate::Connection>,
     ) -> Result<()> {
         for cte in self.definitions_by_dependency(binder.rules) {
-            // PostgreSQL does not check the privileges of a CTE that no query uses.
-            resolver.required_permissions.without_relations_of(|| {
+            // PostgreSQL does not run a CTE that no query uses, and does not check its privileges.
+            // Each use binds the body again, and records what it needs.
+            resolver.bind_without_running(|| {
                 bind_cte(
                     cte,
                     self,

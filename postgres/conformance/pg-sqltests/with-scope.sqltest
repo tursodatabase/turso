@@ -186,3 +186,29 @@ test unused-with-query-that-reads-a-private-column-of-the-query-around-it {
 expect error {
     permission denied for table ws_partly_private
 }
+
+# No query reads `c`, so its volatile call does not run.
+test unused-with-query-with-a-volatile-call-in-a-window-argument {
+    CREATE TABLE ws_two_rows (a int);
+    INSERT INTO ws_two_rows VALUES (1), (2);
+    SELECT count((WITH c AS (SELECT random()) SELECT 1)) OVER () FROM ws_two_rows;
+}
+expect {
+    2
+    2
+}
+
+@compat-gap "syntax:window-function"
+test with-query-with-a-volatile-call-that-a-window-argument-reads {
+    CREATE TABLE ws_two_rows (a int);
+    INSERT INTO ws_two_rows VALUES (1), (2);
+    SELECT count((WITH c AS (SELECT random()) SELECT 1 FROM c)) OVER () FROM ws_two_rows;
+}
+expect {
+    2
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function in a subquery of a window function call is not supported
+}
