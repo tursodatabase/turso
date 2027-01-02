@@ -1,5 +1,6 @@
 use crate::ast::Name;
 use crate::{
+    translate::emitter::{emit_cdc_explicit_commit_insns, Resolver},
     vdbe::{
         builder::ProgramBuilder,
         insn::{Insn, SavepointOp},
@@ -17,10 +18,16 @@ pub(super) fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> R
 }
 
 /// Emits bytecode for `RELEASE [SAVEPOINT] <name>`.
-pub(super) fn translate_release(program: &mut ProgramBuilder, name: Name) -> Result<()> {
+pub(super) fn translate_release(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    name: Name,
+) -> Result<()> {
+    let name = name.as_str().to_ascii_lowercase();
+    emit_cdc_explicit_commit_insns(program, resolver.schema(), resolver, Some(&name))?;
     program.emit_insn(Insn::Savepoint {
         op: SavepointOp::Release,
-        name: name.as_str().to_ascii_lowercase(),
+        name,
     });
     Ok(())
 }

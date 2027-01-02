@@ -903,6 +903,13 @@ pub fn call_builtin_scalar(
                 Ok(Value::from_i64(current))
             }
         }
+        // The CDC COMMIT record closes the transaction id: a change captured
+        // after it belongs to another transaction.
+        ScalarFunc::TakeConnTxnId => {
+            let current = connection.get_cdc_transaction_id();
+            connection.set_cdc_transaction_id(-1);
+            Ok(Value::from_i64(current))
+        }
         ScalarFunc::IsAutocommit => {
             let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
             Ok(Value::from_i64(if auto_commit { 1 } else { 0 }))

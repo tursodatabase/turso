@@ -96,10 +96,7 @@ pub(super) fn translate_tx_commit(
 ) -> Result<()> {
     program.extend(&ProgramBuilderOpts::new(0, 0, 0));
 
-    let cdc_info = program.capture_data_changes_info().as_ref();
-    if cdc_info.is_some_and(|info| info.cdc_version().has_commit_record()) {
-        emit_cdc_explicit_commit_insns(program, schema, resolver)?;
-    }
+    emit_cdc_explicit_commit_insns(program, schema, resolver, None)?;
 
     program.emit_insn(Insn::AutoCommit {
         auto_commit: true,

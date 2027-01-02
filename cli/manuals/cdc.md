@@ -69,6 +69,12 @@ Turn off CDC for the current connection:
 PRAGMA capture_data_changes_conn('off');
 ```
 
+A transaction that captured changes must end before you can turn off CDC, use
+another CDC table, or rename the CDC table. Inside such a transaction these
+statements return an error, and the transaction stays open. You can still change
+the capture mode. If the transaction drops the CDC table, it no longer has captured
+changes, unless a `ROLLBACK TO` can still bring them back.
+
 ## CDC Table Structure
 
 The CDC table (default name: `turso_cdc`) contains the following columns:
@@ -96,7 +102,9 @@ the CDC table.
 Every statement executed outside an explicit transaction commits on its own, so
 each such statement is followed by its own COMMIT record. Inside an explicit
 transaction (`BEGIN ... COMMIT`), a single COMMIT record is written when the
-transaction commits.
+transaction commits. The same applies to a transaction that starts with
+`SAVEPOINT` and commits with the `RELEASE` of that savepoint. A `COMMIT` or
+`RELEASE` that fails and leaves the transaction open writes no COMMIT record.
 
 All records belonging to the same transaction, including its COMMIT record,
 share the same `change_txn_id` value (the `change_id` of the first record in

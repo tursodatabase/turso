@@ -2247,6 +2247,9 @@ impl ProgramBuilder {
                 Insn::Found { target_pc, .. } => resolve(target_pc, "Found")?,
                 Insn::NotFound { target_pc, .. } => resolve(target_pc, "NotFound")?,
                 Insn::FkIfZero { target_pc, .. } => resolve(target_pc, "FkIfZero")?,
+                Insn::BeginCommitRecord { target_pc, .. } => {
+                    resolve(target_pc, "BeginCommitRecord")?
+                }
                 Insn::Filter { target_pc, .. } => resolve(target_pc, "Filter")?,
                 Insn::HashProbe {
                     target_pc,
