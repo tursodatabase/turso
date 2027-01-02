@@ -470,6 +470,8 @@ pub(crate) enum DbHeaderReadState {
 pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
+    /// Pager built; no read-tx yet. Begins the read-tx for the page-1 read.
+    BeginReadTx { pager: Arc<Pager>, attempts: u32 },
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
     /// The pager is in the `Arc` that the callers keep, so that it is not
     /// moved to a new allocation when the initialization ends.
@@ -1997,6 +1999,62 @@ impl Database {
         Ok(())
     }
 
+    /// Checks the page codec against the database header and returns the
+    /// auto-vacuum mode that the header declares.
+    fn auto_vacuum_mode_from_header(
+        &self,
+        pager: &Pager,
+        header: &DatabaseHeader,
+    ) -> Result<AutoVacuumMode> {
+        if self.initialized() {
+            let page_transform = pager.io_ctx.read().page_transform().clone();
+            if let PageTransform::Codec(codec) = page_transform {
+                let bootstrap_page_size = pager.get_page_size_unchecked().get() as usize;
+                let bootstrap_reserved_space = pager.get_reserved_space().ok_or_else(|| {
+                    LimboError::InternalError(
+                        "page codec reserved space was not initialized".to_string(),
+                    )
+                })?;
+                let decoded_page_size = header.page_size.get() as usize;
+                if decoded_page_size != bootstrap_page_size {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec bootstrap page size {bootstrap_page_size} does not match decoded page-1 size {decoded_page_size}"
+                    )));
+                }
+                if header.reserved_space != bootstrap_reserved_space {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec bootstrap reserved space {bootstrap_reserved_space} does not match decoded page-1 reserved space {}",
+                        header.reserved_space
+                    )));
+                }
+                let required_reserved_space = codec.required_reserved_bytes();
+                if header.reserved_space != required_reserved_space {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec requires exactly {required_reserved_space} reserved bytes, but decoded page 1 provides {}",
+                        header.reserved_space
+                    )));
+                }
+            }
+        }
+        if header.vacuum_mode_largest_root_page.get() > 0 {
+            if header.incremental_vacuum_enabled.get() > 0 {
+                Ok(AutoVacuumMode::Incremental)
+            } else {
+                Ok(AutoVacuumMode::Full)
+            }
+        } else {
+            Ok(AutoVacuumMode::None)
+        }
+    }
+
+    /// Returns the committed database header of an open MVCC database. Returns
+    /// `None` in WAL mode and before the MVCC bootstrap stores the header.
+    fn mvcc_committed_header(&self) -> Option<DatabaseHeader> {
+        self.get_mv_store()
+            .as_ref()
+            .and_then(|mv_store| mv_store.with_header(|header| *header, None).ok())
+    }
+
     /// Necessary Pager initialization, so that we are prepared to read from Page 1.
     /// For encrypted databases, the encryption key must be provided to properly decrypt page 1.
     /// Blocking shim over [`Database::_init_nonblock`], retained for the
@@ -2037,30 +2095,43 @@ impl Database {
                         true
                     ));
                     let pager = self.init_pager(header)?;
-
-                    // Start a read transaction before reading page 1 to prevent a concurrent
-                    // checkpoint from truncating the WAL underneath bootstrap. Under heavy
-                    // same-process connection churn, the shared WAL bootstrap path can
-                    // briefly contend on short-lived in-process locks, so treat Busy here as
-                    // a transient and retry rather than failing `connect()`.
-                    let mut read_tx_attempts = 0u32;
-                    loop {
-                        match pager.begin_read_tx() {
-                            Ok(()) => break,
-                            Err(LimboError::Busy) => {
-                                read_tx_attempts += 1;
-                                if read_tx_attempts > 1 {
-                                    return Err(LimboError::Busy.into());
-                                }
-                                pager.io.yield_now();
-                            }
-                            Err(err) => return Err(err.into()),
-                        }
-                    }
-
-                    *st = InitState::ReadPage1 {
+                    *st = InitState::BeginReadTx {
                         pager: Arc::new(pager),
+                        attempts: 0,
                     };
+                }
+                InitState::BeginReadTx { pager, attempts } => {
+                    // An open MVCC database keeps its committed header in the MVCC store.
+                    // Take the header from there and open no WAL read transaction: a
+                    // read mark makes a blocking checkpoint of another connection fail.
+                    if let Some(header) = self.mvcc_committed_header() {
+                        let mode = self.auto_vacuum_mode_from_header(pager, &header)?;
+                        pager.set_auto_vacuum_mode(mode);
+                        let InitState::BeginReadTx { pager, .. } = std::mem::take(st) else {
+                            unreachable!("state is BeginReadTx");
+                        };
+                        return Ok(IOResult::Done(pager));
+                    }
+                    // Start a read transaction before reading page 1 to prevent a concurrent
+                    // checkpoint from truncating the WAL underneath bootstrap.
+                    match pager.begin_read_tx() {
+                        Ok(()) => {
+                            let pager = pager.clone();
+                            *st = InitState::ReadPage1 { pager };
+                        }
+                        // Under heavy same-process connection churn, the shared WAL
+                        // bootstrap path can briefly contend on short-lived in-process
+                        // locks, so treat Busy here as a transient and retry once rather
+                        // than failing `connect()`.
+                        Err(LimboError::Busy) => {
+                            *attempts += 1;
+                            if *attempts > 1 {
+                                return Err(LimboError::Busy.into());
+                            }
+                            pager.io.yield_now();
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
                 }
                 InitState::ReadPage1 { pager } => {
                     // Read page 1 within the read transaction to determine the
@@ -2069,57 +2140,12 @@ impl Database {
                     // once the read completes or errors.
                     let mode = match HeaderRef::from_pager(pager) {
                         Ok(IOResult::Done(header_ref)) => {
-                            let header = header_ref.borrow();
-                            let validate_codec_header = || -> Result<()> {
-                                if self.initialized() {
-                                    let page_transform =
-                                        pager.io_ctx.read().page_transform().clone();
-                                    if let PageTransform::Codec(codec) = page_transform {
-                                        let bootstrap_page_size =
-                                            pager.get_page_size_unchecked().get() as usize;
-                                        let bootstrap_reserved_space =
-                                            pager.get_reserved_space().ok_or_else(|| {
-                                                LimboError::InternalError(
-                                                    "page codec reserved space was not initialized"
-                                                        .to_string(),
-                                                )
-                                            })?;
-                                        let decoded_page_size = header.page_size.get() as usize;
-                                        if decoded_page_size != bootstrap_page_size {
-                                            return Err(LimboError::InvalidArgument(format!(
-                                                "page codec bootstrap page size {bootstrap_page_size} does not match decoded page-1 size {decoded_page_size}"
-                                            )));
-                                        }
-                                        if header.reserved_space != bootstrap_reserved_space {
-                                            return Err(LimboError::InvalidArgument(format!(
-                                                "page codec bootstrap reserved space {bootstrap_reserved_space} does not match decoded page-1 reserved space {}",
-                                                header.reserved_space
-                                            )));
-                                        }
-                                        let required_reserved_space =
-                                            codec.required_reserved_bytes();
-                                        if header.reserved_space != required_reserved_space {
-                                            return Err(LimboError::InvalidArgument(format!(
-                                                "page codec requires exactly {required_reserved_space} reserved bytes, but decoded page 1 provides {}",
-                                                header.reserved_space
-                                            )));
-                                        }
-                                    }
+                            match self.auto_vacuum_mode_from_header(pager, header_ref.borrow()) {
+                                Ok(mode) => mode,
+                                Err(err) => {
+                                    pager.end_read_tx();
+                                    return Err(err.into());
                                 }
-                                Ok(())
-                            };
-                            if let Err(err) = validate_codec_header() {
-                                pager.end_read_tx();
-                                return Err(err.into());
-                            }
-                            if header.vacuum_mode_largest_root_page.get() > 0 {
-                                if header.incremental_vacuum_enabled.get() > 0 {
-                                    AutoVacuumMode::Incremental
-                                } else {
-                                    AutoVacuumMode::Full
-                                }
-                            } else {
-                                AutoVacuumMode::None
                             }
                         }
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
@@ -2917,11 +2943,14 @@ impl Database {
             pager.is_authenticated(),
             "connection initialization must authenticate its pager"
         );
-        let default_cache_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.default_page_cache_size))
-            .unwrap_or_default()
-            .get();
+        let default_cache_size = match self.mvcc_committed_header() {
+            Some(header) => header.default_page_cache_size,
+            None => pager
+                .io
+                .block(|| pager.with_header(|header| header.default_page_cache_size))
+                .unwrap_or_default(),
+        }
+        .get();
         let role = self.resolve_session_role(&opts.role)?;
         let conn = self.new_connection(
             role,
