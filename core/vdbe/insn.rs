@@ -15,7 +15,7 @@ use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::stored_text::StoredDefinition;
 use crate::{
-    error::{ErrorAction, LimboError},
+    error::{DialectErrorTemplate, ErrorAction, LimboError},
     schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, Sequence, UniqueSet},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
@@ -70,6 +70,13 @@ pub enum HaltError {
         /// See [LimboError::raise].
         in_trigger: bool,
     },
+    /// An error of the dialect. It reports the values in the `count` registers
+    /// from `start_reg` on.
+    Dialect {
+        template: Arc<dyn DialectErrorTemplate>,
+        start_reg: u32,
+        count: u32,
+    },
 }
 
 impl From<LimboError> for HaltError {
@@ -93,6 +100,8 @@ impl HaltError {
         match self {
             Self::Known(error) => error.error_action(),
             Self::Constraint { action, .. } | Self::Raise { action, .. } => *action,
+            // The action of every LimboError::Dialect.
+            Self::Dialect { .. } => ErrorAction::Abort,
         }
     }
 
@@ -106,6 +115,8 @@ impl HaltError {
             } => {
                 LimboError::raise(String::new(), *action, *in_trigger).sqlite_extended_result_code()
             }
+            // SQLITE_ERROR, the code of every LimboError::Dialect.
+            Self::Dialect { .. } => 1,
         }
     }
 }

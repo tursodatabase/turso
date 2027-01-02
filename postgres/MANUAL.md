@@ -401,8 +401,9 @@ of tursopg, such as 700 blocks in each other, also gets `0A000`. With
 the function. tursopg needs the compiled body, so it compiles the body also
 then, and a body that does not compile gets `0A000`.
 
-The body can assign to columns of `NEW` and return `NEW`, `OLD` or `NULL`,
-and a trigger runs it (see `CREATE TRIGGER`):
+The body can assign to columns of `NEW`, raise an error with
+`RAISE EXCEPTION`, and return `NEW`, `OLD` or `NULL`, and a trigger runs it
+(see `CREATE TRIGGER`):
 
 ```sql
 CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -422,10 +423,11 @@ through text, so `NEW.f := 1` stores `true` in a `boolean` column. Then the
 type modifier of the column applies. An assignment to a generated column has
 no effect on the row, as in PostgreSQL.
 
-PostgreSQL reports an error of an assignment when a row fires the trigger,
-such as `42703` for a field that `NEW` or `OLD` does not have. tursopg
-reports it when it prepares the statement that fires the trigger, also when
-the statement changes no row.
+PostgreSQL reports an error of an assignment, or of a parameter or an option
+of `RAISE EXCEPTION`, when a row fires the trigger, such as `42703` for a
+field that `NEW` or `OLD` does not have. tursopg reports it when it prepares
+the statement that fires the trigger, also when the statement changes no
+row.
 
 A value finds a table without a schema by the search path, as a statement
 does. tursopg takes the search path when it prepares the statement that
@@ -434,13 +436,41 @@ value reads a table with the privileges of the role that fires the
 trigger, as in PostgreSQL: the role needs SELECT on the table and USAGE on
 its schema.
 
+`RAISE EXCEPTION 'format', parameter, ...` fails the statement that fires
+the trigger with SQLSTATE `P0001`, and the statement keeps none of its
+changes. Each `%` of the format is the text of the next parameter, which the
+output function of its type writes, so `true` is `t`. A parameter that is
+`NULL` is `<NULL>`, and `%%` is `%`. The options `USING MESSAGE = ...`,
+`DETAIL = ...` and `HINT = ...` give the parts of the error, and
+`ERRCODE = '22012'` and `RAISE SQLSTATE '22012'` give its SQLSTATE. The
+code `00000` gives `P0001`, as in PostgreSQL. Without a message, the message
+is the SQLSTATE. An `ERRCODE` that is not a SQLSTATE,
+such as the name of a condition, fails with `0A000` when the `RAISE` runs,
+because tursopg does not have the names of the conditions. An option that is
+`NULL` fails with `22004`. The body computes the parameters first, then the
+options in their order:
+
+```sql
+CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'invoice % cannot be deleted', OLD.id
+    USING HINT = 'Cancel the invoice instead.';
+END $$;
+```
+
+PostgreSQL checks each option before it computes the next one, and tursopg
+checks the options after it computes all of them. So a `RAISE` with two
+mistakes, such as an option that is `NULL` before an option that divides by
+zero, can fail with a different error than in PostgreSQL.
+
 A statement that fires the trigger fails with `0A000` when it is prepared
-for these assignments:
+for these assignments, and for these parameters and options of
+`RAISE EXCEPTION`:
 
 - An assignment in a `DELETE` trigger. PostgreSQL gives `NEW` as a `NULL`
   row there, and an assignment makes it a row.
-- A value that reads `OLD` in an `INSERT` trigger. PostgreSQL gives `OLD` as
-  a `NULL` row there.
+- A value that reads `OLD` in an `INSERT` trigger, or `NEW` in a `DELETE`
+  trigger. PostgreSQL gives these rows as `NULL` rows there.
 - A value that reads a stored generated column of `NEW`. PostgreSQL gives
   `NULL` for it, because it computes the column after the `BEFORE`
   triggers.
@@ -463,20 +493,28 @@ These are errors with SQLSTATE `0A000`:
   parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
   such a function.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than an assignment, `RETURN NEW`, `RETURN OLD` and
-  `RETURN NULL`.
+  statement other than an assignment, `RAISE EXCEPTION`, `RETURN NEW`,
+  `RETURN OLD` and `RETURN NULL`.
+- A `RAISE` of another level, such as `RAISE NOTICE`, because the server
+  cannot send the notice. A `RAISE` of the name of a condition, such as
+  `RAISE unique_violation`, because tursopg does not have the names of the
+  conditions, and the options `COLUMN`, `CONSTRAINT`, `DATATYPE`, `TABLE`
+  and `SCHEMA`. An option that is given two times, such as `MESSAGE` after
+  a format, which PostgreSQL refuses with `42601` when the `RAISE` runs. A
+  bare `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
   array, to a field of a field or to a variable, such as `TG_OP`.
-- A value of an assignment that reads a variable other than a field of
-  `NEW` or `OLD`, such as `TG_OP` or `FOUND`, that reads the whole row `NEW`
-  or `OLD`, a system column or a parameter, or that is a query with `FROM`
-  or another clause, such as `NEW.b := v FROM t`. Also a query in the value
+- A value of an assignment, or a parameter or an option of a `RAISE`, that
+  reads a variable other than a field of `NEW` or `OLD`, such as `TG_OP` or
+  `FOUND`, that reads the whole row `NEW` or `OLD`, a system column or a
+  parameter, or that is a query with `FROM` or another clause, such as
+  `NEW.b := v FROM t`. Also a query in the value
   that names a table or an alias `new` or `old` in any case, a qualifier
   that differs from `new` or `old` only in case, such as `"NEW".a`, and a
   query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose
   result has a field of `NEW` or `OLD` without an alias.
-- A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`
-  when the trigger fires.
+- A body that can end without `RETURN` or `RAISE EXCEPTION`. PostgreSQL
+  accepts it, and fails with `2F005` when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type
