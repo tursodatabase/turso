@@ -1099,6 +1099,18 @@ fn bind_select_clauses(
             }
         }
 
+        // PostgreSQL compares DISTINCT with ORDER BY before it reads LIMIT and before it looks for
+        // ungrouped columns. Example: `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b`.
+        match &distinctness {
+            Some(ast::SelectDistinctness::Distinct) => {
+                check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
+            }
+            Some(ast::SelectDistinctness::DistinctOn(distinct_on)) => {
+                check_order_by_starts_with_distinct_on(distinct_on, &key)?;
+            }
+            Some(ast::SelectDistinctness::All) | None => {}
+        }
+
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
             parse_limit(
                 l,
@@ -1338,9 +1350,6 @@ pub(super) fn plan_bound_select(
         .as_ref()
         .is_some_and(|gb| !gb.exprs.is_empty());
 
-    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
-        check_order_by_of_distinct_is_in_select_list(&key, plan, resolver)?;
-    }
     // Remove duplicate ORDER BY expressions, keeping the first occurrence.
     // Duplicates are semantically redundant.
     let mut i = 0;
@@ -1358,7 +1367,7 @@ pub(super) fn plan_bound_select(
 
     let distinct_on_expr_count = match distinctness {
         Some(ast::SelectDistinctness::DistinctOn(distinct_on)) => {
-            sort_by_distinct_on_exprs(distinct_on, &mut key)?
+            sort_by_distinct_on_exprs(distinct_on, &mut key)
         }
         _ => 0,
     };
@@ -2427,51 +2436,61 @@ pub(super) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::
     }
 }
 
-/// Makes the bound DISTINCT ON expressions the first ORDER BY terms and returns how many there are.
-///
-/// ORDER BY terms the query wrote keep their place, so they must start with DISTINCT ON
-/// expressions.
+/// Checks that the ORDER BY terms start with the DISTINCT ON expressions, in any order. The query
+/// can have fewer terms than expressions.
 #[allow(clippy::vec_box)]
-fn sort_by_distinct_on_exprs(
-    distinct_on: Vec<Box<ast::Expr>>,
-    order_by: &mut Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
-) -> Result<usize> {
-    let mut distinct_exprs: Vec<Box<ast::Expr>> = Vec::with_capacity(distinct_on.len());
-    for expr in distinct_on {
-        if !distinct_exprs
-            .iter()
-            .any(|seen| exprs_are_equivalent_as_written(seen, &expr))
-        {
-            distinct_exprs.push(expr);
-        }
-    }
-
-    let is_distinct_expr = |expr: &ast::Expr| {
+fn check_order_by_starts_with_distinct_on(
+    distinct_on: &[Box<ast::Expr>],
+    order_by: &[(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)],
+) -> Result<()> {
+    let distinct_exprs = without_repeated_exprs(distinct_on.iter().map(|expr| &**expr));
+    let terms = without_repeated_exprs(order_by.iter().map(|(expr, _, _)| &**expr));
+    if !terms.iter().take(distinct_exprs.len()).all(|term| {
         distinct_exprs
             .iter()
-            .any(|distinct_expr| exprs_are_equivalent_as_written(distinct_expr, expr))
-    };
-    if !order_by
-        .iter()
-        .take(distinct_exprs.len())
-        .all(|(expr, _, _)| is_distinct_expr(expr))
-    {
+            .any(|expr| exprs_are_equivalent_as_written(expr, term))
+    }) {
         crate::bail_error!(
             InvalidColumnReference,
             "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         );
     }
+    Ok(())
+}
 
-    let distinct_expr_count = distinct_exprs.len();
-    for distinct_expr in distinct_exprs {
+/// Makes the bound DISTINCT ON expressions the first ORDER BY terms and returns how many there are.
+/// [check_order_by_starts_with_distinct_on] accepted the terms that the query wrote, so they keep
+/// their place.
+#[allow(clippy::vec_box)]
+fn sort_by_distinct_on_exprs(
+    distinct_on: Vec<Box<ast::Expr>>,
+    order_by: &mut Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
+) -> usize {
+    let distinct_exprs = without_repeated_exprs(distinct_on.iter().map(|expr| &**expr));
+    for distinct_expr in &distinct_exprs {
         if !order_by
             .iter()
-            .any(|(expr, _, _)| exprs_are_equivalent_as_written(expr, &distinct_expr))
+            .any(|(expr, _, _)| exprs_are_equivalent_as_written(expr, distinct_expr))
         {
-            order_by.push((distinct_expr, ast::SortOrder::Asc, None));
+            let term = Box::new((*distinct_expr).clone());
+            order_by.push((term, ast::SortOrder::Asc, None));
         }
     }
-    Ok(distinct_expr_count)
+    distinct_exprs.len()
+}
+
+/// `exprs` with only the first of each group of equal expressions.
+fn without_repeated_exprs<'a>(exprs: impl Iterator<Item = &'a ast::Expr>) -> Vec<&'a ast::Expr> {
+    let mut unique: Vec<&ast::Expr> = Vec::new();
+    for expr in exprs {
+        if !unique
+            .iter()
+            .any(|seen| exprs_are_equivalent_as_written(seen, expr))
+        {
+            unique.push(expr);
+        }
+    }
+    unique
 }
 
 /// DISTINCT ON drops rows after every result column was computed, and in a grouped query its
