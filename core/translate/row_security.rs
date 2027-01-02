@@ -280,13 +280,13 @@ pub(super) fn emit_row_checks<'a>(
                     target_pc: passed,
                     jump_if_null: false,
                 });
-                program.emit_insn(Insn::RowSecurityViolation {
-                    denial: Box::new(PermissionDenied::policy(
+                program.emit_halt_err(LimboError::PermissionDenied(Box::new(
+                    PermissionDenied::policy(
                         Object::Table(btree.name.as_str().to_string()),
                         check.condition.policy.clone(),
                         check.using_condition,
-                    )),
-                });
+                    ),
+                )));
                 program.preassign_label_to_next_insn(passed);
             }
             Ok(())

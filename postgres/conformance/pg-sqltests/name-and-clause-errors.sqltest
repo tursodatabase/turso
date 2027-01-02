@@ -123,6 +123,34 @@ expect error {
     aggregate function calls cannot be nested
 }
 
+# Both aggregates belong to the outer query, because `t` is its table.
+@setup tables
+test nested-aggregate-of-the-outer-query-errors {
+    SELECT (SELECT max(sum(t.a)) FROM (VALUES (1), (2)) AS u(x)) FROM t;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot be nested
+}
+
+@setup tables
+test nested-aggregate-of-the-outer-query-without-from-errors {
+    SELECT (SELECT sum(count(t.a))) FROM t;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot be nested
+}
+
+# The inner aggregate belongs to the outer query, and the outer one to the subquery.
+@setup tables
+test aggregate-over-an-aggregate-of-the-outer-query {
+    SELECT (SELECT max(u.x + count(t.a)) - count(t.a) FROM (VALUES (1), (2)) AS u(x)) FROM t;
+}
+expect {
+    2
+}
+
 @setup tables
 test missing-column-errors {
     SELECT x FROM t;
@@ -201,4 +229,60 @@ test missing-relation-of-an-insert-errors {
 @sqlstate 42P01
 expect error {
     relation "public.nope" does not exist
+}
+
+# PostgreSQL checks DISTINCT, ORDER BY and WITHIN GROUP before it looks for an
+# aggregate in the arguments.
+@setup tables
+test distinct-aggregate-of-an-aggregate-with-another-sort-key {
+    SELECT array_agg(DISTINCT sum(a) ORDER BY a) FROM t;
+}
+@sqlstate 42P10
+expect error {
+    in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list
+}
+
+@setup tables
+test distinct-aggregate-of-an-aggregate-without-equality {
+    SELECT count(DISTINCT json_agg(a)) FROM t;
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type json
+}
+
+@setup tables
+test sort-key-of-an-aggregate-is-an-aggregate-without-order {
+    SELECT max(1 ORDER BY json_agg(a)) FROM t;
+}
+@sqlstate 42883
+expect error {
+    could not identify an ordering operator for type json
+}
+
+@setup tables
+test within-group-key-is-an-aggregate-without-order {
+    SELECT mode() WITHIN GROUP (ORDER BY json_agg(a)) FROM t;
+}
+@sqlstate 42883
+expect error {
+    could not identify an ordering operator for type json
+}
+
+@setup tables
+test within-group-key-is-an-aggregate {
+    SELECT mode() WITHIN GROUP (ORDER BY sum(a)) FROM t;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot be nested
+}
+
+@setup tables
+test direct-argument-of-within-group-is-an-aggregate {
+    SELECT percentile_cont(sum(a)) WITHIN GROUP (ORDER BY a) FROM t;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot be nested
 }

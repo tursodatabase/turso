@@ -188,6 +188,21 @@ pub trait DialectChecks {
     /// cannot do that, so PostgreSQL fails with 0A000. In SQLite it reads the changed rows.
     fn check_set_row_subquery(&self, reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()>;
 
+    /// Checks a second row of a subquery used as an expression, such as
+    /// `x = (SELECT a FROM t)`. PostgreSQL fails with 21000. SQLite uses the first row.
+    ///
+    /// Core calls it when it compiles the query. The query fails with the error when it reads
+    /// the value of a subquery that returned a second row.
+    fn check_second_row_of_scalar_subquery(&self) -> Result<()>;
+
+    /// Checks a `DO UPDATE` of a row that the same `INSERT ... ON CONFLICT` already inserted or
+    /// updated. Example: `INSERT INTO t VALUES (1, 5), (1, 6) ON CONFLICT (a) DO UPDATE SET
+    /// b = excluded.b` fails with 21000 in PostgreSQL. SQLite updates the row again.
+    ///
+    /// Core calls it when it compiles the INSERT. The INSERT fails with the error when it gets to
+    /// such a row.
+    fn check_do_update_of_written_row(&self) -> Result<()>;
+
     /// Checks a name that is no column and names a table of the query: `t` or `t.*` in
     /// `SELECT to_json(t) FROM t`. `missing_column` is the refusal of the name as a column.
     ///
