@@ -210,6 +210,10 @@ The estimate of the part is then `ln(2) / (2 m)` for no row and `ln(2) / m` for 
 A search of the table with the join column as its key reads each row with the key, also the rows that do not pass the conditions of the table.
 Thus the number of rows of such a search is the estimate of the join without the dependence (`dependence_on_conditions_of` in `cardinality.rs`).
 
+The filter keeps the conditions, and it applies them to the rows of the sample when an estimate first needs the rows that pass.
+An estimate needs them for a table whose sample has each row, for a join with such a table, and for a join column with NULL in a row of the sample.
+A statement that reads one table does not use the sample of a part of the rows.
+
 Each value of an `IN` list keeps the rows that `=` with one value keeps.
 The values are different, so the selectivities of the values add up.
 Thus `x IN (1)` and `x = 1` have the same estimate, and the estimates of `IN` and `NOT IN` add up to 1.
