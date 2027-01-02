@@ -1624,7 +1624,6 @@ expect @tursopg error {
 
 # CASE
 
-@compat-gap "syntax:plpgsql-case"
 test case-statement {
     CREATE TABLE t (a int, name text);
     CREATE FUNCTION set_name() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1646,11 +1645,7 @@ expect {
     3|two or three
     7|many
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-case"
 test searched-case-statement {
     CREATE TABLE t (a int, size text);
     CREATE FUNCTION set_size() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1672,12 +1667,8 @@ expect {
     50|medium
     500|large
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A CASE without ELSE fails when no WHEN matches, when the function runs.
-@compat-gap "syntax:plpgsql-case"
 test case-not-found {
     CREATE TABLE t (a int, name text);
     CREATE FUNCTION set_name() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1694,8 +1685,293 @@ test case-not-found {
 expect error {
     case not found
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# A NULL selector matches no value, also NULL in the list of a WHEN part.
+test case-with-null-selector {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN NULL, 2 THEN NEW.name := 'null or two'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (NULL), (2), (3);
+    SELECT a, name FROM t ORDER BY a;
+}
+expect {
+    2|null or two
+    3|other
+    |other
+}
+
+test case-not-found-for-null-selector {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 1 THEN NEW.name := 'one'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (NULL);
+}
+@sqlstate 20000
+expect error {
+    case not found
+}
+
+# A searched CASE without ELSE fails too, also for a NULL condition.
+test searched-case-not-found {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE WHEN NEW.a > 0 THEN NEW.a := NEW.a * 10; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (NULL);
+}
+@sqlstate 20000
+expect error {
+    case not found
+}
+
+# The selector is computed one time for each row, also when the CASE
+# compares it with many values.
+test case-computes-selector-one-time {
+    CREATE SEQUENCE s;
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE nextval('s') % 3 WHEN 0 THEN NEW.name := 'zero'; WHEN 1 THEN NEW.name := 'one'; WHEN 2 THEN NEW.name := 'two'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1), (2), (3), (4);
+    SELECT a, name FROM t ORDER BY a;
+    SELECT currval('s');
+}
+expect {
+    1|one
+    2|two
+    3|zero
+    4|one
+    4
+}
+
+# The selector has the type of its value, and each WHEN part compares it as
+# `selector IN (values)`: '1' becomes the integer 1, and 1.5 is no integer.
+test case-compares-values-with-type-of-selector {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN '1' THEN NEW.name := 'text one'; WHEN 1.5 THEN NEW.name := 'one and a half'; WHEN 2 THEN NEW.name := 'two'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1), (2), (3);
+    SELECT a, name FROM t ORDER BY a;
+}
+expect {
+    1|text one
+    2|two
+    3|other
+}
+
+test case-of-literal-selector {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE 'x' WHEN 'x' THEN NEW.name := 'x'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, name FROM t;
+}
+expect {
+    1|x
+}
+
+# PostgreSQL reports the error when a row fires the trigger, and tursopg
+# when it prepares the statement that fires the trigger.
+test case-compares-text-selector-with-integer {
+    CREATE TABLE t (s text, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.s WHEN 1 THEN NEW.name := 'one'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (s) VALUES ('1');
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text = integer
+}
+
+test case-compares-integer-selector-with-text-that-is-no-integer {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 'abc' THEN NEW.name := 'abc'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "abc"
+}
+
+# The condition of a searched CASE is converted to boolean as the condition
+# of IF is: 1 is true, 0 is false, and 2 fails.
+test searched-case-integer-condition {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE WHEN NEW.a THEN NEW.name := 'true'; ELSE NEW.name := 'not true'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1), (0);
+    SELECT a, name FROM t ORDER BY a;
+}
+expect {
+    0|not true
+    1|true
+}
+
+# A WHEN part is computed only when no earlier WHEN part matches.
+test case-computes-later-values-only-when-needed {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 1 THEN NEW.name := 'one'; WHEN 1 / 0 THEN NEW.name := 'never'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, name FROM t;
+}
+expect {
+    1|one
+}
+
+test case-computes-later-value-that-fails {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 1 THEN NEW.name := 'one'; WHEN 1 / 0 THEN NEW.name := 'never'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (2);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# A WHEN part can be empty. Without ELSE, a CASE whose WHEN parts all return
+# needs no RETURN after it.
+test case-with-empty-branch-and-returns {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 1 THEN END CASE; RETURN NEW; END $$;
+    CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 1 THEN RETURN NULL; WHEN 2 THEN RETURN NEW; END CASE; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER u_g BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION g();
+    INSERT INTO t VALUES (1);
+    INSERT INTO u VALUES (1), (2);
+    SELECT a FROM t;
+    SELECT a FROM u;
+}
+expect {
+    1
+    2
+}
+
+# The first row ends with RETURN, and the second row gets to the end of the
+# function through ELSE.
+test case-path-without-return {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN 1 THEN RETURN NEW; ELSE NEW.a := 5; END CASE; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1), (2);
+}
+@sqlstate 2F005
+expect error {
+    control reached end of trigger procedure without RETURN
+}
+
+test nested-case {
+    CREATE TABLE t (a int, b int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        CASE NEW.a
+            WHEN 1 THEN
+                CASE NEW.b WHEN 1 THEN NEW.name := '1 1'; ELSE NEW.name := '1 x'; END CASE;
+            ELSE
+                CASE WHEN NEW.b > 5 THEN NEW.name := 'x big'; ELSE NEW.name := 'x small'; END CASE;
+        END CASE;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a, b) VALUES (1, 1), (1, 2), (2, 9), (2, 1);
+    SELECT a, b, name FROM t ORDER BY a, b;
+}
+expect {
+    1|1|1 1
+    1|2|1 x
+    2|1|x small
+    2|9|x big
+}
+
+# A BEFORE UPDATE trigger reads OLD and NEW in the selector, and returns OLD
+# in ELSE to keep the old row.
+test case-in-update-trigger {
+    CREATE TABLE t (a int, note text);
+    INSERT INTO t VALUES (1, 'start'), (2, 'start');
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a - OLD.a WHEN 0 THEN NEW.note := 'same'; WHEN 10, 20 THEN NEW.note := 'up'; ELSE RETURN OLD; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    UPDATE t SET a = a + 10 WHERE a = 1;
+    UPDATE t SET a = a WHERE a = 2;
+    UPDATE t SET a = 99 WHERE a = 2;
+    SELECT a, note FROM t ORDER BY a;
+}
+expect {
+    2|same
+    11|up
+}
+
+# The selector and a value of a WHEN part can have a subquery.
+test case-with-subqueries {
+    CREATE TABLE lim (n int);
+    INSERT INTO lim VALUES (3);
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE (SELECT count(*) FROM t) WHEN 0 THEN NEW.name := 'first'; ELSE CASE NEW.a WHEN (SELECT n FROM lim), 4 THEN NEW.name := 'three or four'; ELSE NEW.name := 'other'; END CASE; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+    INSERT INTO t (a) VALUES (3);
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, name FROM t ORDER BY a;
+}
+expect {
+    1|first
+    3|three or four
+    5|other
+}
+
+# One function for the INSERT and the UPDATE trigger of a table.
+test case-of-tg-op {
+    CREATE TABLE t (a int, op text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        CASE TG_OP
+            WHEN 'INSERT' THEN NEW.op := 'inserted';
+            WHEN 'UPDATE' THEN NEW.op := 'updated';
+        END CASE;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER t_update BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1), (2);
+    UPDATE t SET a = 3 WHERE a = 2;
+    SELECT a, op FROM t ORDER BY a;
+}
+expect {
+    1|inserted
+    3|updated
+}
+
+# One query in parentheses is the list of values of the WHEN part: PostgreSQL
+# compares the selector with each row of the query.
+test case-with-query-as-values {
+    CREATE TABLE lim (n int);
+    INSERT INTO lim VALUES (3), (4);
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN (SELECT n FROM lim) THEN NEW.name := 'in lim'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (3), (4), (5);
+    SELECT a, name FROM t ORDER BY a;
+}
+expect {
+    3|in lim
+    4|in lim
+    5|other
+}
+
+# The query is checked as every other expression of the body.
+test case-with-query-as-values-that-reads-missing-field {
+    CREATE TABLE lim (n int);
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CASE NEW.a WHEN (SELECT n FROM lim WHERE n = NEW.nosuch) THEN NEW.name := 'in lim'; ELSE NEW.name := 'other'; END CASE; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (3);
+}
+@sqlstate 42703
+expect error {
+    record "new" has no field "nosuch"
 }
 
 # Variables and blocks

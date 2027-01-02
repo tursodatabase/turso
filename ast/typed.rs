@@ -239,6 +239,10 @@ pub enum AssignKind {
     /// PL/pgSQL, which converts to the boolean type as a value of [Self::NewRow] converts.
     /// Its target has no column, so [AssignTarget::column] is empty.
     Condition,
+    /// A value that the body of a trigger assigns to a variable of the body, which converts
+    /// as a value of [Self::NewRow] converts. [AssignTarget::column] is the name of the
+    /// variable.
+    Variable,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.

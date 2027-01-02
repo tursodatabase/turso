@@ -19,6 +19,9 @@ pub const ERRCODE_FEATURE_NOT_SUPPORTED: SqlState = SqlState::new("0A000");
 // Class 0L - Invalid Grantor
 pub const ERRCODE_INVALID_GRANT_OPERATION: SqlState = SqlState::new("0LP01");
 
+// Class 20 - Case Not Found
+pub const ERRCODE_CASE_NOT_FOUND: SqlState = SqlState::new("20000");
+
 // Class 21 - Cardinality Violation
 pub const ERRCODE_CARDINALITY_VIOLATION: SqlState = SqlState::new("21000");
 

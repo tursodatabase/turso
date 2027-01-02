@@ -7,8 +7,8 @@
 //! of core, with the public methods of the builder.
 //!
 //! tursopg runs a body that is one block of assignments to columns of NEW,
-//! such as `NEW.b := NEW.a * 10`, of IF and RAISE EXCEPTION statements, and
-//! of `RETURN NEW`, `RETURN OLD` and `RETURN NULL` statements, without
+//! such as `NEW.b := NEW.a * 10`, of IF, CASE and RAISE EXCEPTION statements,
+//! and of `RETURN NEW`, `RETURN OLD` and `RETURN NULL` statements, without
 //! variables and without an EXCEPTION section. CREATE FUNCTION refuses the
 //! other bodies with feature_not_supported.
 
@@ -18,15 +18,17 @@ use turso_core::schema::{BTreeTable, Column, Trigger};
 use turso_core::trigger_body::{is_row_qualifier, TriggerBodyBuilder};
 use turso_core::{DialectError, DialectErrorTemplate, LimboError, Register, Result};
 use turso_pg_parser::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_RAISE_EXCEPTION,
-    ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_CASE_NOT_FOUND, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_NULL_VALUE_NOT_ALLOWED,
+    ERRCODE_RAISE_EXCEPTION, ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
+    ERRCODE_UNDEFINED_COLUMN,
 };
 use turso_pg_parser::pg_query::protobuf::node::Node;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as StatementNode;
 use turso_pg_parser::pg_query::protobuf::{
-    Node as Tree, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlRaiseOptionType,
-    PLpgSqlStmt, PLpgSqlStmtAssign, PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
+    Node as Tree, PLpgSqlCaseWhen, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
+    PLpgSqlRaiseOptionType, PLpgSqlStmt, PLpgSqlStmtAssign, PLpgSqlStmtCase, PLpgSqlStmtIf,
+    PLpgSqlStmtRaise, PLpgSqlStmtReturn,
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
 use turso_pg_parser::SqlState;
@@ -50,8 +52,12 @@ enum Statement {
     /// A RETURN, which ends the function with a row.
     Return(ReturnedRow),
     If(If),
+    Case(Case),
     /// A RAISE EXCEPTION, which ends the function with an error.
     Raise(Raise),
+    /// The end of a CASE without ELSE when no WHEN part matches, which ends
+    /// the function with the error 20000.
+    CaseNotFound,
 }
 
 impl Statement {
@@ -60,8 +66,11 @@ impl Statement {
     fn ends(&self) -> bool {
         match self {
             Self::Assign(_) => false,
-            Self::Return(_) | Self::Raise(_) => true,
+            Self::Return(_) | Self::Raise(_) | Self::CaseNotFound => true,
             Self::If(stmt) => {
+                stmt.branches.iter().all(|(_, body)| ends(body)) && ends(&stmt.otherwise)
+            }
+            Self::Case(stmt) => {
                 stmt.branches.iter().all(|(_, body)| ends(body)) && ends(&stmt.otherwise)
             }
         }
@@ -100,6 +109,32 @@ struct If {
     branches: Vec<(Expression, Vec<Statement>)>,
     /// The statements of ELSE. An IF without ELSE has none.
     otherwise: Vec<Statement>,
+}
+
+/// A simple CASE statement, as `CASE x WHEN 1, 2 THEN ... END CASE`: the
+/// statements of the first WHEN part with a value equal to the selector x
+/// run. A searched CASE, as `CASE WHEN x > 1 THEN ...`, is an [If].
+#[derive(Debug, Clone)]
+struct Case {
+    /// The name of the variable that holds the selector, which the PL/pgSQL
+    /// compiler gives.
+    variable: String,
+    selector: Expression,
+    /// The values and the statements of each WHEN part.
+    branches: Vec<(WhenValues<Expression>, Vec<Statement>)>,
+    /// The statements of ELSE. Without ELSE, a [Statement::CaseNotFound].
+    otherwise: Vec<Statement>,
+}
+
+/// The values of a WHEN part of a simple CASE, as expressions of type `E`.
+#[derive(Debug, Clone)]
+enum WhenValues<E> {
+    /// A list of values, as in `WHEN 1, 2`.
+    List(Vec<E>),
+    /// One query in parentheses, as in `WHEN (SELECT a FROM t)`, whose rows
+    /// are the values. The expression is the query as a subquery. Boxed,
+    /// because an expression is large.
+    Query(Box<E>),
 }
 
 /// A RAISE EXCEPTION statement.
@@ -245,10 +280,88 @@ fn write_statements(
                     |builder| write_statements(&stmt.otherwise, volatility, values, builder),
                 )?;
             }
+            Statement::Case(case) => write_case(case, volatility, values, builder)?,
             Statement::Raise(raise) => write_raise(raise, volatility, values, builder)?,
+            Statement::CaseNotFound => {
+                let error = PgError {
+                    code: ERRCODE_CASE_NOT_FOUND,
+                    message: "case not found".to_string(),
+                    detail: None,
+                    hint: Some("CASE statement is missing ELSE part.".to_string()),
+                };
+                builder.append_error(error, Vec::new())?
+            }
         }
     }
     Ok(())
+}
+
+/// Writes `case` into `builder`, the body of the trigger of `values`, whose
+/// function has the volatility `volatility`. As PostgreSQL does, the body
+/// computes the selector one time, into a variable of the type of its value,
+/// and tests each WHEN part as `variable IN (values)`.
+fn write_case(
+    case: &Case,
+    volatility: FunctionVolatility,
+    values: &TriggerValues<'_>,
+    builder: &mut TriggerBodyBuilder<'_>,
+) -> Result<()> {
+    let table = builder.table();
+    let checked = |expression: &Expression| expression.checked(volatility, values, table);
+    // The builder computes the conditions only after these checks, so the
+    // expressions of all WHEN parts are checked first.
+    let selector = checked(&case.selector)?;
+    let branches = case
+        .branches
+        .iter()
+        .map(|(when_values, body)| {
+            let when_values = match when_values {
+                WhenValues::List(list) => {
+                    WhenValues::List(list.iter().map(checked).collect::<Result<Vec<_>>>()?)
+                }
+                WhenValues::Query(query) => WhenValues::Query(Box::new(checked(query)?)),
+            };
+            Ok((when_values, body))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ty = builder
+        .value_type(selector.clone())?
+        .expect("the PostgreSQL frontend types each value");
+    let variable = builder.declare_variable(&case.variable, ty);
+    builder.append_variable_assignment(variable, selector)?;
+    let branches = branches
+        .into_iter()
+        .map(|(when_values, body)| {
+            let lhs = Box::new(builder.variable(variable));
+            let condition = match when_values {
+                WhenValues::List(list) => ast::Expr::InList {
+                    lhs,
+                    not: false,
+                    rhs: list.into_iter().map(Box::new).collect(),
+                },
+                WhenValues::Query(query) => {
+                    let ast::Expr::Subquery(query) = *query else {
+                        unreachable!("the values of a WHEN part are a subquery, not {query}")
+                    };
+                    ast::Expr::InSelect {
+                        lhs,
+                        not: false,
+                        rhs: query,
+                    }
+                }
+            };
+            (condition, body)
+        })
+        .collect::<Vec<_>>();
+    builder.append_if(
+        branches.into_iter().map(|(condition, body)| {
+            let write = |builder: &mut TriggerBodyBuilder<'_>| {
+                write_statements(body, volatility, values, builder)
+            };
+            (condition, write)
+        }),
+        |builder| write_statements(&case.otherwise, volatility, values, builder),
+    )
 }
 
 /// Writes a RETURN of `row` into `builder`, the body of `trigger`. The row
@@ -486,6 +599,7 @@ fn compile_statement(function: &PLpgSqlFunction, statement: &PLpgSqlStmt) -> Res
         }
         StatementNode::StmtAssign(stmt) => Statement::Assign(compile_assignment(function, stmt)?),
         StatementNode::StmtIf(stmt) => Statement::If(compile_if(function, stmt)?),
+        StatementNode::StmtCase(stmt) => compile_case(function, stmt)?,
         StatementNode::StmtRaise(stmt) => Statement::Raise(compile_raise(function, stmt)?),
         other => return Err(not_supported(statement_name(other))),
     })
@@ -591,6 +705,106 @@ fn compile_if(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtIf) -> Result<If> {
         branches,
         otherwise: compile_statements(function, &stmt.else_body)?,
     })
+}
+
+/// Compiles the CASE statement `stmt` of `function`, with its WHEN parts and
+/// its ELSE part. A searched CASE is an IF whose ELSE part fails with 20000
+/// when the CASE has no ELSE.
+fn compile_case(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtCase) -> Result<Statement> {
+    fn expr_of(when: &PLpgSqlCaseWhen) -> Result<&PLpgSqlExpr> {
+        when.expr
+            .as_ref()
+            .ok_or_else(|| LimboError::InternalError("a WHEN without an expression".into()))
+    }
+    let selector = stmt
+        .t_expr
+        .as_ref()
+        .map(|selector| compile_value(function, selector, "the selector of CASE"))
+        .transpose()?;
+    let mut conditions = Vec::new();
+    let mut lists = Vec::new();
+    for when in &stmt.case_when_list {
+        let expr = expr_of(when)?;
+        match selector {
+            None => {
+                let condition = compile_value(function, expr, "a condition")?;
+                conditions.push((condition, compile_statements(function, &when.stmts)?));
+            }
+            Some(_) => {
+                let when_values = compile_when_values(function, expr)?;
+                lists.push((when_values, compile_statements(function, &when.stmts)?));
+            }
+        }
+    }
+    let otherwise = if stmt.have_else {
+        compile_statements(function, &stmt.else_stmts)?
+    } else {
+        vec![Statement::CaseNotFound]
+    };
+    let Some(selector) = selector else {
+        return Ok(Statement::If(If {
+            branches: conditions,
+            otherwise,
+        }));
+    };
+    let variable = usize::try_from(stmt.t_varno)
+        .ok()
+        .and_then(|varno| function.datums.get(varno))
+        .and_then(|datum| datum.node.as_ref());
+    let Some(Datum::Var(variable)) = variable else {
+        unreachable!("the PL/pgSQL compiler gives a simple CASE a variable for its selector")
+    };
+    Ok(Statement::Case(Case {
+        variable: variable.refname.clone(),
+        selector,
+        branches: lists,
+        otherwise,
+    }))
+}
+
+/// Compiles the values of `expr`, the expression of a WHEN part of a simple
+/// CASE of `function`. The PL/pgSQL compiler writes the values `1, 2` as
+/// `"__Case__Variable_N__" IN (1, 2)`, where the variable holds the selector,
+/// and one query in parentheses as `"__Case__Variable_N__" IN (SELECT ...)`.
+fn compile_when_values(
+    function: &PLpgSqlFunction,
+    expr: &PLpgSqlExpr,
+) -> Result<WhenValues<Expression>> {
+    let value = turso_pg_parser::plpgsql::value(expr).map_err(sql_parse_error)?;
+    match value {
+        Some((
+            Tree {
+                node: Some(Node::AExpr(test)),
+            },
+            ast::Expr::InList { rhs: values, .. },
+        )) => {
+            let Some(Node::List(trees)) = test.rexpr.and_then(|list| list.node) else {
+                unreachable!("an IN list has a list of values")
+            };
+            let values = trees
+                .items
+                .iter()
+                .zip(values)
+                .map(|(tree, value)| compile_expression(function, tree, *value))
+                .collect::<Result<_>>()?;
+            Ok(WhenValues::List(values))
+        }
+        Some((
+            Tree {
+                node: Some(Node::SubLink(mut link)),
+            },
+            ast::Expr::InSelect { rhs: query, .. },
+        )) => {
+            // The variable of the selector is not a part of the values.
+            link.testexpr = None;
+            let tree = Tree {
+                node: Some(Node::SubLink(link)),
+            };
+            let query = compile_expression(function, &tree, ast::Expr::Subquery(query))?;
+            Ok(WhenValues::Query(Box::new(query)))
+        }
+        _ => unreachable!("the PL/pgSQL compiler writes the values of WHEN in an IN test"),
+    }
 }
 
 /// The level of RAISE EXCEPTION: ERROR in elog.h of PostgreSQL.
@@ -749,9 +963,10 @@ fn compile_expression(
     expr: ast::Expr,
 ) -> Result<Expression> {
     let not_supported = |what: &str| not_supported(format!("{what} in a PL/pgSQL function"));
-    // The variables of a trigger function without DECLARE: NEW, OLD, FOUND
-    // and the TG_ variables. Only a TG_ variable has a promise, which names
-    // the value that PL/pgSQL gives it.
+    // The variables of a trigger function without DECLARE: NEW, OLD, FOUND,
+    // the TG_ variables, and the variable of the selector of each simple
+    // CASE. Only a TG_ variable has a promise, which names the value that
+    // PL/pgSQL gives it.
     let variables: Vec<(&str, PLpgSqlPromiseType)> = function
         .datums
         .iter()

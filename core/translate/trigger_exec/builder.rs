@@ -76,6 +76,9 @@ pub struct TriggerBodyBuilder<'a> {
     /// because a return, a skip of the row or an error ended the code before
     /// it.
     ended: bool,
+    /// The variables of the body, in the order of their declaration. A
+    /// [BodyVariable] is a place in this list.
+    variables: Vec<Variable>,
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
@@ -166,6 +169,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             may_abort: false,
             first_open_cursor: 0,
             ended: false,
+            variables: Vec::new(),
         }))
     }
 
@@ -520,6 +524,96 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(())
     }
 
+    /// Declares a variable of the body, named `name`, whose values have the
+    /// type `ty`. The variable holds NULL each time the body starts, until the
+    /// body assigns it (see [Self::append_variable_assignment]).
+    /// [Self::variable] reads it.
+    ///
+    /// The body keeps the value in one of its registers, and not in a
+    /// parameter, as it keeps NEW and OLD: the body sets a parameter only
+    /// with the write of a column of NEW (see
+    /// [Self::append_new_row_assignment]), and a parameter needs a register
+    /// of the statement that fires the trigger.
+    pub fn declare_variable(&mut self, name: &str, ty: ast::ValueType) -> BodyVariable {
+        let register = self.program.alloc_register();
+        self.variables.push(Variable {
+            name: name.to_string(),
+            ty,
+            register,
+        });
+        BodyVariable(self.variables.len() - 1)
+    }
+
+    /// An expression that reads `variable`: the value of the variable when
+    /// the body computes the expression. It has the type of the variable.
+    pub fn variable(&self, variable: BodyVariable) -> ast::Expr {
+        let Variable { ty, register, .. } = &self.variables[variable.0];
+        ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
+            register: *register,
+            ty: ty.ty,
+            collation: ty.collation,
+        }))
+    }
+
+    /// Appends an assignment of `value` to `variable`. The value is converted
+    /// to the type of the variable as [AssignKind::Variable] says, and
+    /// `NEW.c` and `OLD.c` in it read the columns of the rows of the trigger.
+    /// Fails if the value has a set-returning call.
+    pub fn append_variable_assignment(
+        &mut self,
+        variable: BodyVariable,
+        mut value: ast::Expr,
+    ) -> Result<()> {
+        self.assert_reachable();
+        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
+        let Variable { name, ty, register } = &self.variables[variable.0];
+        // As for a SELECT, the program builder records the function calls
+        // and RAISE(ABORT) expressions that may abort.
+        self.program.set_may_abort(false);
+        let resolver = &self.resolver;
+        let target = AssignTarget {
+            column: name,
+            ty: *ty,
+            kind: AssignKind::Variable,
+        };
+        let value_reg = emit_typed_value(
+            &mut self.program,
+            resolver,
+            self.connection,
+            scalar_select(value, ast::Name::exact(name.clone())),
+            "a value that a trigger assigns to a variable",
+            |plan| resolver.typing.assign_query_value(plan, &target),
+        )?;
+        self.program.emit_insn(Insn::Copy {
+            src_reg: value_reg,
+            dst_reg: *register,
+            extra_amount: 0,
+        });
+        self.may_abort |= self.program.may_abort();
+        Ok(())
+    }
+
+    /// The type of `value` in the body, or None in a dialect without types.
+    /// `NEW.c` and `OLD.c` in it read the columns of the rows of the trigger.
+    /// This function only types the value, and adds no code to the body.
+    pub fn value_type(&mut self, mut value: ast::Expr) -> Result<Option<ast::ValueType>> {
+        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
+        let query = bind_query(
+            scalar_select(value, ast::Name::exact_str("value")),
+            &self.resolver,
+            &mut self.program.binding(),
+            QueryDestination::ResultRows,
+            self.connection,
+            &BindScope::default(),
+            false,
+        )?;
+        Ok(match query.plan.result_value_types().as_deref() {
+            Some([ty]) => Some(*ty),
+            Some(types) => unreachable!("a query of one value has {} types", types.len()),
+            None => None,
+        })
+    }
+
     /// Asserts that the code at the place of the next operation runs. The
     /// dialect writes no operation after the end of the code, because the
     /// operation would not run.
@@ -595,10 +689,24 @@ impl<'a> TriggerBodyBuilder<'a> {
     }
 }
 
+/// A variable of a trigger body (see [TriggerBodyBuilder::declare_variable]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyVariable(usize);
+
+/// A variable that a trigger body declares.
+struct Variable {
+    /// The name of the variable, which an error of an assignment shows.
+    name: String,
+    /// The type of the values of the variable.
+    ty: ast::ValueType,
+    /// The register of the body that holds the value of the variable.
+    register: usize,
+}
+
 /// Compiles `select`, whose one column is a value of a trigger body that `what` names in an
 /// error, into a new register. `convert` converts the value in the plan of the query with the
-/// typer, as the dialect converts the value of an assignment to NEW or a condition. Example:
-/// `NEW.n := '7'` stores 7 in an int4 column.
+/// typer, as the dialect converts the value of an assignment to NEW or to a variable, or a
+/// condition. Example: `NEW.n := '7'` stores 7 in an int4 column.
 fn emit_typed_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

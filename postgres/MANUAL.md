@@ -401,9 +401,9 @@ of tursopg, such as 700 blocks in each other, also gets `0A000`. With
 the function. tursopg needs the compiled body, so it compiles the body also
 then, and a body that does not compile gets `0A000`.
 
-The body can assign to columns of `NEW`, run `IF`, raise an error with
-`RAISE EXCEPTION`, and return `NEW`, `OLD` or `NULL`, and a trigger runs it
-(see `CREATE TRIGGER`):
+The body can assign to columns of `NEW`, run `IF` and `CASE`, raise an error
+with `RAISE EXCEPTION`, and return `NEW`, `OLD` or `NULL`, and a trigger runs
+it (see `CREATE TRIGGER`):
 
 ```sql
 CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -423,9 +423,9 @@ through text, so `NEW.f := 1` stores `true` in a `boolean` column. Then the
 type modifier of the column applies. An assignment to a generated column has
 no effect on the row, as in PostgreSQL.
 
-PostgreSQL reports an error of an assignment, of a condition of an `IF`, or
-of a parameter or an option of `RAISE EXCEPTION`, when a row fires the
-trigger, such as `42703` for a field that `NEW` or `OLD` does not have.
+PostgreSQL reports an error of an assignment, of a condition of an `IF`, of
+a selector or a value of a `CASE`, or of a parameter or an option of
+`RAISE EXCEPTION`, when a row fires the trigger, such as `42703` for a field that `NEW` or `OLD` does not have.
 tursopg reports it when it prepares the statement that fires the trigger,
 also when the statement changes no row or does not take the branch.
 
@@ -478,9 +478,20 @@ types and the values of PostgreSQL: `TG_ARGV` is the `text[]` of the
 arguments of the trigger, with the first index 0, and `NULL` without
 arguments. A table that `ALTER TABLE` renames gives its new name.
 
+`CASE selector WHEN value, ... THEN ... ELSE ... END CASE` computes the
+selector one time, and runs the statements of the first `WHEN` part with a
+value equal to it, as `selector IN (values)` compares them. One query in
+parentheses, as in `WHEN (SELECT a FROM t)`, gives the rows of the query as
+the values. A `NULL`
+selector is equal to no value. `CASE WHEN condition THEN ... END CASE` runs
+the statements of the first condition that is true, as `IF` does. A `CASE`
+without `ELSE` fails with `20000` (`case not found`) when no `WHEN` part
+matches.
+
 A statement that fires the trigger fails with `0A000` when it is prepared
-for these assignments, for these conditions of `IF`, and for these
-parameters and options of `RAISE EXCEPTION`:
+for these assignments, for these conditions of `IF` and `CASE`, for these
+selectors and values of `CASE`, and for these parameters and options of
+`RAISE EXCEPTION`:
 
 - An assignment in a `DELETE` trigger. PostgreSQL gives `NEW` as a `NULL`
   row there, and an assignment makes it a row.
@@ -508,7 +519,7 @@ These are errors with SQLSTATE `0A000`:
   parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
   such a function.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than an assignment, `IF`, `RAISE EXCEPTION`,
+  statement other than an assignment, `IF`, `CASE`, `RAISE EXCEPTION`,
   `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
 - A `RAISE` of another level, such as `RAISE NOTICE`, because the server
   cannot send the notice. A `RAISE` of the name of a condition, such as
@@ -522,9 +533,10 @@ These are errors with SQLSTATE `0A000`:
   accepts an assignment to a TG_ variable.
 - A TG_ variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
   TG_OP)`, where a column of a table of the query can have the same name.
-- A value of an assignment, a condition of an `IF`, or a parameter or an
-  option of a `RAISE`, that reads a variable other than a field of `NEW` or
-  `OLD` and a TG_ variable, such as `FOUND`, that reads the whole row `NEW` or
+- A value of an assignment, a condition of an `IF` or a `CASE`, a selector
+  or a value of a `CASE`, or a parameter or an option of a `RAISE`, that
+  reads a variable other than a field of `NEW` or `OLD` and a TG_ variable,
+  such as `FOUND`, that reads the whole row `NEW` or
   `OLD`, a system column or a parameter, or that is a query with `FROM` or
   another clause, such as `NEW.b := v FROM t`. Also a query in the value
   that names a table or an alias `new` or `old` in any case, a qualifier

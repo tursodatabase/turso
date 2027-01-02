@@ -4791,7 +4791,8 @@ impl Optimizable for ast::Expr {
                 // and an aggregate or a window call from the rows. PostgreSQL never folds
                 // CoerceToDomain, so its checks fail only when a row needs the value. An ExecParam
                 // reads a register that the program writes, as Expr::Register does: the column of
-                // the NEW row that a trigger WHEN condition reads changes from row to row.
+                // the NEW row that a trigger WHEN condition reads changes from row to row, and a
+                // variable of a trigger body changes when the body assigns it.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
