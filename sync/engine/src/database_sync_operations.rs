@@ -3883,9 +3883,9 @@ pub(crate) async fn reset_wal_file<Ctx>(
     });
     let c = wal.truncate(wal_size, c)?;
     wait_file_completion(coro, &c).await?;
-    // Persist the truncation: without fsync a crash could leave stale revert
-    // frames on disk while the metadata already records the new revert
-    // watermark, which would corrupt the next rollback.
+    // Persist the truncation: without fsync a crash could bring back stale revert
+    // frames after a checkpoint clears `revert_wal_stale`, which would corrupt the
+    // next rollback.
     sync_file(coro, &wal).await?;
     Ok(())
 }

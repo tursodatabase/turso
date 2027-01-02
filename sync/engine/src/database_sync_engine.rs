@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -191,6 +191,10 @@ pub struct DatabaseSyncEngine<IO: SyncEngineIo> {
     changes_file: Arc<Mutex<Option<ChangesFile>>>,
     opts: DatabaseSyncEngineOpts,
     meta: Mutex<DatabaseMetadata>,
+    /// True while a write of the metadata file is in progress, and after a write that did
+    /// not complete. Then the file can differ from `meta`: a cancelled future cannot run
+    /// code after the write, and the IO of a binding can complete the write after the cancel.
+    meta_file_unsynced: AtomicBool,
     client_unique_id: String,
     local_crypto: Option<turso_core::EncryptionContext>,
 }
@@ -1369,6 +1373,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                     fresh_bootstrap_pending_cdc_ack: false,
                     fresh_bootstrap_catch_up_pending: remote_pull_protocol
                         == RemotePullProtocol::MvccLogical,
+                    revert_wal_stale: false,
                     remote_pull_protocol,
                     logical_table_names_by_stable_id: Default::default(),
                     saved_configuration: Some(configuration),
@@ -1416,6 +1421,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                     partial_bootstrap_server_revision: None,
                     fresh_bootstrap_pending_cdc_ack: false,
                     fresh_bootstrap_catch_up_pending: false,
+                    revert_wal_stale: false,
                     remote_pull_protocol,
                     logical_table_names_by_stable_id: Default::default(),
                     saved_configuration: Some(configuration),
@@ -1581,6 +1587,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             )))),
             opts,
             meta: Mutex::new(meta.clone()),
+            meta_file_unsynced: AtomicBool::new(false),
             client_unique_id: meta.client_unique_id.clone(),
             local_crypto,
         };
@@ -1683,6 +1690,24 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         &self,
         coro: &Coro<Ctx>,
     ) -> Result<Arc<turso_core::Connection>> {
+        if self.meta().revert_wal_stale
+            && self
+                .io
+                .try_open(&self.revert_db_wal_path)?
+                .map(|file| file.size())
+                .transpose()?
+                .is_some_and(|size| size > 0)
+        {
+            // A pull stopped after it recorded its watermark, but before it truncated the
+            // revert WAL. If a metadata write did not complete, the file can have newer
+            // metadata that needs the revert frames, or it can be torn. The metadata in memory
+            // is the one to keep: the checkpoint frame cap follows it, so it says which main
+            // WAL frames the DB file can hold. Write it again before the truncation.
+            if self.meta_file_unsynced.load(Ordering::SeqCst) {
+                self.update_meta(coro, |_| {}).await?;
+            }
+            self.truncate_revert_wal(coro).await?;
+        }
         let db = {
             let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
                 .storage(self.db_file.clone())
@@ -1982,6 +2007,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             sync_file(coro, &revert_wal_file).await?;
         }
         self.update_meta(coro, |meta| {
+            meta.revert_wal_stale = false;
             meta.revert_since_wal_salt = main_wal_salt;
             meta.revert_since_wal_watermark = main_wal_state.max_frame;
         })
@@ -2423,9 +2449,11 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             new_revision = revision;
         }
 
-        self.truncate_revert_wal(coro).await?;
-
+        // The committed pull holds the whole new synced state, so the revert frames are now
+        // stale. Record the new watermark before the truncation: with the old watermark and an
+        // empty revert WAL, a retried pull would take local changes in the DB file as synced.
         self.update_meta(coro, |m| {
+            m.revert_wal_stale = true;
             m.revert_since_wal_watermark = revert_since_wal_watermark;
             m.synced_revision = Some(new_revision);
             m.last_pushed_pull_gen_hint = 0;
@@ -2435,7 +2463,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             m.logical_table_names_by_stable_id = logical_table_names_by_stable_id;
         })
         .await?;
-        Ok(())
+        self.truncate_revert_wal(coro).await
     }
 
     async fn truncate_revert_wal<Ctx>(&self, coro: &Coro<Ctx>) -> Result<()> {
@@ -3755,6 +3783,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         let mut meta = self.meta().clone();
         update(&mut meta);
         tracing::info!("update sync metadata");
+        self.meta_file_unsynced.store(true, Ordering::SeqCst);
         full_write(
             coro,
             self.io.clone(),
@@ -3764,9 +3793,12 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             meta.dump_with_encryption(self.local_crypto.as_ref())?,
         )
         .await?;
-        // todo: what happen if we will actually update the metadata on disk but fail and so in memory state will not be updated
+        // If this future stops or fails before this point, the metadata in memory and the frame
+        // cap stay the old ones, which still agree with the DB file, and `meta_file_unsynced`
+        // stays set. The next `update_meta` writes the whole file again.
         self.set_checkpoint_frame_cap(&meta);
         *self.meta.lock().unwrap() = meta;
+        self.meta_file_unsynced.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -5093,6 +5125,7 @@ mod tests {
             partial_bootstrap_server_revision: None,
             fresh_bootstrap_pending_cdc_ack: false,
             fresh_bootstrap_catch_up_pending: false,
+            revert_wal_stale: false,
             remote_pull_protocol: RemotePullProtocol::MvccLogical,
             logical_table_names_by_stable_id: Default::default(),
             saved_configuration: Some(DatabaseSavedConfiguration {
@@ -5254,6 +5287,7 @@ mod tests {
             partial_bootstrap_server_revision: None,
             fresh_bootstrap_pending_cdc_ack: false,
             fresh_bootstrap_catch_up_pending: false,
+            revert_wal_stale: false,
             remote_pull_protocol: RemotePullProtocol::MvccLogical,
             logical_table_names_by_stable_id: Default::default(),
             saved_configuration: Some(DatabaseSavedConfiguration {
@@ -5275,6 +5309,7 @@ mod tests {
             changes_file: Arc::new(Mutex::new(None)),
             opts: default_test_opts(),
             meta: Mutex::new(meta),
+            meta_file_unsynced: std::sync::atomic::AtomicBool::new(false),
             client_unique_id: "client-a".to_string(),
         };
         let mut remote_changes = DbChangesStatus {
@@ -5460,6 +5495,7 @@ mod tests {
             partial_bootstrap_server_revision: None,
             fresh_bootstrap_pending_cdc_ack: false,
             fresh_bootstrap_catch_up_pending: false,
+            revert_wal_stale: false,
             remote_pull_protocol: RemotePullProtocol::MvccLogical,
             logical_table_names_by_stable_id: Default::default(),
             saved_configuration: Some(DatabaseSavedConfiguration {
@@ -5481,6 +5517,7 @@ mod tests {
             changes_file: Arc::new(Mutex::new(None)),
             opts: default_test_opts(),
             meta: Mutex::new(meta),
+            meta_file_unsynced: std::sync::atomic::AtomicBool::new(false),
             client_unique_id: "client-a".to_string(),
         };
         let remote_changes = DbChangesStatus {
@@ -6448,6 +6485,7 @@ mod tests {
             partial_bootstrap_server_revision: None,
             fresh_bootstrap_pending_cdc_ack: false,
             fresh_bootstrap_catch_up_pending: false,
+            revert_wal_stale: false,
             remote_pull_protocol: RemotePullProtocol::Pages,
             logical_table_names_by_stable_id: Default::default(),
             saved_configuration: Some(DatabaseSavedConfiguration {
@@ -6913,6 +6951,62 @@ mod tests {
                     }
                     io.step().unwrap()
                 }
+                genawaiter::GeneratorState::Complete(result) => break result.unwrap(),
+            }
+        }
+    }
+
+    /// A checkpoint can stop after it writes the metadata file but before it updates the
+    /// metadata in memory, for example when its future is cancelled. Then the file can have
+    /// `revert_wal_stale = false` and a watermark that needs the revert frames, while the
+    /// metadata in memory still says that the revert WAL is stale, and `meta_file_unsynced`
+    /// is set. The truncation of the revert WAL must write the metadata in memory first, or
+    /// the file points at removed revert frames.
+    #[test]
+    fn truncation_of_a_stale_revert_wal_writes_the_metadata_in_memory() {
+        let responses = page_pull_responses(&remote_db_versions(&[vec![
+            "CREATE TABLE t(x INTEGER PRIMARY KEY, y BLOB)".to_string(),
+        ]]));
+        let (io, sync_engine_io, main_path, opts, _temp_dir) = replica_setup(responses);
+        let mut gen = genawaiter::sync::Gen::new({
+            let io = io.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let engine = DatabaseSyncEngine::create_db(
+                    &coro,
+                    io.clone(),
+                    sync_engine_io,
+                    &main_path,
+                    opts,
+                )
+                .await?;
+                let conn = engine.connect_rw(&coro).await?;
+                conn.execute("INSERT INTO t VALUES (1, randomblob(4096))")?;
+                engine.checkpoint(&coro).await?;
+                let revert_wal_size = |io: &Arc<dyn turso_core::IO>| {
+                    io.try_open(&engine.revert_db_wal_path)
+                        .unwrap()
+                        .map_or(0, |file| file.size().unwrap())
+                };
+                assert!(revert_wal_size(&io) > 0);
+
+                engine.meta().revert_wal_stale = true;
+                engine
+                    .meta_file_unsynced
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                engine.open_revert_db_conn(&coro).await?;
+                assert_eq!(revert_wal_size(&io), 0);
+                let on_disk = DatabaseMetadata::load(&std::fs::read(&engine.meta_path).unwrap())?;
+                assert!(on_disk.revert_wal_stale);
+                assert!(!engine
+                    .meta_file_unsynced
+                    .load(std::sync::atomic::Ordering::SeqCst));
+                Result::Ok(())
+            }
+        });
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
                 genawaiter::GeneratorState::Complete(result) => break result.unwrap(),
             }
         }
