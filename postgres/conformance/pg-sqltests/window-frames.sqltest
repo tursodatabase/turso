@@ -796,3 +796,46 @@ test window-that-no-call-uses-with-a-constant-that-fails-in-a-union-all-arm-with
 expect error {
     division by zero
 }
+
+# The first offset has the error that PostgreSQL reports.
+test frame-offset-with-a-column-before-an-offset-of-a-wrong-type {
+    SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN a PRECEDING AND true FOLLOWING)
+    FROM (VALUES (1), (2)) AS t(a);
+}
+@sqlstate 42P10
+expect error {
+    argument of ROWS must not contain variables
+}
+
+test frame-offset-with-a-column-before-an-offset-with-an-aggregate {
+    SELECT sum(a) OVER (ROWS BETWEEN a PRECEDING AND count(*) FOLLOWING) FROM (VALUES (1), (2)) AS t(a);
+}
+@sqlstate 42P10
+expect error {
+    argument of ROWS must not contain variables
+}
+
+test frame-offset-of-a-wrong-type-before-an-offset-with-a-missing-column {
+    SELECT sum(a) OVER (ROWS BETWEEN 'x' PRECEDING AND nosuch FOLLOWING) FROM (VALUES (1), (2)) AS t(a);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bigint: "x"
+}
+
+# PostgreSQL checks the ORDER BY of the window before it reads the offsets.
+test range-frame-without-order-by-and-with-a-missing-column {
+    SELECT sum(a) OVER (RANGE nosuch PRECEDING) FROM (VALUES (1), (2)) AS t(a);
+}
+@sqlstate 42P20
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+}
+
+test groups-frame-without-order-by-and-with-a-missing-column {
+    SELECT sum(a) OVER (GROUPS nosuch PRECEDING) FROM (VALUES (1), (2)) AS t(a);
+}
+@sqlstate 42P20
+expect error {
+    GROUPS mode requires an ORDER BY clause
+}

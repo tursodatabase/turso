@@ -440,6 +440,14 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_second_row_of_scalar_subquery(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_do_update_of_written_row(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn check_distinct_order_by(
         &self,
         _terms_are_result_columns: &dyn Fn() -> Result<bool>,

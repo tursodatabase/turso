@@ -278,6 +278,8 @@ pub trait StatementTyper {
     /// parameter in it a type.
     /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
     /// Core asks early in the bind, because only the picked function says if it is an aggregate.
+    /// Fails for a window call in an argument of a window call, as in `rank(rank() OVER ()) OVER ()`.
+    /// Core does not check this.
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
@@ -287,13 +289,15 @@ pub trait StatementTyper {
     /// Applies the rules of ORDER BY and DISTINCT of an aggregate call that
     /// [StatementTyper::resolve_call] picked. The ORDER BY is typed.
     /// Example: `sum(DISTINCT a ORDER BY b)` fails in PostgreSQL.
+    /// Then fails for an aggregate or window call in a part of the call where the dialect does not
+    /// allow it, as in `sum(count(*))`. Core does not check this.
     fn finish_aggregate(
         &mut self,
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// Checks a frame before its offsets have types. `order_by` has no repeated keys.
+    /// Checks a frame before its offsets have names and types. `order_by` has no repeated keys.
     /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
     fn check_window_frame(
         &mut self,
@@ -302,9 +306,9 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// Casts an offset of a frame that [StatementTyper::check_window_frame] accepted.
-    /// Example: `ROWS '1' PRECEDING` in PostgreSQL has an int8 offset.
-    fn cast_frame_offset(
+    /// Checks one offset of a frame that [Self::check_window_frame] accepted, and casts it to the
+    /// right type. Example: `ROWS 'x' PRECEDING` is an error.
+    fn window_frame_offset(
         &mut self,
         offset: &mut ast::Expr,
         mode: ast::FrameMode,

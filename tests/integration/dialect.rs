@@ -4560,6 +4560,9 @@ mod typing {
             let name = name.as_str().to_lowercase();
             let filter = filter_over.filter_clause.is_some();
             let over = filter_over.over_clause.is_some();
+            let nested = matches!(&*call, Expr::FunctionCall { args, .. } if args.iter().any(|arg| {
+                matches!(&**arg, Expr::Typed(node) if matches!(**node, Typed::Aggregate { .. }))
+            }));
             let types: Vec<TypeId> = match &*call {
                 Expr::FunctionCall { args, .. } => {
                     args.iter().map(|arg| self.type_of(arg, context)).collect()
@@ -4580,6 +4583,15 @@ mod typing {
                 if over { " over" } else { "" },
                 if within_group { " within_group" } else { "" },
             ));
+            let aggregate = matches!(
+                name.as_str(),
+                "count" | "sum" | "list" | "joined" | "nocode_agg"
+            );
+            if nested && aggregate && !over {
+                return Err(type_error(
+                    "aggregate function calls cannot be nested".to_string(),
+                ));
+            }
             // A call with OVER is a window call, even for an aggregate function.
             let chosen = |function, kind, result| CallResolution {
                 target: CallTarget::Function(function),
@@ -4611,6 +4623,16 @@ mod typing {
                 }
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
+                    // The values of a DISTINCT call come in the order of the type.
+                    if let Expr::FunctionCall { args, order_by, .. } = &mut *call {
+                        if distinct && !ordered {
+                            order_by.push(ast::SortedColumn {
+                                expr: args[0].clone(),
+                                order: None,
+                                nulls: Some(ast::NullsOrder::Last),
+                            });
+                        }
+                    }
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
                 }
                 ("joined", [TEXT | UNKNOWN]) if within_group => {
@@ -4706,14 +4728,13 @@ mod typing {
             Ok(())
         }
 
-        fn cast_frame_offset(
+        fn window_frame_offset(
             &mut self,
             offset: &mut Expr,
-            mode: turso_core::ast::FrameMode,
+            _mode: turso_core::ast::FrameMode,
             _order_by: &[&Expr],
             context: &dyn ColumnTypes,
         ) -> Result<()> {
-            self.log(format!("frame_offset {mode:?}"));
             // An offset with no type, such as `?`, is an integer.
             self.settle(offset, INT, context);
             Ok(())
@@ -6222,7 +6243,7 @@ fn typer_chooses_window_calls() {
         None,
     );
     // Core binds the WINDOW clause only once, also when a call builds on it. The typer checks the
-    // frame, and then gives the offset its type.
+    // frame, then gives the offset its type.
     check(
         "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
         &[
@@ -6235,7 +6256,6 @@ fn typer_chooses_window_calls() {
             "finish SortOrGroup",
             "window_frame Rows 1",
             "type_node Literal",
-            "frame_offset Rows",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",

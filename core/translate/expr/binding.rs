@@ -2189,7 +2189,6 @@ fn bind_typed_call(
 ) -> Result<()> {
     // SQLite's check of a call in a schema expression does not apply to typed dialect functions.
     // The statement checks later that the expression is immutable.
-    expand_star_arguments(expr, &mut binding.tables, resolver)?;
     if let Some(kind) = scope
         .self_reference
         .and_then(SelfReference::schema_expr_kind)
@@ -2369,14 +2368,6 @@ fn bind_typed_call(
                 !over,
                 "the typer gives CallKind::Window for a call with OVER"
             );
-            let owner = reads.column_depth.unwrap_or(0);
-            let direct_depth = direct_reads.into_inner().column_depth;
-            if direct_depth.is_some_and(|depth| depth < owner) {
-                crate::bail_error!(
-                    MisusedAggregate,
-                    "outer-level aggregate cannot contain a lower-level variable in its direct arguments"
-                );
-            }
             bind_typed_aggregate(
                 binding,
                 expr,
@@ -2545,47 +2536,8 @@ fn bind_typed_aggregate(
             },
         ));
     }
-    let parts: Vec<&Expr> = args
-        .iter()
-        .map(|arg| &**arg)
-        .chain(order_by.iter().chain(&within_group).map(|term| &*term.expr))
-        .chain(filter_over.filter_clause.as_deref())
-        .collect();
-    let mut nested = false;
-    for part in &parts {
-        walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
-            if let Expr::Typed(typed) = node {
-                if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
-                    nested |= *levels_up <= owner;
-                }
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
-    if nested {
-        crate::bail_error!(
-            MisusedAggregate,
-            "aggregate function calls cannot be nested"
-        );
-    }
-    if parts.into_iter().any(contains_over_clause) {
-        crate::bail_error!(
-            MisusedAggregate,
-            "aggregate function calls cannot contain window function calls"
-        );
-    }
     let is_within_group = !within_group.is_empty();
     let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
-    let mut order_by = order_by;
-    if let ([arg], true, true) = (args.as_slice(), distinct, order_by.is_empty()) {
-        // PostgreSQL sorts a DISTINCT aggregate's input by the argument, NULLs last:
-        // `array_agg(DISTINCT x)` returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
-        order_by.push(ast::SortedColumn {
-            expr: arg.clone(),
-            order: None,
-            nulls: Some(ast::NullsOrder::Last),
-        });
-    }
     let crate::dialect::CallTarget::Function(function) = chosen.target else {
         unreachable!("the typer resolves an aggregate call to a function");
     };
@@ -2693,12 +2645,6 @@ fn bind_typed_window(
         ));
     };
     let args: Vec<Expr> = args.into_iter().map(|arg| *arg).collect();
-    if args.iter().any(contains_over_clause) {
-        crate::bail_error!(
-            MisusedWindowFunction,
-            "window function calls cannot be nested"
-        );
-    }
     let over = filter_over
         .over_clause
         .expect("the typer chooses a window call only for a call with an OVER clause");
@@ -3072,8 +3018,8 @@ fn bind_typed_window_keys(
     Ok(())
 }
 
-/// The typer checks a frame ([crate::dialect::StatementTyper::check_window_frame]). Then each
-/// offset is bound and cast ([crate::dialect::StatementTyper::cast_frame_offset]) before the next.
+/// Checks a frame, and binds and casts its offsets one after the other, so that the error of the
+/// first offset comes first ([crate::dialect::StatementTyper::window_frame_offset]).
 fn bind_typed_window_frame(
     binding: &mut NameBinding<'_, '_, '_>,
     frame: &mut ast::FrameClause,
@@ -3083,42 +3029,35 @@ fn bind_typed_window_frame(
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
 ) -> Result<()> {
-    let (mode, clause) = match frame.mode {
-        ast::FrameMode::Rows => ("ROWS", "window ROWS"),
-        ast::FrameMode::Range => ("RANGE", "window RANGE"),
-        ast::FrameMode::Groups => ("GROUPS", "window GROUPS"),
+    let clause = match frame.mode {
+        ast::FrameMode::Rows => "window ROWS",
+        ast::FrameMode::Range => "window RANGE",
+        ast::FrameMode::Groups => "window GROUPS",
+    };
+    let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    // An offset follows the same rules as LIMIT. Example: `ROWS count(*) PRECEDING` fails with
+    // "aggregate functions are not allowed in window ROWS".
+    let scope = &BindScope {
+        allows_aggregates: false,
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::LimitOffset { clause }),
+        outer_reads: Some(&reads),
+        ..*scope
     };
     let keys: Vec<&Expr> = order_by.iter().map(|(key, _, _)| key).collect();
     typing.check_window_frame(frame, &keys, binding.tables.as_deref())?;
-    let frame_mode = frame.mode;
+    let mode = frame.mode;
     for offset in frame.offsets_mut() {
-        let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
-        // An offset follows the same rules as LIMIT. Example: `ROWS count(*) PRECEDING` fails with
-        // "aggregate functions are not allowed in window ROWS".
-        let scope = &BindScope {
-            allows_aggregates: false,
-            completion: FinishMode::Place(crate::dialect::ExprClauseKind::LimitOffset { clause }),
-            outer_reads: Some(&reads),
-            ..*scope
-        };
         bind_and_type(binding, offset, scope, resolver, typing)?;
-        typing.cast_frame_offset(offset, frame_mode, &keys, binding.tables.as_deref())?;
-        // An offset is one value for the whole query, so it cannot come from a column of the
-        // query, also not in a subquery. PostgreSQL rejects `ROWS a PRECEDING` with 42P10.
-        if reads.borrow().column_depth == Some(0) {
-            resolver
-                .catalog
-                .dialect
-                .checks()
-                .check_row_count_column(&[mode], &mut |_| {
-                    Ok(crate::dialect::RowCountColumn::OfQuery)
-                })?;
-            // The dialect allowed a column here, but we cannot do it: we compute the offset before
-            // we read any row.
-            return Err(LimboError::NotSupported(
-                "an offset of a window frame that reads a column is not supported".to_string(),
-            ));
-        }
+        typing.window_frame_offset(offset, mode, &keys, binding.tables.as_deref())?;
+    }
+    // The typer accepted the offset, but we compute it before we read any row, so it cannot
+    // come from a column of the query, also not in a subquery.
+    if reads.borrow().column_depth == Some(0) {
+        return Err(LimboError::NotSupported(
+            "an offset of a window frame that reads a column is not supported".to_string(),
+        ));
+    }
+    for offset in frame.offsets_mut() {
         simplify_window_part(binding, offset, resolver)?;
         // PostgreSQL computes a constant when it plans the query. A plain `1` cannot fail.
         let is_value =

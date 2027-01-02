@@ -738,6 +738,26 @@ fn upsert_do_update_primary_key_violation_reports_structured_fields() {
 }
 
 #[test]
+fn upsert_that_writes_a_row_twice_has_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 1), (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+    );
+    assert_eq!(e.sqlstate, "21000");
+    assert_eq!(
+        e.message,
+        "ON CONFLICT DO UPDATE command cannot affect row a second time"
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")
+    );
+}
+
+#[test]
 fn foreign_key_update_keeps_key_values_when_later_rows_reuse_registers() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")
@@ -4207,6 +4227,33 @@ fn a_type_that_an_index_converts_to_is_not_dropped() {
         );
         conn.execute("INSERT INTO t VALUES (1)").unwrap();
     }
+}
+
+/// DROP SCHEMA ... CASCADE cannot drop a column of another schema. Its error names the
+/// schema, and its DETAIL lists each object that depends on a type of the schema.
+#[test]
+fn drop_schema_cascade_lists_the_objects_that_use_its_types() {
+    let (_io, conn) = pg_connection();
+    for statement in [
+        "CREATE SCHEMA s",
+        "CREATE DOMAIN s.a AS int",
+        "CREATE DOMAIN s.b AS int",
+        "CREATE TABLE t (x s.a)",
+    ] {
+        conn.execute(statement).unwrap();
+    }
+    let e = exec_err(&conn, "DROP SCHEMA s CASCADE");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.message,
+        "DROP SCHEMA \"s\" CASCADE is not supported when an object of another schema depends \
+         on an object of the schema"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("column x of table t depends on type s.a")
+    );
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
 }
 
 /// DROP TYPE lists each object that uses the type, in PostgreSQL's order: the

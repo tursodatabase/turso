@@ -683,15 +683,15 @@ impl StatementTypingState {
             .check_window_frame(frame, order_by, &self.bound_names(tables))
     }
 
-    /// Calls [StatementTyper::cast_frame_offset] and makes sure that the offset got a type.
-    pub(super) fn cast_frame_offset(
+    /// Calls [StatementTyper::window_frame_offset] and makes sure that the offset got a type.
+    pub(super) fn window_frame_offset(
         &self,
         offset: &mut Expr,
         mode: ast::FrameMode,
         order_by: &[&Expr],
         tables: Option<&TableReferences>,
     ) -> Result<()> {
-        self.typer.borrow_mut().cast_frame_offset(
+        self.typer.borrow_mut().window_frame_offset(
             offset,
             mode,
             order_by,

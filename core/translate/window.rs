@@ -1358,13 +1358,7 @@ fn emit_window_check_offset(
         (true, FrameBoundPosition::Start) => "frame starting offset must be a non-negative integer",
         (true, FrameBoundPosition::End) => "frame ending offset must be a non-negative integer",
     };
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: crate::error::SQLITE_ERROR,
-        description: msg.into(),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-    });
+    program.emit_halt_err(LimboError::SqlError(msg.to_string()));
     program.preassign_label_to_next_insn(label_ok);
 }
 
@@ -4570,15 +4564,9 @@ fn emit_value_function_lookup(
                     collation: CollationSeq::for_internal_values(),
                 });
                 program.preassign_label_to_next_insn(lbl_n_err);
-                program.emit_insn(Insn::Halt {
-                    constraint_info: None,
-                    err_code: crate::error::SQLITE_ERROR,
-                    description: CompactString::const_new(
-                        "second argument to nth_value must be a positive integer",
-                    ),
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
-                });
+                program.emit_halt_err(LimboError::SqlError(
+                    "second argument to nth_value must be a positive integer".to_string(),
+                ));
                 program.preassign_label_to_next_insn(lbl_n_ok);
             } else {
                 program.emit_insn(Insn::Integer {
@@ -4620,15 +4608,9 @@ fn emit_value_function_lookup(
             target_pc: lbl_done,
         });
         program.preassign_label_to_next_insn(lbl_missing_row);
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: crate::error::SQLITE_ERROR,
-            description: CompactString::const_new(
-                "first_value/nth_value could not find a saved row within its frame",
-            ),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::SqlError(
+            "first_value/nth_value could not find a saved row within its frame".to_string(),
+        ));
         // Past frame end falls through here with `result_reg` still NULL.
         program.preassign_label_to_next_insn(lbl_past_frame_end);
         program.preassign_label_to_next_insn(lbl_done);

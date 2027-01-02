@@ -33,7 +33,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         binds_offset_before_limit: true,
         frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
         window_argument_evaluation: WindowArgumentEvaluation::WhenRead,
-        rejects_scalar_subquery_with_several_rows: true,
     },
     values: ValueFacts {
         nan_is_a_value: true,
@@ -84,7 +83,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Set,
         ],
         update_from_set_computes_aggregates: false,
-        upsert_rejects_row_written_by_same_statement: true,
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
