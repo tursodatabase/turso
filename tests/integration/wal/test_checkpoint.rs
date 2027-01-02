@@ -1,3 +1,4 @@
+use crate::common::{copy_db_files, read_db_files};
 use turso_core::security::roles::SessionRole;
 use turso_core::storage::sqlite3_ondisk;
 use turso_core::sync::Arc;
@@ -6,11 +7,14 @@ use turso_core::CheckpointResult;
 use turso_core::ConnectOpts;
 use turso_core::Connection;
 use turso_core::Database;
+use turso_core::DatabaseOpts;
 use turso_core::IOExt;
 use turso_core::IOResult;
 use turso_core::LimboError;
+use turso_core::OpenFlags;
 use turso_core::PlatformIO;
 use turso_core::SyncMode;
+use turso_core::Value;
 use turso_core::WalAutoActions;
 use turso_core::IO;
 use turso_sqlite::SqliteDialect;
@@ -1002,6 +1006,119 @@ fn run_wal_checkpoint_until_done(
             Ok(IOResult::IO(io)) => io.wait(db.io.as_ref()).unwrap(),
             Ok(IOResult::Done(result)) => return result,
             Err(err) => panic!("checkpoint should succeed: {err:?}"),
+        }
+    }
+}
+
+/// A read-only connection cannot write the database file, the WAL or the MVCC
+/// log. `PRAGMA wal_checkpoint` on it returns `0|0|0` when there is nothing to
+/// move, and fails with `ReadOnly`, as in SQLite, when there is. Either way it
+/// leaves the files as they are. `Connection::checkpoint`, which
+/// `sqlite3_wal_checkpoint_v2` calls, does the same.
+#[test]
+fn test_wal_checkpoint_on_readonly_database_writes_nothing() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path_of = |name: String| dir.path().join(name).to_str().unwrap().to_owned();
+    for mvcc in [false, true] {
+        let path = path_of(format!("source-{mvcc}.db"));
+        let db = Database::open_file_with_flags(
+            Arc::new(PlatformIO::new().unwrap()),
+            &path,
+            OpenFlags::default(),
+            DatabaseOpts::new().with_mvcc(mvcc),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(a)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        // The process shares one `Database` per path, so the read-only opens
+        // below use copies of the files. This copy has frames in the WAL, or
+        // transactions in the MVCC log.
+        let pending = path_of(format!("pending-{mvcc}.db"));
+        copy_db_files(&path, &pending).unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let empty = path_of(format!("empty-{mvcc}.db"));
+        copy_db_files(&path, &empty).unwrap();
+
+        // MVCC accepts PASSIVE only with experimental_mvcc_passive_checkpoint.
+        let modes: &[&str] = if mvcc {
+            &["FULL", "RESTART", "TRUNCATE"]
+        } else {
+            &["PASSIVE", "FULL", "RESTART", "TRUNCATE"]
+        };
+        for (copy, has_pending) in [(&empty, false), (&pending, true)] {
+            let db = Database::open_file_with_flags(
+                Arc::new(PlatformIO::new().unwrap()),
+                copy,
+                OpenFlags::default() | OpenFlags::ReadOnly,
+                DatabaseOpts::new(),
+                None,
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            assert_eq!(db.mvcc_enabled(), mvcc);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let files = read_db_files(copy);
+            for mode in modes {
+                let sql = format!("PRAGMA wal_checkpoint({mode})");
+                let result = conn
+                    .prepare(&sql)
+                    .and_then(|mut stmt| stmt.run_collect_rows());
+                if has_pending {
+                    assert!(
+                        matches!(result, Err(LimboError::ReadOnly)),
+                        "mvcc={mvcc} {sql}: {result:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap(),
+                        vec![vec![Value::from_i64(0); 3]],
+                        "mvcc={mvcc} {sql}"
+                    );
+                }
+                assert!(
+                    read_db_files(copy) == files,
+                    "mvcc={mvcc} {sql} wrote a file"
+                );
+            }
+            for mode in [
+                CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                },
+                CheckpointMode::Full,
+                CheckpointMode::Restart,
+                CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                },
+            ] {
+                let case = format!("mvcc={mvcc} Connection::checkpoint({mode:?})");
+                let result = conn.checkpoint(mode);
+                if has_pending {
+                    assert!(
+                        matches!(result, Err(LimboError::ReadOnly)),
+                        "{case}: {result:?}"
+                    );
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(
+                        (result.wal_max_frame, result.wal_checkpoint_backfilled),
+                        (0, 0),
+                        "{case}"
+                    );
+                }
+                assert!(read_db_files(copy) == files, "{case} wrote a file");
+            }
+            let mut stmt = conn.prepare("SELECT count(*) FROM t").unwrap();
+            assert_eq!(
+                stmt.run_collect_rows().unwrap(),
+                vec![vec![Value::from_i64(1)]]
+            );
         }
     }
 }
