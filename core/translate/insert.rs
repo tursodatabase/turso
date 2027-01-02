@@ -2536,7 +2536,8 @@ fn bind_insert_values(
                     }
                 }
                 match &mut select.body.select {
-                    // A query refuses ORDER BY and LIMIT after VALUES.
+                    // With ORDER BY or LIMIT, the VALUES list is bound as a query, which refuses
+                    // them.
                     OneSelect::Values(rows)
                         if rows.len() <= 1
                             && select.order_by.is_empty()
@@ -2545,9 +2546,9 @@ fn bind_insert_values(
                         let Some(mut row) = rows.pop() else {
                             crate::bail_parse_error!("no values to insert");
                         };
-                        // No tables are in scope, so a double-quoted name is a
-                        // string when DQS is on and any other name is an error.
-                        // The WITH clause is not in scope either: SQLite ignores it here.
+                        // The row can read no table. So a name in double quotes is a string when
+                        // DQS is on, and any other name is an error. SQLite ignores the WITH clause
+                        // here.
                         let mut no_tables = TableReferences::new(vec![], vec![]);
                         let value_scope = BindScope {
                             completion: crate::translate::expr::FinishMode::ByCaller,
@@ -2555,8 +2556,9 @@ fn bind_insert_values(
                             query: Some(&value_query),
                             ..*scope
                         };
-                        // PostgreSQL types the whole row before it converts a value, so
-                        // `VALUES ($1, $1)` into int and text columns is an error.
+                        // PostgreSQL finds the types of all values in the row before it converts
+                        // one. Example: `VALUES ($1, $1)` into an integer and a text column is an
+                        // error.
                         for expr in row.iter_mut() {
                             bind_names_and_subqueries(
                                 expr,
@@ -2616,8 +2618,8 @@ enum InsertSource {
     Query(Box<BoundQuery>),
 }
 
-/// A single row was bound by bind_insert_values. The other sources use a coroutine whose
-/// registers are assigned during compilation.
+/// Binds the source of an INSERT. [bind_insert_values] already bound a source with one row. The
+/// other sources use a coroutine whose registers are assigned during compilation.
 fn bind_insert_source(
     body: InsertBody,
     multiple: bool,

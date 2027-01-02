@@ -556,8 +556,7 @@ expect @tursopg {
     
 }
 
-# PostgreSQL types the whole VALUES row before it converts the values to
-# their columns, so the two uses of $1 want two types.
+# $1 cannot be an integer and text in one row.
 test parameter-for-an-integer-and-a-text-column {
     CREATE TABLE pt (a int4, b text);
     PREPARE p AS INSERT INTO pt VALUES ($1, $1);
