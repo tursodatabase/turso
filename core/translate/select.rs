@@ -1175,8 +1175,9 @@ fn bind_select_clauses(
             }
         }
 
-        // PostgreSQL checks DISTINCT against ORDER BY before it binds LIMIT and before it looks for
-        // ungrouped columns. Example: `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b`.
+        // PostgreSQL checks DISTINCT before it looks for ungrouped columns and before it binds
+        // LIMIT. So `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b` reports that `b` is not in the
+        // select list, and not that `b` is ungrouped.
         match &distinctness {
             Some(ast::SelectDistinctness::Distinct) => {
                 check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
@@ -2525,9 +2526,9 @@ fn check_order_by_starts_with_distinct_on(
     Ok(())
 }
 
-/// Puts the DISTINCT ON expressions at the start of ORDER BY, and returns how many there are. Terms
-/// that are already in ORDER BY stay where they are: [check_order_by_starts_with_distinct_on]
-/// checked that they are at the start.
+/// Adds the DISTINCT ON expressions that ORDER BY does not have to the end of ORDER BY. Example:
+/// `DISTINCT ON (a, b) .. ORDER BY b` sorts by `b, a`. Returns the number of DISTINCT ON
+/// expressions, without the repeated ones.
 #[allow(clippy::vec_box)]
 fn sort_by_distinct_on_exprs(
     distinct_on: Vec<Box<ast::Expr>>,

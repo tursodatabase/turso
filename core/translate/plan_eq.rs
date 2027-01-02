@@ -430,7 +430,8 @@ impl PlanComparison<'_> {
             && self.exprs(left.iter().map(|key| key.0), right.iter().map(|key| key.0))
     }
 
-    /// Whether `left` and `right`, two keys of the same clause, are equal.
+    /// Whether two keys of one query are equal. Each key is from GROUP BY, ORDER BY, DISTINCT ON or
+    /// PARTITION BY.
     fn is_same_key(&self, left: &Expr, right: &Expr) -> bool {
         exprs_with_subqueries_match(left, right, self.subqueries)
     }
