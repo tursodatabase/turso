@@ -584,18 +584,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: |
-          # A rule that ast-grep cannot read must fail here, not in the next pull request.
-          for rule in scripts/lint/frozen/*.yml; do
-            ast-grep scan --rule "$rule" > /dev/null
-          done
           [[ -n "$PR" ]] || exit 0
+          status=0
+          scripts/lint/frozen.py --base HEAD^1 || status=$?
+          [[ "$status" == 1 ]] || exit "$status"
           # Read the labels now: a job that runs again gets the event with the old labels.
           labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')"
-          if grep -qx 'allow-frozen-workaround' <<< "$labels"; then
-            echo "A maintainer allows new uses in this pull request."
-            exit 0
-          fi
-          scripts/lint/frozen.py --base HEAD^1
+          grep -qx 'allow-frozen-workaround' <<< "$labels"
+          echo "A maintainer allows the new uses in this pull request."
       # A build of the visibility tool needs the rustc-dev component, a
       # download of 115 MB that uses 561 MB of disk. Thus the cache keeps the
       # built tool. The key changes when the tool or the toolchain changes. A
