@@ -480,19 +480,20 @@ pub(super) fn bind_insert_statement(
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
         _ => values.len(),
     };
-    let targets = bind_insert_columns(
-        &table,
-        columns,
-        num_values,
-        &is_default,
-        &*resolver.catalog.dialect,
-    )?;
-    if !overriding_system_value && !connection.writes_stored_values() {
-        for (position, target) in targets.iter().enumerate() {
-            match target.column(&table) {
-                Some(column) if !is_default(position) => column.ensure_insert_value_allowed()?,
-                _ => {}
-            }
+    let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
+    for (position, target) in targets.iter().enumerate() {
+        let Some(column) = target.column(&table).filter(|_| !is_default(position)) else {
+            continue;
+        };
+        if column.is_generated() {
+            return Err(resolver.catalog.dialect.refusal_error(
+                Refusal::InsertIntoGeneratedColumn {
+                    column: &column.name,
+                },
+            ));
+        }
+        if !overriding_system_value && !connection.writes_stored_values() {
+            column.ensure_insert_value_allowed()?;
         }
     }
     roles::require_write_privileges(
@@ -2577,13 +2578,11 @@ fn bind_insert_values(
                             &mut row,
                             || {
                                 // PostgreSQL checks the target columns and the number of values
-                                // before it converts a value. It refuses a value for a generated
-                                // column after it converts the row, so this call accepts one.
+                                // before it converts a value.
                                 let targets = bind_insert_columns(
                                     table,
                                     columns.to_vec(),
                                     num_values,
-                                    &|_| true,
                                     &*resolver.catalog.dialect,
                                 )?;
                                 Ok(targets.iter().map(|target| target.column(table)).collect())
@@ -3026,14 +3025,12 @@ impl InsertTarget {
     }
 }
 
-/// Returns the column that each value goes to. `is_default` tells for the position of a value
-/// whether every row has DEFAULT there. A generated column takes no other value, and in SQLite
-/// mode it takes no value at all.
+/// Returns the column that each value goes to. Refuses a generated column that the column list
+/// names when the dialect takes no value for it, also not DEFAULT.
 fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
     num_values: usize,
-    is_default: &dyn Fn(usize) -> bool,
     dialect: &dyn crate::Dialect,
 ) -> Result<Vec<InsertTarget>> {
     let positional = positional_columns(table, dialect);
@@ -3054,32 +3051,25 @@ fn bind_insert_columns(
             return Err(dialect.refusal_error(refusal));
         }
     }
-    let check_generated = |position: usize, column: &Column, name: &str| {
-        let takes_value =
-            dialect.facts().writes.insert_counts_generated_columns && is_default(position);
-        if column.is_generated() && !takes_value {
-            return Err(dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: name }));
-        }
-        Ok(())
-    };
     if names.is_empty() {
         // With fewer values than columns, the other columns get their defaults.
-        return positional
+        return Ok(positional
             .take(num_values)
-            .enumerate()
-            .map(|(position, (index, column))| {
-                check_generated(position, column, &column.name)?;
-                Ok(InsertTarget::Column(index))
-            })
-            .collect();
+            .map(|(index, _)| InsertTarget::Column(index))
+            .collect());
     }
     names
         .into_iter()
-        .enumerate()
-        .map(|(position, name)| {
+        .map(|name| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
-                check_generated(position, column, &key)?;
+                // In PostgreSQL a generated column can have DEFAULT as its value.
+                let takes_default = dialect.facts().writes.insert_counts_generated_columns;
+                if column.is_generated() && !takes_default {
+                    return Err(
+                        dialect.refusal_error(Refusal::InsertIntoGeneratedColumn { column: &key })
+                    );
+                }
                 Ok(InsertTarget::Column(index))
             } else if names_row_id(dialect, &key) {
                 Ok(InsertTarget::Rowid(name))
