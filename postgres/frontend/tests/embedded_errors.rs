@@ -721,6 +721,23 @@ fn upsert_do_update_unique_violation_reports_structured_fields() {
 }
 
 #[test]
+fn upsert_do_update_primary_key_violation_reports_structured_fields() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1), (2, 2)").unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET id = 2",
+    );
+    assert_eq!(e.sqlstate, "23505");
+    let cv = constraint_violation(&e);
+    assert_eq!(cv.constraint_name.as_deref(), Some("t_pkey"));
+    assert_eq!(cv.table_name.as_deref(), Some("t"));
+    assert_eq!(cv.detail.as_deref(), Some("Key (id)=(2) already exists."));
+}
+
+#[test]
 fn foreign_key_update_keeps_key_values_when_later_rows_reuse_registers() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")

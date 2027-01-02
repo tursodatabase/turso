@@ -15,7 +15,7 @@ use super::emitter::gencol::{
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
+use crate::error::SQLITE_ERROR;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
@@ -28,8 +28,8 @@ use crate::translate::fkeys::{
     has_post_update_fk_steps,
 };
 use crate::translate::insert::{
-    emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
-    InsertEmitCtx,
+    emit_insert_returning_row, emit_remember_written_rowid, emit_rowid_conflict_halt,
+    format_unique_violation_desc, InsertEmitCtx,
 };
 use crate::translate::plan::{update_changes_key, ColumnMask};
 use crate::translate::roles;
@@ -1084,21 +1084,13 @@ pub(super) fn emit_upsert(
             rowid_reg: rnew,
             target_pc: ok,
         });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: compact_str::format_compact!(
-                "{}.{}",
-                table.name(),
-                table
-                    .columns()
-                    .iter()
-                    .find(|c| c.is_rowid_alias())
-                    .map_or("rowid", |c| c.name.as_str())
-            ),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        emit_rowid_conflict_halt(
+            program,
+            ctx.namespace.id,
+            ctx.table,
+            rnew,
+            ast::ResolveType::Abort,
+        );
         program.preassign_label_to_next_insn(ok);
     }
 
