@@ -2673,7 +2673,7 @@ fn source_is_already_typed(source: &ast::Select, resolver: &Resolver) -> bool {
                 Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::DistinctOn(_))
             ),
             OneSelect::Values(_) => {
-                resolver.facts().writes.insert_values_with_ctes_is_query && source.with.is_some()
+                resolver.facts().writes.insert_types_values_with_ctes_first && source.with.is_some()
             }
         }
 }
