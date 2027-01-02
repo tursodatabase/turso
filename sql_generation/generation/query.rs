@@ -832,17 +832,29 @@ impl Arbitrary for Update {
             ];
             (set_values, Predicate::true_())
         } else if non_unique_columns.is_empty() {
-            let column = pick(&updatable_columns, rng);
+            let columns: Vec<(usize, &Column)> = table
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.is_generated())
+                .collect();
+            let (col_idx, column) = *pick(&columns, rng);
             let base_offset: i64 = rng.random_range(2_000_000_000i64..3_000_000_000i64);
 
             let unique_value = SimValue::unique_for_type(&column.column_type, base_offset);
             let set_values = vec![(column.name.clone(), SetValue::Simple(unique_value))];
 
+            // The column is UNIQUE and gets one value, so the WHERE clause must match at
+            // most one row. `column = old value` does this, also when the model rows are
+            // stale. An arbitrary predicate can match many rows and fail the UPDATE.
             let predicate = if !table.rows.is_empty() {
                 let row = pick(&table.rows, rng);
-                Predicate::arbitrary_from(rng, env, (table, row))
+                Predicate::eq(
+                    Predicate::column(column.name.clone()),
+                    Predicate::value(row[col_idx].clone()),
+                )
             } else {
-                Predicate::arbitrary_from(rng, env, table)
+                Predicate::false_()
             };
 
             (set_values, predicate)
@@ -1143,6 +1155,55 @@ mod insert_tests {
                 panic!("expected INSERT VALUES");
             };
             assert!(values.iter().all(|row| row[0].0.as_int().is_some()));
+        }
+    }
+
+    /// When all columns are UNIQUE, an UPDATE sets one of them to a constant. If the
+    /// WHERE clause matches two rows, the UPDATE fails with a UNIQUE constraint error.
+    #[test]
+    fn update_of_unique_column_matches_at_most_one_row() {
+        let unique_column = |name: &str, column_type| Column {
+            name: name.into(),
+            column_type,
+            constraints: vec![ColumnConstraint::Unique(None)],
+        };
+        let mut context = TestContext::default();
+        let table = Table {
+            name: "t".into(),
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    column_type: ColumnType::Text,
+                    constraints: vec![ColumnConstraint::PrimaryKey {
+                        order: None,
+                        conflict_clause: None,
+                        auto_increment: false,
+                    }],
+                },
+                unique_column("a", ColumnType::Integer),
+                unique_column("b", ColumnType::Float),
+            ],
+            rows: (1..=3)
+                .map(|i| {
+                    vec![
+                        SimValue(turso_core::Value::build_text(format!("k{i}"))),
+                        SimValue(turso_core::Value::from_i64(i)),
+                        SimValue(turso_core::Value::from_f64(i as f64 / 2.0)),
+                    ]
+                })
+                .collect(),
+            indexes: vec![],
+        };
+        context.tables.push(table.clone());
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
+        for _ in 0..200 {
+            let update = Update::arbitrary(&mut rng, &context);
+            let matched = table
+                .rows
+                .iter()
+                .filter(|row| update.predicate.test(row, &table))
+                .count();
+            assert!(matched <= 1, "{update} matches {matched} rows");
         }
     }
 }
