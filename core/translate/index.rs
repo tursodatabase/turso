@@ -1,7 +1,7 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
+use crate::error::ErrorAction;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
@@ -36,7 +36,7 @@ use crate::{
     util::normalize_ident,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
-        insn::{IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
+        insn::{HaltError, IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
     },
 };
 use rustc_hash::FxHashMap as HashMap;
@@ -811,16 +811,14 @@ pub(super) fn emit_refill_index(
                     key_start..key_start + columns.len(),
                 );
                 emit_typed_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
-                Some(Box::new(info))
+                info
             } else {
-                None
+                ConstraintInfo::unique_index(namespace.id, tbl, idx, [])
             };
-            program.emit_insn(Insn::Halt {
-                constraint_info,
-                err_code: SQLITE_CONSTRAINT_UNIQUE,
+            program.emit_halt_err(HaltError::Constraint {
+                info: constraint_info,
                 description: format_unique_violation_desc(tbl, idx),
-                on_error: crate::vdbe::insn::HaltAction::ABORT,
-                description_reg: None,
+                action: ErrorAction::Abort,
             });
             program.preassign_label_to_next_insn(label_after_sorter_compare);
         } else {

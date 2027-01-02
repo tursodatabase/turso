@@ -327,7 +327,7 @@ test select-create-enum-rejects-duplicate-label {
 }
 @sqlstate 23505
 expect error {
-    duplicate key value violates unique constraint "pg_enum_typid_label_index"
+    (?-i)^duplicate key value violates unique constraint "pg_enum_typid_label_index"$
 }
 
 # PostgreSQL creates the type before its labels, so a taken name is reported

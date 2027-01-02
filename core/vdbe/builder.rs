@@ -7,6 +7,7 @@ use std::ops::Range;
 use tracing::{instrument, Level};
 
 use crate::{
+    error::{ErrorAction, LimboError},
     index_method::IndexMethodAttachment,
     parameters::Parameters,
     schema::{BTreeTable, Column, ColumnLayout, Index, PseudoCursorType, Schema, Table, Trigger},
@@ -44,6 +45,7 @@ impl TableRefIdCounter {
 use super::{
     affinity::{apply_integer_affinity, Affinity},
     explain::ExplainInfo,
+    insn::{HaltError, HaltOutcome},
     BranchOffset, CursorID, Insn, InsnReference, PrepareContext, PreparedProgram, Program,
 };
 use crate::translate::eqp::{EqpCteMaterialization, EqpDetail};
@@ -1550,11 +1552,7 @@ impl ProgramBuilder {
     /// count.
     pub(crate) fn emit_raise_ignore(&mut self) {
         self.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 0,
-            description: CompactString::default(),
-            on_error: crate::vdbe::insn::HaltAction::Ignore,
-            description_reg: None,
+            outcome: HaltOutcome::SkipRow,
         });
     }
 
@@ -1573,16 +1571,10 @@ impl ProgramBuilder {
 
         match &insn {
             Insn::Halt {
-                err_code, on_error, ..
-            } if Self::halt_may_abort(*err_code, *on_error) => {
-                self.emitted_abort = true;
+                outcome: HaltOutcome::Fail(error),
             }
-            Insn::HaltIfNull {
-                err_code, on_error, ..
-            } if Self::halt_may_abort(
-                *err_code,
-                crate::vdbe::insn::HaltAction::Error(*on_error),
-            ) =>
+            | Insn::HaltIfNull { error, .. }
+                if Self::halt_may_abort(error) =>
             {
                 self.emitted_abort = true;
             }
@@ -1604,24 +1596,17 @@ impl ProgramBuilder {
         self.insns.push(insn);
     }
 
-    /// Whether a Halt or HaltIfNull with these operands raises an error that
-    /// undoes the statement (ABORT), so the statement needs a savepoint.
+    /// Whether a Halt or HaltIfNull with `error` undoes the statement (ABORT),
+    /// so the statement needs a savepoint.
     /// SQLite calls sqlite3MayAbort() for each halt it codes with OE_Abort:
     /// constraint halts (sqlite3HaltConstraint), window frame and nth_value
     /// argument checks (window.c windowCheckValue), and RAISE(ABORT).
     /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
     /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
     /// journal it rolls back the transaction.
-    fn halt_may_abort(err_code: usize, on_error: crate::vdbe::insn::HaltAction) -> bool {
-        use crate::{error::ErrorAction, vdbe::insn::HaltAction};
-        if err_code == 0 || err_code == crate::error::SQLITE_FULL {
-            return false;
-        }
-
-        match on_error {
-            HaltAction::Error(action) | HaltAction::Raise(action) => action == ErrorAction::Abort,
-            HaltAction::Ignore => false,
-        }
+    fn halt_may_abort(error: &HaltError) -> bool {
+        !matches!(error, HaltError::Known(LimboError::DatabaseFull))
+            && error.action() == ErrorAction::Abort
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
@@ -1773,25 +1758,22 @@ impl ProgramBuilder {
 
     fn emit_halt(&mut self, rollback: bool) {
         self.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 0,
-            description: if rollback {
-                CompactString::const_new("rollback")
-            } else {
-                CompactString::default()
-            },
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
+            outcome: HaltOutcome::Done(if rollback { "rollback" } else { "" }),
         });
     }
 
-    pub fn emit_halt_err(&mut self, err_code: usize, description: CompactString) {
+    /// Emits the halt that fails the statement with `error`.
+    pub fn emit_halt_err(&mut self, error: impl Into<HaltError>) {
         self.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code,
-            description,
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
+            outcome: HaltOutcome::Fail(Box::new(error.into())),
+        });
+    }
+
+    /// Emits the halt that fails the statement with `error` if `reg` is NULL.
+    pub(crate) fn emit_halt_err_if_null(&mut self, reg: usize, error: impl Into<HaltError>) {
+        self.emit_insn(Insn::HaltIfNull {
+            target_reg: reg,
+            error: Box::new(error.into()),
         });
     }
 
@@ -2577,11 +2559,7 @@ impl ProgramBuilder {
                 "fk action"
             };
             self.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 0,
-                description: description.into(),
-                on_error: crate::vdbe::insn::HaltAction::ABORT,
-                description_reg: None,
+                outcome: HaltOutcome::Done(description),
             });
             return;
         }
