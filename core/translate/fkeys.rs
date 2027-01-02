@@ -179,13 +179,14 @@ pub(super) fn emit_guarded_fk_decrement(
     program: &mut ProgramBuilder,
     label: BranchOffset,
     counter: FkCounterKind,
+    key: &Arc<ForeignKey>,
 ) {
     program.emit_insn(Insn::FkIfZero {
         counter,
         target_pc: label,
     });
     program.emit_insn(Insn::FkCounter {
-        count: FkCount::Repair,
+        count: FkCount::Repair { key: key.clone() },
         counter,
     });
 }
@@ -594,10 +595,12 @@ pub(super) fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> Co
 fn emit_fk_violation(
     program: &mut ProgramBuilder,
     counter: FkCounterKind,
+    key: &Arc<ForeignKey>,
     constraint_info: Option<ConstraintInfo>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Violation {
+            key: key.clone(),
             info: constraint_info.map(Box::new),
         },
         counter,
@@ -1241,7 +1244,7 @@ fn emit_fk_parent_key_probe(
             // know which key originally incremented it.
             ParentProbePass::New => {
                 let skip = p.allocate_label();
-                emit_guarded_fk_decrement(p, skip, counter);
+                emit_guarded_fk_decrement(p, skip, counter, &fk_ref.fk);
                 p.preassign_label_to_next_insn(skip);
                 Ok(())
             }
@@ -1505,7 +1508,7 @@ pub(super) fn emit_fk_child_new_key_check(
         }
 
         if let FkCounterKind::Transaction(_) = counter {
-            return emit_fk_violation(p, counter, None);
+            return emit_fk_violation(p, counter, &fk_ref.fk, None);
         }
         let regs = fk_ref
             .columns
@@ -1538,7 +1541,7 @@ pub(super) fn emit_fk_child_new_key_check(
                 parent_may_come_later: true,
             }
             | ChildRowWrite::Update { .. } => {
-                emit_fk_violation(p, FkCounterKind::Statement, Some(constraint_info))
+                emit_fk_violation(p, counter, &fk_ref.fk, Some(constraint_info))
             }
         }
     };
@@ -1709,7 +1712,7 @@ pub(super) fn emit_fk_child_new_key_check(
             target_pc: done,
             jump_if_null: false,
         });
-        emit_guarded_fk_decrement(program, done, counter);
+        emit_guarded_fk_decrement(program, done, counter, &fk_ref.fk);
     }
     program.preassign_label_to_next_insn(done);
     Ok(())
@@ -2849,10 +2852,10 @@ fn emit_fk_referenced_parent_violation(
     }
     if let FkCounterKind::Transaction(_) = counter {
         // COMMIT reports a deferred violation without the key.
-        return emit_fk_violation(program, counter, None);
+        return emit_fk_violation(program, counter, &fk_ref.fk, None);
     }
     let info = referenced_parent_info(program, resolver, fk_ref, parent_key_regs, false)?;
-    emit_fk_violation(program, FkCounterKind::Statement, Some(info))
+    emit_fk_violation(program, counter, &fk_ref.fk, Some(info))
 }
 
 /// The error of a removed parent key that a child row still references.

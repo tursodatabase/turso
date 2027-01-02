@@ -526,7 +526,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     child_tbl: &BTreeTable,
     child_cursor_id: usize,
     child_rowid_reg: usize,
-    fk: &ForeignKey,
+    fk: &Arc<ForeignKey>,
     fk_ref: Option<&ResolvedFkRef>,
     on_missing: MissingParentOfOldKey,
     database_id: usize,
@@ -534,7 +534,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
 ) -> crate::Result<()> {
     let counter = resolver.fk_counter(fk);
     let emit_on_missing = |program: &mut ProgramBuilder, skip: BranchOffset| match on_missing {
-        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, counter),
+        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, counter, fk),
         MissingParentOfOldKey::Record { reg } => {
             program.emit_insn(Insn::Integer {
                 value: 1,

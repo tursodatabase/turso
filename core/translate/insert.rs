@@ -4852,7 +4852,7 @@ fn emit_parent_side_fk_decrement_on_insert(
             resolver,
             |p| {
                 let next = p.allocate_label();
-                emit_guarded_fk_decrement(p, next, counter);
+                emit_guarded_fk_decrement(p, next, counter, &pref.fk);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
             },
