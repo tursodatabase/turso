@@ -460,6 +460,18 @@ struct MultiDatabaseCommit {
     stage: CommitStage,
     /// The main database first, then the attached databases by their index.
     databases: SmallVec<[DatabaseCommit; 1]>,
+
+    /// Attached WAL databases (including `temp`) that already committed in
+    /// [`CommitStage::Write`].
+    committed_wal_databases: SmallVec<[usize; 2]>,
+}
+
+/// Whether `connection` still holds the transaction slot, staged schema, and
+/// pager read lock for a [`DatabaseCommit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionTransactionState {
+    Open,
+    Closed,
 }
 
 /// The commit of one MVCC transaction of a [`MultiDatabaseCommit`].
@@ -468,6 +480,7 @@ struct DatabaseCommit {
     state_machine: StateMachine<Box<MvccCommitStateMachine>>,
     db_id: usize,
     mv_store: Arc<MvStore>,
+    connection_tx: ConnectionTransactionState,
 }
 
 impl MultiDatabaseCommit {
@@ -475,6 +488,7 @@ impl MultiDatabaseCommit {
         Self {
             stage: CommitStage::Prepare,
             databases: SmallVec::new_const(),
+            committed_wal_databases: SmallVec::new_const(),
         }
     }
 
@@ -490,6 +504,7 @@ impl MultiDatabaseCommit {
                 state_machine: main_mv_store.commit_tx(tx_id, connection, crate::MAIN_DB_ID)?,
                 db_id: crate::MAIN_DB_ID,
                 mv_store: main_mv_store.clone(),
+                connection_tx: ConnectionTransactionState::Open,
             });
         }
 
@@ -507,6 +522,7 @@ impl MultiDatabaseCommit {
                 state_machine: mv_store.commit_tx(tx_id, connection, db_id)?,
                 db_id,
                 mv_store,
+                connection_tx: ConnectionTransactionState::Open,
             });
         }
 
@@ -518,18 +534,18 @@ impl MultiDatabaseCommit {
         let stage = self.stage;
 
         for database in &mut self.databases {
-            if database.state_machine.is_finalized() {
-                continue;
+            if !database.state_machine.is_finalized() {
+                return_if_io!(database
+                    .state_machine
+                    .step_until(&database.mv_store, |commit| commit.stage() > stage));
             }
-
-            return_if_io!(database
-                .state_machine
-                .step_until(&database.mv_store, |commit| commit.stage() > stage));
 
             // The transaction is over: it was written, or it only read. Its
             // read mark must not stay while the COMMIT writes the other
             // databases, because it would stop each checkpoint of this one.
-            if stage == CommitStage::Write || database.state_machine.is_finalized() {
+            if database.connection_tx == ConnectionTransactionState::Open
+                && (stage == CommitStage::Write || database.state_machine.is_finalized())
+            {
                 database.end_connection_transaction(connection, main_pager);
             }
         }
@@ -541,12 +557,13 @@ impl MultiDatabaseCommit {
     /// in some of its databases only. `cause` is the error that stopped it, or
     /// None when the application dropped its statement.
     fn log_partial_commit(&self, connection: &Connection, cause: Option<&LimboError>) {
-        let committed: SmallVec<[usize; 4]> = self
+        let mut committed: SmallVec<[usize; 4]> = self
             .databases
             .iter()
             .filter(|database| database.state_machine.inner().log_has_record())
             .map(|database| database.db_id)
             .collect();
+        committed.extend(self.committed_wal_databases.iter().copied());
 
         if committed.is_empty() {
             return;
@@ -599,7 +616,9 @@ impl DatabaseCommit {
     /// Releases what the connection holds for the transaction, after the
     /// transaction was written or, if it only read, after its checks. The
     /// checkpoint of the commit can still follow.
-    fn end_connection_transaction(&self, connection: &Connection, main_pager: &Pager) {
+    fn end_connection_transaction(&mut self, connection: &Connection, main_pager: &Pager) {
+        self.connection_tx = ConnectionTransactionState::Closed;
+
         if self.db_id == crate::MAIN_DB_ID {
             connection.end_committed_main_mvcc_tx(main_pager);
             return;
@@ -672,33 +691,25 @@ impl CommitState {
         // exists, the connection runs no other statement.
         *self = CommitState::Ready;
 
-        if databases
-            .iter()
-            .all(|database| database.state_machine.is_finalized())
-        {
-            return;
-        }
-
         for database in databases {
-            if database.state_machine.is_finalized() {
-                continue;
-            }
-
             let db_id = database.db_id;
+            let connection_was_open = database.connection_tx == ConnectionTransactionState::Open;
 
             drop(database);
 
-            if db_id != crate::MAIN_DB_ID
-                && connection
-                    .database_schemas()
-                    .write()
-                    .remove(&db_id)
-                    .is_some()
-            {
-                connection.bump_prepare_context_generation();
-            }
+            if connection_was_open {
+                if db_id != crate::MAIN_DB_ID
+                    && connection
+                        .database_schemas()
+                        .write()
+                        .remove(&db_id)
+                        .is_some()
+                {
+                    connection.bump_prepare_context_generation();
+                }
 
-            connection.end_abandoned_mvcc_commit(db_id);
+                connection.end_abandoned_mvcc_commit(db_id);
+            }
         }
 
         connection.rollback_attached_mvcc_txs(true);
@@ -4109,7 +4120,7 @@ impl Program {
             self.step_end_write_txn(pager, connection, program_state, rollback)
         } else if matches!(program_state.commit_state, CommitState::CommittingAttached) {
             // Re-entry after IO yield from attached pager commit.
-            match self.end_attached_write_txns(connection, rollback)? {
+            match self.end_attached_write_txns(connection, rollback, None)? {
                 IOResult::Done(_) => {
                     program_state.commit_state = CommitState::Ready;
                     if pager.holds_read_lock() {
@@ -4127,11 +4138,12 @@ impl Program {
                 }
                 TransactionState::Read => {
                     connection.set_tx_state(TransactionState::None);
+
                     // Commit any attached write transactions that were opened
                     // independently of the main connection's transaction state.
                     // (e.g., UPDATE aux0.t SET ... only needs Read on main DB
                     // but holds a write lock on the attached pager.)
-                    match self.end_attached_write_txns(connection, rollback)? {
+                    match self.end_attached_write_txns(connection, rollback, None)? {
                         IOResult::Done(_) => {}
                         IOResult::IO(io) => {
                             program_state.commit_state = CommitState::CommittingAttached;
@@ -4144,7 +4156,8 @@ impl Program {
                 }
                 TransactionState::None | TransactionState::Pending { .. } => {
                     connection.set_tx_state(TransactionState::None);
-                    match self.end_attached_write_txns(connection, rollback)? {
+
+                    match self.end_attached_write_txns(connection, rollback, None)? {
                         IOResult::Done(_) => {}
                         IOResult::IO(io) => {
                             program_state.commit_state = CommitState::CommittingAttached;
@@ -4221,7 +4234,11 @@ impl Program {
 
                     // After a wait for IO, this skips the databases that it
                     // wrote before.
-                    return_if_io!(self.end_attached_write_txns(&conn, rollback));
+                    return_if_io!(self.end_attached_write_txns(
+                        &conn,
+                        rollback,
+                        Some(&mut commit.committed_wal_databases),
+                    ));
                     self.end_attached_read_txns(&conn);
                     CommitStage::Checkpoint
                 }
@@ -4244,7 +4261,7 @@ impl Program {
         let commit_state = &mut program_state.commit_state;
         if matches!(commit_state, CommitState::CommittingAttached) {
             // Resume committing attached pagers after IO yield.
-            match self.end_attached_write_txns(connection, rollback)? {
+            match self.end_attached_write_txns(connection, rollback, None)? {
                 IOResult::Done(_) => {
                     *commit_state = CommitState::Ready;
                 }
@@ -4267,7 +4284,7 @@ impl Program {
         match txn_finish_result? {
             IOResult::Done(_) => {
                 // Main pager commit done, now commit attached database pagers
-                match self.end_attached_write_txns(connection, rollback)? {
+                match self.end_attached_write_txns(connection, rollback, None)? {
                     IOResult::Done(_) => {
                         *commit_state = CommitState::Ready;
                     }
@@ -4294,7 +4311,12 @@ impl Program {
     /// because in explicit transactions, the COMMIT statement's program may differ
     /// from the statement that acquired the attached write lock.
     /// On IO yield, already-committed pagers are skipped on re-entry via holds_write_lock().
-    fn end_attached_write_txns(&self, connection: &Connection, rollback: bool) -> IOResultOr<()> {
+    fn end_attached_write_txns(
+        &self,
+        connection: &Connection,
+        rollback: bool,
+        mut committed: Option<&mut SmallVec<[usize; 2]>>,
+    ) -> IOResultOr<()> {
         connection.with_all_attached_pagers_with_index(|pagers| {
             for (db_id, attached_pager) in pagers {
                 let db_id = *db_id;
@@ -4339,6 +4361,10 @@ impl Program {
                     attached_pager.end_write_tx();
                     attached_pager.end_read_tx();
                     attached_pager.commit_wal_end();
+
+                    if let Some(committed) = committed.as_deref_mut() {
+                        committed.push(db_id);
+                    }
                 } else {
                     // Discard any local schema changes on rollback
                     connection.database_schemas().write().remove(&db_id);
