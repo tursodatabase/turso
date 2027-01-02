@@ -136,6 +136,7 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
         emit_null_rows(
             program,
             plan.table_references.joined_tables(),
+            &t_ctx.hash_table_contexts,
             &OperationMode::SELECT,
         )?;
         // A result column subquery that runs inside the loop last ran for a

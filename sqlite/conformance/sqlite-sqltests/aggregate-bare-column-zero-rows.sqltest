@@ -200,3 +200,114 @@ expect {
     1|0n
     2|0n
 }
+
+# Regression tests for issue #14676: when a hash join matches rows but no row
+# passes the WHERE / ON filter, bare columns (and rowid / IPK aliases) of the
+# build table must return NULL, not stale values left in the hash payload or
+# match registers.
+setup hash-join-bare-cols {
+    CREATE TABLE hj_a(x, k);
+    CREATE TABLE hj_t(k, y);
+    INSERT INTO hj_a VALUES (2, 1);
+    INSERT INTO hj_t VALUES (1, 5);
+}
+
+@setup hash-join-bare-cols
+test hash-join-count-zero-rows-bare-cols {
+    SELECT count(*), hj_a.x, hj_t.y FROM hj_a JOIN hj_t ON hj_a.k = hj_t.k WHERE hj_a.x + hj_t.y > 100;
+}
+expect {
+    0||
+}
+
+@setup hash-join-bare-cols
+test hash-join-max-zero-rows-bare-cols {
+    SELECT max(hj_a.x), hj_a.k, hj_t.y FROM hj_a JOIN hj_t ON hj_a.k = hj_t.k WHERE hj_a.x + hj_t.y > 100;
+}
+expect {
+    ||
+}
+
+@setup hash-join-bare-cols
+test hash-join-sum-zero-rows-bare-cols {
+    SELECT sum(hj_a.x), hj_a.x, hj_t.y FROM hj_a JOIN hj_t ON hj_a.k = hj_t.k WHERE hj_a.x + hj_t.y > 100;
+}
+expect {
+    ||
+}
+
+@setup hash-join-bare-cols
+test hash-join-reversed-order-zero-rows-bare-cols {
+    SELECT count(*), hj_a.x, hj_t.y FROM hj_t JOIN hj_a ON hj_a.k = hj_t.k WHERE hj_a.x + hj_t.y > 100;
+}
+expect {
+    0||
+}
+
+@setup hash-join-bare-cols
+test hash-join-on-clause-filter-zero-rows-bare-cols {
+    SELECT count(*), hj_a.x, hj_t.y FROM hj_a JOIN hj_t ON hj_a.k = hj_t.k AND hj_a.x + hj_t.y > 100;
+}
+expect {
+    0||
+}
+
+@setup hash-join-bare-cols
+test hash-join-zero-rows-bare-rowid {
+    SELECT count(*), hj_a.rowid, hj_t.rowid FROM hj_a JOIN hj_t ON hj_a.k = hj_t.k WHERE hj_a.x + hj_t.y > 100;
+}
+expect {
+    0||
+}
+
+@setup hash-join-bare-cols
+test hash-join-left-join-zero-rows-bare-cols {
+    SELECT count(*), hj_a.x, hj_t.y FROM hj_a LEFT JOIN hj_t ON hj_a.k = hj_t.k WHERE coalesce(hj_t.y, 0) > 100;
+}
+expect {
+    0||
+}
+
+@setup hash-join-bare-cols
+test hash-join-matching-rows-bare-cols {
+    SELECT count(*), hj_a.x, hj_t.y FROM hj_a JOIN hj_t ON hj_a.k = hj_t.k WHERE hj_a.x + hj_t.y < 100;
+}
+expect {
+    1|2|5
+}
+
+setup hash-join-ipk {
+    CREATE TABLE hj_ipk_a(id INTEGER PRIMARY KEY, x, k);
+    CREATE TABLE hj_ipk_t(k, y);
+    INSERT INTO hj_ipk_a VALUES (42, 2, 1);
+    INSERT INTO hj_ipk_t VALUES (1, 5);
+}
+
+@setup hash-join-ipk
+test hash-join-zero-rows-bare-ipk {
+    SELECT count(*), hj_ipk_a.id, hj_ipk_a.x, hj_ipk_t.y
+    FROM hj_ipk_a JOIN hj_ipk_t ON hj_ipk_a.k = hj_ipk_t.k
+    WHERE hj_ipk_a.x + hj_ipk_t.y > 100;
+}
+expect {
+    0|||
+}
+
+setup hash-join-three-tables {
+    CREATE TABLE hj_3a(x, k);
+    CREATE TABLE hj_3b(k, y, m);
+    CREATE TABLE hj_3c(m, z);
+    INSERT INTO hj_3a VALUES (2, 1);
+    INSERT INTO hj_3b VALUES (1, 5, 10);
+    INSERT INTO hj_3c VALUES (10, 7);
+}
+
+@setup hash-join-three-tables
+test hash-join-three-tables-zero-rows-bare-cols {
+    SELECT count(*), hj_3a.x, hj_3b.y, hj_3c.z
+    FROM hj_3a JOIN hj_3b ON hj_3a.k = hj_3b.k JOIN hj_3c ON hj_3b.m = hj_3c.m
+    WHERE hj_3a.x + hj_3b.y + hj_3c.z > 100;
+}
+expect {
+    0|||
+}
