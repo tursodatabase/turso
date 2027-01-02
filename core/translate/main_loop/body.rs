@@ -100,7 +100,7 @@ impl<'prog, 'ctx, 'plan> LoopBody<'prog, 'ctx, 'plan> {
         {
             return LoopEmitTarget::GroupBy;
         }
-        if !self.plan.aggregates.is_empty() {
+        if self.plan.has_one_group() {
             return LoopEmitTarget::AggStep;
         }
         if self.plan.window.is_some() {
@@ -382,7 +382,7 @@ fn emit_loop_source<'a>(
         }
         LoopEmitTarget::QueryResult => {
             turso_assert!(
-                plan.aggregates.is_empty(),
+                !plan.has_one_group(),
                 "QueryResult target should not have aggregates"
             );
             let offset_jump_to = row_continue_label

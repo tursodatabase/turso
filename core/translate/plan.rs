@@ -1390,6 +1390,17 @@ impl SelectPlan {
         self.table_references.joined_tables()
     }
 
+    /// Whether all rows are one group. Then `SELECT count(*) FROM t` returns one row, even for an
+    /// empty table. This is so for a query with an aggregate and no GROUP BY. In PostgreSQL it is
+    /// also so for HAVING alone: `SELECT 1 FROM t HAVING true` returns one row, and `HAVING false`
+    /// returns none.
+    pub(super) fn has_one_group(&self) -> bool {
+        match &self.group_by {
+            Some(group_by) => group_by.exprs.is_empty(),
+            None => !self.aggregates.is_empty(),
+        }
+    }
+
     pub(super) fn agg_args_count(&self) -> usize {
         self.aggregates.iter().map(|agg| agg.args.len()).sum()
     }

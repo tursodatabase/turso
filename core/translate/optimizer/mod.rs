@@ -1524,6 +1524,8 @@ fn choose_select_table_plan(
 
     plan.simple_aggregate = detect_simple_aggregate(plan, resolver)?;
     let distinct_on_order_by = order_by_of_distinct_on(plan);
+    let every_row_reaches_limit =
+        !plan.distinctness.is_distinct() && plan.aggregates.is_empty() && !plan.has_one_group();
     let mut table_plan = find_table_access_plan(
         schema,
         resolver,
@@ -1541,7 +1543,7 @@ fn choose_select_table_plan(
         cost_limit,
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
-        !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
+        every_row_reaches_limit,
         true,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);

@@ -691,15 +691,11 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:distinct-on"
 test aggregate-only-in-the-key {
     SELECT DISTINCT ON (sum(b)) 42 FROM t;
 }
 expect {
     42
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @setup rows

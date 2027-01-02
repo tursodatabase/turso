@@ -175,7 +175,7 @@ fn emit_query_loops<'a>(
         .group_by
         .as_ref()
         .is_some_and(|gb| !gb.exprs.is_empty());
-    let is_ungrouped_aggregation = !plan.aggregates.is_empty() && !has_group_by_exprs;
+    let is_ungrouped_aggregation = plan.has_one_group();
     if is_ungrouped_aggregation {
         let columns = columns_read_after_ungrouped_aggregation(plan)?;
         if !columns.is_empty() {
@@ -253,7 +253,7 @@ fn emit_query_loops<'a>(
                 &plan.order_by,
             )?;
         }
-    } else if !plan.aggregates.is_empty() {
+    } else if is_ungrouped_aggregation {
         // Handle aggregation without GROUP BY (or HAVING without GROUP BY)
         // Aggregate registers need to be NULLed at the start because the same registers might be reused on another invocation of a subquery,
         // and if they are not NULLed, the 2nd invocation of the same subquery will have values left over from the first invocation.
@@ -407,7 +407,7 @@ fn emit_query_loops<'a>(
             group_by_agg_phase(program, t_ctx, plan)?;
         }
         group_by_emit_row_phase(program, t_ctx, plan, &mut grouped_output_subqueries)?;
-    } else if !plan.aggregates.is_empty() {
+    } else if plan.has_one_group() {
         // Handle aggregation without GROUP BY (or HAVING without GROUP BY)
         emit_ungrouped_aggregation(program, t_ctx, plan, &mut grouped_output_subqueries)?;
     } else if plan.window.is_some() {

@@ -584,6 +584,31 @@ expect {
     |1|4|{"(4,,)"}
 }
 
+setup late_windows {
+    CREATE TABLE lw (a int PRIMARY KEY, b text);
+    INSERT INTO lw VALUES (1, 'z'), (2, 'y'), (3, 'x');
+}
+
+# An aggregate that is only in a window makes the query return one row, although ORDER BY is bound
+# before the window.
+@setup late_windows
+test aggregate-in-order-by-with-an-aggregate-only-in-a-window {
+    SELECT rank() OVER (ORDER BY sum(a)) FROM lw ORDER BY max(a);
+    SELECT 1 FROM lw ORDER BY rank() OVER (ORDER BY sum(a));
+}
+expect {
+    1
+    1
+}
+
+@setup late_windows
+test aggregate-in-order-by-with-having {
+    SELECT 1 FROM lw HAVING true ORDER BY sum(a);
+}
+expect {
+    1
+}
+
 # SQL leaves the order of the rows open here. We sort the partitions with NULL first.
 @compat-gap "syntax:window-function"
 test window-partition-with-a-null-key-without-order-by {

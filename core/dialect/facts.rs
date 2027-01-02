@@ -103,11 +103,11 @@ pub struct QueryFacts {
     /// fails with 42703, because only the first SELECT names the columns.
     pub compound_order_by_terms: CompoundOrderByTerms,
 
-    /// Whether HAVING, or an aggregate in ORDER BY or DISTINCT ON, makes a query an aggregate
-    /// query when it has no GROUP BY and no aggregate in its result columns. Example:
-    /// `SELECT 1 FROM t HAVING true` returns one row in PostgreSQL. SQLite fails: "HAVING
-    /// clause on a non-aggregate query". If true, binding does not report an aggregate in
-    /// ORDER BY or DISTINCT ON as a misuse.
+    /// Whether HAVING, or an aggregate in ORDER BY or DISTINCT ON, makes a query without GROUP BY
+    /// an aggregate query. Examples: `SELECT 1 FROM t HAVING true` and `SELECT 1 FROM t ORDER BY
+    /// sum(a)`.
+    /// - PostgreSQL: yes. Both return one row.
+    /// - SQLite: no. Both fail.
     pub having_or_sort_aggregate_makes_query_grouped: bool,
 
     /// How the values of LIMIT and OFFSET are computed and checked.

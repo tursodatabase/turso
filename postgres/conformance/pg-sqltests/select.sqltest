@@ -1511,28 +1511,51 @@ expect {
     t|1
 }
 
-@compat-gap "syntax:having"
 test having-without-group-by-or-aggregate-errors-instead-of-ignoring-having {
     SELECT 1 HAVING 1 = 0;
 }
 expect {
 }
-@sqlstate 42601
-expect @tursopg error {
-    HAVING clause on a non-aggregate query
+
+# HAVING makes all rows one group, also without an aggregate and for an empty table.
+@setup having_t
+test having-without-group-by-or-aggregate-makes-one-group {
+    SELECT 2 HAVING 1 = 1;
+    SELECT 3 FROM t HAVING true;
+    SELECT 4 FROM t WHERE false HAVING true;
+    SELECT 5 FROM t HAVING false;
+    SELECT 6 FROM t HAVING (SELECT count(*) FROM t) > 100;
+    SELECT 7 FROM t HAVING true ORDER BY 1 OFFSET 1;
+    SELECT count(*) OVER () FROM t HAVING true;
+}
+expect {
+    2
+    3
+    4
+    1
 }
 
 @setup having_t
-@compat-gap "syntax:having"
+test having-without-aggregate-in-subqueries {
+    SELECT count(*) FROM (SELECT 1 FROM t HAVING true) AS s;
+    SELECT 1 WHERE EXISTS (SELECT 1 FROM t WHERE false HAVING true);
+    SELECT 2 WHERE 1 IN (SELECT 1 FROM t WHERE false HAVING true);
+    SELECT (SELECT 3 FROM t HAVING true);
+    SELECT 4 WHERE NOT EXISTS (SELECT 1 FROM t WHERE false HAVING true);
+}
+expect {
+    1
+    1
+    2
+    3
+}
+
+@setup having_t
 test having-in-subquery-with-only-an-outer-aggregate-errors-instead-of-ignoring-having {
     SELECT (SELECT max(t1.y) FROM t AS t2 HAVING max(t1.y) > 0 LIMIT 1) FROM t AS t1;
 }
 expect {
     200
-}
-@sqlstate 42601
-expect @tursopg error {
-    HAVING clause on a non-aggregate query
 }
 
 # PostgreSQL sorts NULL as larger than every value: ASC puts NULLs last and
@@ -3348,18 +3371,41 @@ test error-distinct-order-by-aggregate-outside-the-select-list {
 @sqlstate 42P10
 expect error {}
 
-# In PostgreSQL an aggregate in ORDER BY makes the query an aggregate query.
-# tursopg does not compute an aggregate that only ORDER BY calls.
+# An aggregate in ORDER BY or DISTINCT ON makes the query an aggregate query.
 @setup distinct_rows
-@compat-gap "syntax:order-by"
 test order-by-aggregate-makes-an-aggregate-query {
     SELECT 1 FROM distinct_rows ORDER BY max(a);
 }
 expect {
     1
 }
-@sqlstate 42803
-expect @tursopg error {}
+
+@setup distinct_rows
+test order-by-or-distinct-on-aggregate-makes-one-group {
+    SELECT 2 FROM distinct_rows WHERE false ORDER BY count(*);
+    SELECT DISTINCT ON (sum(a)) 3 FROM distinct_rows;
+}
+expect {
+    2
+    3
+}
+
+# An aggregate in ORDER BY makes a subquery return one row, even if it reads no rows. So EXISTS is
+# true.
+@setup distinct_rows
+test order-by-aggregate-in-subqueries {
+    SELECT count(*) FROM (SELECT 1 FROM distinct_rows ORDER BY max(a)) AS s;
+    SELECT 1 WHERE EXISTS (SELECT 1 FROM distinct_rows WHERE false ORDER BY sum(a));
+    SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM distinct_rows WHERE false ORDER BY sum(a));
+    SELECT 3 WHERE 1 IN (SELECT 1 FROM distinct_rows WHERE false ORDER BY sum(a));
+    SELECT (SELECT 4 FROM distinct_rows ORDER BY sum(a));
+}
+expect {
+    1
+    1
+    3
+    4
+}
 
 @setup distinct_rows
 test error-distinct-in-a-subquery-order-by-column-outside-the-select-list {

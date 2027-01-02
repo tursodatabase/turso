@@ -1425,6 +1425,9 @@ impl ProgramBuilder {
 
     pub(crate) fn alloc_registers_and_init_w_null(&mut self, amount: usize) -> usize {
         let reg = self.alloc_registers(amount);
+        if amount == 0 {
+            return reg;
+        }
         self.emit_insn(Insn::Null {
             dest: reg,
             dest_end: if amount == 1 {
