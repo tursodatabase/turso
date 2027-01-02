@@ -139,7 +139,10 @@ pub(super) fn assign_insert_source(
         {
             select
         }
-        source => select_all_from(source, subquery_id(), resolver)?,
+        mut source => {
+            assign_distinct_on_constants(&mut source, target_column, typing)?;
+            select_all_from(source, subquery_id(), resolver)?
+        }
     };
     let SelectPlan {
         values,
@@ -163,6 +166,40 @@ pub(super) fn assign_insert_source(
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
     Ok(Plan::Select(select))
+}
+
+/// Converts the constants and parameters in the select list of a DISTINCT ON query to the types
+/// of their target columns. They can have no type yet, and a column of a FROM subquery needs one.
+/// Example: `INSERT INTO t (int_col) SELECT DISTINCT ON (x) '9' FROM s` stores the integer 9.
+fn assign_distinct_on_constants(
+    source: &mut Plan,
+    target_column: InsertTargetColumn<'_, '_>,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    let Plan::Select(select) = source else {
+        return Ok(());
+    };
+    if !select.bound_clauses.as_ref().is_some_and(|clauses| {
+        matches!(
+            clauses.distinctness,
+            Some(ast::SelectDistinctness::DistinctOn(_))
+        )
+    }) {
+        return Ok(());
+    }
+    for (position, column) in select.result_columns.iter_mut().enumerate() {
+        let is_constant = matches!(
+            &column.expr,
+            ast::Expr::Typed(typed)
+                if matches!(**typed, ast::Typed::Const { .. } | ast::Typed::Param { .. })
+        );
+        if is_constant {
+            let tables = Some(&select.table_references);
+            typing.assign_insert_value(&mut column.expr, target_column(position), tables)?;
+            column.value_type = Some(typing.value_type(&column.expr, tables));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `SELECT * FROM (source)`.
@@ -395,6 +432,7 @@ pub(super) fn bind_select_arms(
     result_list_use: crate::dialect::ResultListUse,
 ) -> Result<Plan> {
     let is_insert_source = result_list_use == crate::dialect::ResultListUse::InsertSource;
+    let types_each_value = is_insert_source && insert_types_each_value(with.as_ref(), resolver);
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
@@ -421,7 +459,7 @@ pub(super) fn bind_select_arms(
             outer_query_refs,
             query_destination,
             connection,
-            is_insert_source,
+            types_each_value,
         )?;
         // A VALUES list already has its column types.
         if select.values.is_empty() {
@@ -477,6 +515,12 @@ pub(super) fn bind_select_arms(
         )?
     };
     Ok(plan)
+}
+
+/// Whether an INSERT gives each value of its VALUES list the type of its column.
+/// - `with`: the WITH clause of the VALUES list.
+pub(super) fn insert_types_each_value(with: Option<&ast::With>, resolver: &Resolver) -> bool {
+    with.is_none() || !resolver.facts().writes.insert_types_values_with_ctes_first
 }
 
 /// Binds the first arm of a compound SELECT. The arm can hold the nested FROM
@@ -661,7 +705,7 @@ fn bind_select_arm(
     outer_query_refs: &[OuterQueryReference],
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    insert_types_each_value: bool,
 ) -> Result<Box<SelectPlan>> {
     match select {
         ast::OneSelect::Select {
@@ -707,7 +751,7 @@ fn bind_select_arm(
             resolver,
             binder,
             connection,
-            is_insert_source,
+            insert_types_each_value,
         ),
     }
 }
@@ -1167,6 +1211,20 @@ fn bind_select_clauses(
                     resolver,
                     binder,
                     connection,
+                )?;
+            }
+        }
+
+        // DISTINCT compares the columns, so PostgreSQL makes a column without a type text here,
+        // before it binds LIMIT. So `INSERT INTO t (int_col) SELECT DISTINCT '9'` is an error.
+        if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
+            && !columns_never_evaluated
+        {
+            for column in &mut plan.result_columns {
+                resolver.typing.finish(
+                    &mut column.expr,
+                    crate::dialect::ExprClauseKind::SortOrGroup,
+                    Some(&plan.table_references),
                 )?;
             }
         }
@@ -1983,7 +2041,7 @@ fn bind_values(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    insert_types_each_value: bool,
 ) -> Result<Box<SelectPlan>> {
     if !order_by.is_empty() {
         crate::bail_parse_error!("ORDER BY clause is not allowed with VALUES clause");
@@ -2024,7 +2082,7 @@ fn bind_values(
 
     // A column's values get one common type. An INSERT converts each value to its target
     // column instead.
-    if !is_insert_source {
+    if !insert_types_each_value {
         resolver.typing.unify_values_columns(
             &mut values,
             &mut result_columns,

@@ -2530,7 +2530,7 @@ fn bind_insert_values(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            if !source_is_already_typed(select, resolver) {
+            if is_values_list_of_insert(select, resolver) {
                 // DEFAULT is a value only in a VALUES list that is the source
                 // itself. In a compound SELECT it stays, and binding refuses it.
                 if let OneSelect::Values(values_expr) = &mut select.body.select {
@@ -2644,40 +2644,27 @@ fn bind_insert_source(
     match body {
         InsertBody::DefaultValues => Ok(InsertSource::SingleRow),
         InsertBody::Select(_, _) if !multiple => Ok(InsertSource::SingleRow),
-        InsertBody::Select(select, _) => {
-            let is_insert_source = !source_is_already_typed(&select, resolver);
-            Ok(InsertSource::Query(Box::new(bind_query(
-                select,
-                resolver,
-                binder,
-                QueryDestination::Unset,
-                connection,
-                scope,
-                is_insert_source,
-            )?)))
-        }
+        InsertBody::Select(select, _) => Ok(InsertSource::Query(Box::new(bind_query(
+            select,
+            resolver,
+            binder,
+            QueryDestination::Unset,
+            connection,
+            scope,
+            true,
+        )?))),
     }
 }
 
-/// Returns true if the values already have a type before the INSERT converts them. Examples in
-/// PostgreSQL:
+/// Whether the source is the VALUES list of the INSERT itself. Only there can a value be DEFAULT.
 ///
-/// INSERT INTO t (int_col) SELECT '9';                  -- false: '9' becomes the integer 9
-/// INSERT INTO t (int_col) SELECT '9' UNION SELECT '8'; -- true: '9' is already text, an error
-///
-/// It is true for UNION, INTERSECT, EXCEPT and DISTINCT, and in PostgreSQL for WITH .. VALUES.
-/// SQLite has no such error: it stores 9 in both cases.
-fn source_is_already_typed(source: &ast::Select, resolver: &Resolver) -> bool {
-    !source.body.compounds.is_empty()
-        || match &source.body.select {
-            OneSelect::Select { distinctness, .. } => matches!(
-                distinctness,
-                Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::DistinctOn(_))
-            ),
-            OneSelect::Values(_) => {
-                resolver.facts().writes.insert_types_values_with_ctes_first && source.with.is_some()
-            }
-        }
+/// INSERT INTO t VALUES (DEFAULT);                          -- true
+/// INSERT INTO t VALUES (1) UNION VALUES (2);               -- false
+/// INSERT INTO t WITH c AS (SELECT 1) VALUES (1);           -- false in PostgreSQL, true in SQLite
+fn is_values_list_of_insert(source: &ast::Select, resolver: &Resolver) -> bool {
+    source.body.compounds.is_empty()
+        && matches!(source.body.select, OneSelect::Values(_))
+        && super::select::insert_types_each_value(source.with.as_ref(), resolver)
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values
