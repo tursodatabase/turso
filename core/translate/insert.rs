@@ -2377,16 +2377,13 @@ fn require_target_reads(
 struct BoundInsertValues {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    /// The subqueries that `values` reads. They come from the bodies of SQL functions that
-    /// binding put in place of a call: a row with a subquery in its text is a query instead.
+    /// The subqueries that `values` reads.
     value_subqueries: Vec<NonFromClauseSubquery>,
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     inserting_multiple_rows: bool,
 }
 
-/// Check if an expression contains a subquery, as [`Expr::is_subquery`] defines it.
-/// This is used to detect when single-row VALUES should be routed through the
-/// multi-row path which has proper subquery handling.
+/// Whether `expr` or one of its children is a subquery that is not bound yet.
 pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     let mut found_subquery = false;
     let _ = walk_expr(expr, &mut |e| {
@@ -2539,58 +2536,48 @@ fn bind_insert_values(
                     }
                 }
                 match &mut select.body.select {
-                    // TODO see how to avoid clone
-                    OneSelect::Values(values_expr) if values_expr.len() <= 1 => {
-                        if values_expr.is_empty() {
+                    // With ORDER BY or LIMIT, the VALUES list is bound as a query, which refuses
+                    // them.
+                    OneSelect::Values(rows)
+                        if rows.len() <= 1
+                            && select.order_by.is_empty()
+                            && select.limit.is_none() =>
+                    {
+                        let Some(mut row) = rows.pop() else {
                             crate::bail_parse_error!("no values to insert");
+                        };
+                        // The row can read no table. So a name in double quotes is a string when
+                        // DQS is on, and any other name is an error. SQLite ignores the WITH clause
+                        // here.
+                        let mut no_tables = TableReferences::new(vec![], vec![]);
+                        let value_scope = BindScope {
+                            completion: crate::translate::expr::FinishMode::ByCaller,
+                            clause: SubqueryOrigin::ExprWithoutFromClause,
+                            query: Some(&value_query),
+                            ..*scope
+                        };
+                        // PostgreSQL finds the types of all values in the row before it converts
+                        // one. Example: `VALUES ($1, $1)` into an integer and a text column is an
+                        // error.
+                        for expr in row.iter_mut() {
+                            bind_names_and_subqueries(
+                                expr,
+                                Some(&mut no_tables),
+                                &value_scope,
+                                resolver,
+                                binder,
+                                connection,
+                            )?;
                         }
-                        // Check if any VALUES expression contains a subquery.
-                        // If so, route through multi-row path which handles subqueries.
-                        let has_subquery = values_expr
-                            .iter()
-                            .any(|row| row.iter().any(|expr| expr_contains_subquery(expr)));
-                        if has_subquery {
-                            inserting_multiple_rows = true;
-                        } else {
-                            // No tables are in scope, so a double-quoted name is a
-                            // string when DQS is on and any other name is an error.
-                            let mut no_tables = TableReferences::new(vec![], vec![]);
-                            let value_scope = BindScope {
-                                completion: crate::translate::expr::FinishMode::ByCaller,
-                                clause: SubqueryOrigin::ExprWithoutFromClause,
-                                query: Some(&value_query),
-                                ..*scope
-                            };
-                            // FIXME(pg-insert-row): PostgreSQL types the whole row before it
-                            // casts, so `VALUES ($1, $1)` into int and text columns fails with
-                            // 42P08. Bind the whole row first, then cast.
-                            for row in values_expr.iter_mut() {
-                                for (position, expr) in row.iter_mut().enumerate() {
-                                    bind_names_and_subqueries(
-                                        expr,
-                                        Some(&mut no_tables),
-                                        &value_scope,
-                                        resolver,
-                                        binder,
-                                        connection,
-                                    )?;
-                                    // Convert each value to its target column's type.
-                                    resolver.typing.assign_insert_value(
-                                        expr,
-                                        || {
-                                            insert_target_column(
-                                                table,
-                                                columns,
-                                                position,
-                                                &*resolver.catalog.dialect,
-                                            )
-                                        },
-                                        Some(&no_tables),
-                                    )?;
-                                }
-                            }
-                            values = values_expr.pop().unwrap_or_else(Vec::new);
+                        for (position, expr) in row.iter_mut().enumerate() {
+                            let dialect = &*resolver.catalog.dialect;
+                            resolver.typing.assign_insert_value(
+                                expr,
+                                || insert_target_column(table, columns, position, dialect),
+                                Some(&no_tables),
+                            )?;
                         }
+                        values = row;
                     }
                     _ => inserting_multiple_rows = true,
                 }
@@ -2631,8 +2618,8 @@ enum InsertSource {
     Query(Box<BoundQuery>),
 }
 
-/// A single row without subqueries in its text was bound by bind_insert_values. The other
-/// sources use a coroutine whose registers are assigned during compilation.
+/// Binds the source of an INSERT. [bind_insert_values] already bound a source with one row. The
+/// other sources use a coroutine whose registers are assigned during compilation.
 fn bind_insert_source(
     body: InsertBody,
     multiple: bool,
