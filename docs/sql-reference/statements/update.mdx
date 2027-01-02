@@ -99,6 +99,8 @@ When the target table also appears in the `FROM` clause, it refers to a second i
 
 As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
 
+In the PostgreSQL frontend, an `UPDATE ... FROM` cannot set a foreign key column if it also changes the key that the column refers to, and the foreign key has an action such as `ON UPDATE CASCADE`. Example, where `up` refers to `t (id)`: `UPDATE t SET id = id + 10, up = up FROM u` fails with SQLSTATE `0A000` (feature not supported). PostgreSQL runs it.
+
 ### WHERE Clause
 
 The `WHERE` clause restricts which rows are updated. Only rows where the expression evaluates to true are modified. If the `WHERE` clause is omitted, every row in the table is updated.

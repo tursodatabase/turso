@@ -295,6 +295,28 @@ impl TablesBeforeStatement {
         Ok(())
     }
 
+    /// Refuses UPDATE ... FROM if it sets one of `columns` that a foreign key action
+    /// of the same statement changes. All its values are computed before the first
+    /// write, so a value that is an old key would undo the action of an earlier row.
+    /// Example, where `up` refers to `t (id)` with ON UPDATE CASCADE:
+    /// `UPDATE t SET id = id + 10, up = up FROM s`.
+    ///
+    /// FIXME(pg-ri-triggers): a queue of the actions, which runs after the last
+    /// write of the statement, replaces this.
+    pub(super) fn refuse_keys_set_from_join(
+        &self,
+        mut columns: impl Iterator<Item = usize>,
+    ) -> Result<()> {
+        if columns.any(|column| self.updated_by_actions.get(column)) {
+            return Err(LimboError::NotSupported(
+                "UPDATE ... FROM that sets a foreign key column and also changes the key that \
+                 the column refers to is not supported"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the bound `subquery` runs again after the first write and must
     /// still read the old rows. A subquery that reads no column of the written
     /// row runs once, before the first write.

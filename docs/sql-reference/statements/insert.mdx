@@ -223,6 +223,8 @@ RETURNING id, name, salary * 12 AS annual_salary;
 -- Returns: 6|Frank|936000
 ```
 
+In the PostgreSQL frontend, a subquery in `RETURNING` sees every table as it was before the statement, as in PostgreSQL: `INSERT INTO t VALUES (1), (2) RETURNING (SELECT count(*) FROM t)` does not count the new rows.
+
 ### RETURNING with Multiple Rows
 
 ```sql

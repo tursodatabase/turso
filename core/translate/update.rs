@@ -445,14 +445,16 @@ fn prepare_update_plan(
         };
         TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
     };
-    // A SELECT computes the SET values before the first write.
+    // A SELECT computes the SET values before the first write. UPDATE ... FROM always does
+    // this, because the row that it writes cannot read the FROM tables.
     let mut selects_set_values = is_update_from;
-    // FIXME(pg-ri-triggers): UPDATE ... FROM computes all values first, because the row
-    // that it writes cannot read the FROM tables. So `SET up = up` undoes a CASCADE that
-    // an earlier row of the statement made.
     let mut set_at_the_write = ColumnMask::default();
     let mut queries_at_the_write = vec![];
     if let Some(before_statement) = &before_statement {
+        if is_update_from {
+            before_statement
+                .refuse_keys_set_from_join(assignments.iter().map(|set| set.column_index))?;
+        }
         let reads_changed_columns = before_statement.sets_columns_from_changed_columns(
             assignments
                 .iter()

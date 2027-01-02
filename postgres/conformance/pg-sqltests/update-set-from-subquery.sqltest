@@ -584,6 +584,72 @@ expect {
 }
 
 @compat-gap "syntax:scalar-subquery"
+test update-from-sets-a-foreign-key-to-itself-and-moves-its-key {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE);
+    CREATE TABLE s (k int);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    INSERT INTO s VALUES (10);
+    UPDATE t SET id = id + k, up = up FROM s;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|
+    12|11
+}
+@sqlstate 0A000
+expect @tursopg error {
+    UPDATE \.\.\. FROM that sets a foreign key column and also changes the key that the column refers to is not supported
+}
+
+# Row 3 takes the key 1 that row 1 gives up, so the old key in row 2 breaks no foreign key.
+@compat-gap "syntax:scalar-subquery"
+test update-from-sets-a-foreign-key-to-itself-when-a-later-row-takes-the-old-key {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE);
+    CREATE TABLE s (k int);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, NULL);
+    INSERT INTO s VALUES (10);
+    UPDATE t SET id = CASE id WHEN 1 THEN k WHEN 3 THEN 1 ELSE id END, up = up FROM s;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|10
+    10|
+}
+@sqlstate 0A000
+expect @tursopg error {
+    UPDATE \.\.\. FROM that sets a foreign key column and also changes the key that the column refers to is not supported
+}
+
+# No row changes `id`, so no cascade runs.
+test update-from-sets-a-foreign-key-and-not-its-key {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE);
+    CREATE TABLE s (k int);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    INSERT INTO s VALUES (2);
+    UPDATE t SET up = k FROM s;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|2
+    2|2
+}
+
+# The cascade changes `up`, which the statement does not set.
+test update-from-moves-the-key-of-a-foreign-key-that-it-only-reads {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    CREATE TABLE s (k int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    INSERT INTO s VALUES (10);
+    UPDATE t SET id = id + k, a = up FROM s;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|1
+    12|11|1
+}
+
+@compat-gap "syntax:scalar-subquery"
 test on-conflict-set-a-column-to-a-foreign-key-that-the-cascade-changes {
     CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
     INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
