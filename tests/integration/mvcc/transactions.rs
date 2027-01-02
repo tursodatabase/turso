@@ -1012,7 +1012,7 @@ fn test_short_version_chain_has_no_unused_capacity() {
     }
 }
 
-/// `drop_unused_row_versions_unlink_empty_at` removes emptied SkipMap entries.
+/// `drop_unused_row_versions_unlink_empty` removes emptied SkipMap entries.
 #[test]
 fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
     let db = MvccTestDb::new();
@@ -1031,9 +1031,7 @@ fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
 
     // The slot-removing GC variant collects the garbage AND drops the slot.
     // No concurrent writers exist in this test, satisfying the caller contract.
-    let dropped = db
-        .mvcc_store
-        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
+    let dropped = db.mvcc_store.drop_unused_row_versions_unlink_empty();
     assert_eq!(dropped, 1);
     assert!(
         db.mvcc_store.rows.get(&row_id).is_none(),

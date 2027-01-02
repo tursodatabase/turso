@@ -16,8 +16,9 @@ GC is driven by:
 - **materialized_at**: WAL position stamped on a version only after the pager
   write for that key finished and the pager transaction committed. `ORIGIN`
   means "not stamped yet."
-- **min_reader_mark**: lowest reader mark among MVCC txs, pager-pinned WAL
-  readers not yet in `txs`, and `backfill_floor`.
+- **min_reader_mark**: lowest reader mark among MVCC txs and `backfill_floor`.
+  A reader pinned in the WAL but not yet in `txs` is never below
+  `backfill_floor`, because backfill never passes the read mark of a busy reader.
 
 All chain rules live in `gc_version_chain`, shared by checkpoint write-set GC,
 incremental GC, and Finalize sweeps.
@@ -57,9 +58,6 @@ read the chain registered in `txs` before taking the chain read lock, so the
 recheck sees it. A reader that begins later reads the chain only after GC
 releases the lock. The recheck does not take the clock (see Lock order).
 
-Truncate Finalize still reclaims last currents: the blocking write lock waits
-out open MVCC txs, so LWM is `MAX` for that pass.
-
 ## Materialization stamps
 
 Stamps are **not** applied when a row is handed to the pager. They run in
@@ -80,8 +78,7 @@ clock while holding a chain lock. Passive publish takes the clock then
 1. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
 2. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
    checkpoint wrote.
-3. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
-   `WalPos::STAGED`; Passive passes `gc_floor_reader_mark()`.
+3. **Finalize**: `drop_unused_row_versions_unlink_empty`.
 
 ## Dual cursor / write buffer
 
@@ -115,6 +112,6 @@ db-file reader might still need the SkipMap copy.
 
 | File | Contents |
 |------|----------|
-| `core/mvcc/database/mod.rs` | `sample_gc_lwm`, `gc_chain_now`, `gc_version_chain`, `stamp_chain_materialized`, incremental + Finalize sweeps |
-| `core/mvcc/database/checkpoint.rs` | `written_*`, stamp sites, `gc_checkpointed_*`, `gc_floor_reader_mark` |
+| `core/mvcc/database/mod.rs` | `sample_gc_lwm`, `gc_chain_now`, `gc_version_chain`, `stamp_chain_materialized`, `gc_reader_floor`, incremental + Finalize sweeps |
+| `core/mvcc/database/checkpoint.rs` | `written_*`, stamp sites, `gc_checkpointed_*` |
 | `core/mvcc/database/tests.rs` | Rule 2/3 unit tests, Passive transfer / unique-miss regressions |
