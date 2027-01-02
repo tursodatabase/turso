@@ -444,8 +444,6 @@ for these assignments:
 - A value that reads a stored generated column of `NEW`. PostgreSQL gives
   `NULL` for it, because it computes the column after the `BEFORE`
   triggers.
-- An assignment to an integer primary key. In tursopg, such a key is the
-  rowid of the table, and a trigger cannot set it.
 - A value with a set-returning function, such as `generate_series(1, 3)`.
   PostgreSQL gives `NULL` when the function returns no row, and fails with
   `21000` when it returns more than one row.
@@ -578,11 +576,7 @@ trigger. A row that the statement skips is not changed and not counted,
 and the later triggers of the row do not run. An `UPDATE` that writes the
 old row counts it, and the later triggers read the old row in `NEW`.
 
-On a table with an integer primary key, a statement that fires a `BEFORE
-UPDATE` trigger whose function returns `OLD` fails with `0A000` when it is
-prepared. In tursopg, such a key is the rowid of the table, and a trigger
-cannot set it, so the row cannot keep its old key. `TRUNCATE` fires no
-trigger, as in PostgreSQL.
+`TRUNCATE` fires no trigger, as in PostgreSQL.
 
 A foreign key action, such as `ON DELETE CASCADE` or `ON UPDATE CASCADE`,
 fires the triggers of the child table. When such a trigger skips the child

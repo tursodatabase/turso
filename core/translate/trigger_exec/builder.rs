@@ -241,12 +241,13 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// Appends an assignment of `value` to the column `column` of the NEW row:
     /// the row that the firing statement writes. The value is converted to the
     /// type of the column, and a later read of the column, in this body or
-    /// after it, reads the new value. Fails if the trigger has no NEW row that
-    /// it can change (an AFTER trigger, or a DELETE trigger), if the table has
-    /// no column `column`, if the column is the rowid, or if the value has a
-    /// set-returning call. An assignment to a generated column has no effect
-    /// on the row, because the firing statement computes the column after its
-    /// BEFORE triggers.
+    /// after it, reads the new value. An assignment to the rowid alias column
+    /// sets the key of the row. Fails if the trigger has no NEW row that it can
+    /// change (an AFTER trigger, or a DELETE trigger), if the table has no
+    /// column `column`, if the column is the rowid alias and the dialect makes
+    /// keys, or if the value has a set-returning call. An assignment to a
+    /// generated column has no effect on the row, because the firing statement
+    /// computes the column after its BEFORE triggers.
     ///
     /// This function is not inlined, so that its values are not in the frame
     /// of its caller, through which the compilation of nested triggers
@@ -271,10 +272,20 @@ impl<'a> TriggerBodyBuilder<'a> {
             );
         }
         let (index, table_column) = assigned_column(self.table, column)?;
-        if table_column.is_rowid_alias() {
+        let is_key = table_column.is_rowid_alias();
+        // A statement of a dialect that makes keys shows NEW's rowid to its
+        // BEFORE INSERT triggers in a copy (see
+        // emit_new_rowid_for_before_triggers), and checks a new key of an
+        // UPDATE before its BEFORE triggers (see emit_update_column_values).
+        if is_key && self.resolver.facts().writes.generates_integer_primary_keys {
             bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
         }
-        let parameter = self.inputs.param(TriggerRow::New, Some(index));
+        // A read of the rowid alias column reads the rowid parameter (see
+        // rewrite_row_reference), so the assignment writes that parameter: the
+        // key that the statement reads after its BEFORE triggers.
+        let parameter = self
+            .inputs
+            .param(TriggerRow::New, (!is_key).then_some(index));
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
         let select = ast::Select {
             with: None,

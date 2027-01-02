@@ -1309,14 +1309,20 @@ pub(super) fn compile_insert(
     Ok(())
 }
 
-/// The register that holds the rowid of NEW for the BEFORE INSERT triggers. The statement makes
-/// the rowid after the triggers, so until then SQLite shows -1, or the rowid that the statement
-/// gives, as an integer.
+/// The register that holds the rowid of NEW for the BEFORE INSERT triggers. When the statement
+/// can make the rowid, it makes it after the triggers, so until then SQLite shows -1, or the
+/// rowid that the statement gives, as an integer. When the statement cannot make the rowid, it
+/// has the key before the triggers, and NEW's rowid is the key register itself, as NEW's other
+/// columns are the registers of the row: a key that is NULL reads as NULL, and fails its NOT
+/// NULL check after the triggers, as in PostgreSQL.
 fn emit_new_rowid_for_before_triggers(
     program: &mut ProgramBuilder,
     insertion: &Insertion,
     has_user_provided_rowid: bool,
 ) -> usize {
+    if !insertion.generate_rowid_on_null {
+        return insertion.key_register();
+    }
     let new_key_reg = program.alloc_register();
     if has_user_provided_rowid {
         program.emit_insn(Insn::Copy {
@@ -3306,7 +3312,26 @@ fn translate_rows_base<'short, 'long: 'short>(
     resolver: &Resolver,
     assigned_columns: &ColumnMask,
 ) -> Result<()> {
-    translate_key(program, insertion, &mut translate_value_fn, resolver)?;
+    let default_load = |index| {
+        if assigned_columns.get(index) {
+            DefaultLoad::ForEachRow
+        } else {
+            DefaultLoad::IntoColumnRegister
+        }
+    };
+    // A BEFORE trigger that assigns to the rowid alias column writes the key register.
+    let key_default_load = insertion
+        .col_mappings
+        .iter()
+        .position(|col| col.column.is_rowid_alias())
+        .map_or(DefaultLoad::IntoColumnRegister, default_load);
+    translate_key(
+        program,
+        insertion,
+        &mut translate_value_fn,
+        resolver,
+        key_default_load,
+    )?;
     // col_mappings has one entry for each column of the table, in the order of the table.
     for (index, col) in insertion.col_mappings.iter().enumerate() {
         if col.column.is_rowid_alias() {
@@ -3315,11 +3340,6 @@ fn translate_rows_base<'short, 'long: 'short>(
             program.emit_insn(Insn::SoftNull { reg: col.register });
             continue;
         }
-        let default_load = if assigned_columns.get(index) {
-            DefaultLoad::ForEachRow
-        } else {
-            DefaultLoad::IntoColumnRegister
-        };
         translate_column(
             program,
             col.column,
@@ -3328,19 +3348,21 @@ fn translate_rows_base<'short, 'long: 'short>(
             col.type_default,
             &mut translate_value_fn,
             resolver,
-            default_load,
+            default_load(index),
         )?;
     }
 
     Ok(())
 }
 
-/// Translate the [InsertionKey].
+/// Translate the [InsertionKey]. `default_load` says how a constant DEFAULT of the rowid alias
+/// column gets into the key register.
 fn translate_key(
     program: &mut ProgramBuilder,
     insertion: &Insertion,
     mut translate_value_fn: impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
+    default_load: DefaultLoad,
 ) -> Result<()> {
     match &insertion.key {
         InsertionKey::RowidAlias(rowid_alias_column) => translate_column(
@@ -3351,7 +3373,7 @@ fn translate_key(
             rowid_alias_column.type_default,
             &mut translate_value_fn,
             resolver,
-            DefaultLoad::IntoColumnRegister,
+            default_load,
         ),
         InsertionKey::LiteralRowid {
             value_index,

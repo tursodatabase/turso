@@ -96,10 +96,7 @@ expect {
     x|1|2
 }
 
-# An integer primary key is the rowid of a table in tursopg, and a trigger
-# cannot set the rowid. So tursopg refuses RETURN OLD in a BEFORE UPDATE
-# trigger on such a table, because the row cannot keep its old key.
-@compat-gap "syntax:plpgsql-return"
+# The row keeps its old key, also when the UPDATE sets the key.
 test before-update-trigger-returns-old-on-integer-primary-key {
     CREATE TABLE t (id int PRIMARY KEY, v text);
     INSERT INTO t VALUES (1, 'x');
@@ -111,9 +108,52 @@ test before-update-trigger-returns-old-on-integer-primary-key {
 expect {
     1|x
 }
-@sqlstate 0A000
-expect @tursopg error {
-    RETURN OLD in BEFORE UPDATE trigger "t_keep_old" on a table with an integer primary key is not supported
+
+test before-update-trigger-returns-old-keeps-integer-key {
+    CREATE TABLE t (id int PRIMARY KEY, v text UNIQUE);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET id = id + 10, v = v || '!' RETURNING id, v;
+    SELECT id, v FROM t ORDER BY id;
+    SELECT id FROM t WHERE v = 'y';
+}
+expect {
+    1|x
+    2|y
+    1|x
+    2|y
+    2
+}
+
+# The UPDATE does not change the key, so the foreign key does not cascade.
+test before-update-trigger-returns-old-keeps-referenced-key {
+    CREATE TABLE p (id int PRIMARY KEY, v text);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 'x');
+    INSERT INTO c VALUES (1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER p_keep_old BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE p SET id = 2, v = 'y';
+    SELECT id, v FROM p;
+    SELECT pid FROM c;
+}
+expect {
+    1|x
+    1
+}
+
+test upsert-trigger-returns-old-keeps-integer-key {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    INSERT INTO t VALUES (1, 'x');
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    INSERT INTO t VALUES (1, 'y') ON CONFLICT (id) DO UPDATE SET id = 5, v = excluded.v RETURNING id, v;
+    SELECT id, v FROM t;
+}
+expect {
+    1|x
+    1|x
 }
 
 test before-delete-trigger-returns-old {
