@@ -2260,8 +2260,9 @@ fn bind_typed_call(
     for argument in arguments {
         bind_and_type(binding, argument, &arguments_scope, resolver, typing)?;
     }
-    // The keys of WITHIN GROUP are arguments, so they need types before the typer picks the
-    // function. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+    // The keys of WITHIN GROUP are arguments too, so the typer needs them to pick the function.
+    // Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804, because `'a'` has no type
+    // yet.
     if within_group {
         for key in order_by {
             bind_and_type(binding, key, &parts_scope, resolver, typing)?;
@@ -2810,8 +2811,9 @@ fn add_window_call(
     let volatile = expr_is_volatile(&expr, resolver)?;
     let windows = &mut query.windows.borrow_mut().0;
     // If a window has the same call two times, it runs once, as in PostgreSQL. But PostgreSQL runs
-    // a volatile call two times, unless one of them is an ORDER BY key of the query. We cannot do
-    // that, because we find the value of a call by comparing expressions.
+    // a volatile call two times, unless one of them is an ORDER BY key of the query. We find the
+    // value of a call by comparing expressions, so we cannot do that, and the statement is an
+    // error.
     let is_listed = windows
         .iter()
         .flat_map(|window| &window.functions)

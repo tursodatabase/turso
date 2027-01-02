@@ -5222,7 +5222,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         ],
         None,
     );
-    // DISTINCT compares `a`, so `a` is finished as a key before LIMIT is bound.
+    // DISTINCT compares `a`, so the typer finishes `a` as a key, and then as a result column.
     check(
         "SELECT DISTINCT a FROM t",
         &[
@@ -6216,7 +6216,7 @@ fn typer_chooses_aggregates() {
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
-    // Core binds the window last, so the steps of WHERE come before the ORDER BY of the window.
+    // Core binds the window last, so the typer gets WHERE before the ORDER BY of the window.
     check(
         "SELECT rank() OVER (ORDER BY a) FROM t WHERE a = 1",
         &[
@@ -6234,7 +6234,8 @@ fn typer_chooses_window_calls() {
         ],
         None,
     );
-    // Core asks for the code of a window function when it binds the call.
+    // The dialect has no implementation of this window function. The call fails before core binds
+    // its ORDER BY.
     check(
         "SELECT nocode_window() OVER (ORDER BY a) FROM t",
         &["call nocode_window() over"],

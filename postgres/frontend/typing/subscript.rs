@@ -49,8 +49,9 @@ impl ParseState<'_> {
     }
 
     /// Checks the last of `operands`, as `transformContainerSubscripts` does. The first operand is
-    /// the container, which must be an array. The others are subscripts, which are cast to int4.
-    /// Example: `(ARRAY[10, 20, 30])[1.6]` rounds to 2 and returns 20.
+    /// the container: an array, or a type with subscripts such as `point`. The others are
+    /// subscripts, which are cast to int4. Example: `(ARRAY[10, 20, 30])[1.6]` rounds to 2 and
+    /// returns 20.
     pub(super) fn coerce_subscript_operand(&mut self, operands: &mut [Expr]) -> Result<()> {
         let [_container, .., subscript] = operands else {
             return self.subscripted_container(&operands[0]).map(|_| ());

@@ -162,7 +162,8 @@ impl ParseState<'_> {
             if self.expr_type(test)? == UNKNOWNOID {
                 *test = self.coerce_to_common_type(std::mem::take(test), TEXTOID, "CASE")?;
             }
-            // Each WHEN compares a [Typed::CaseTest] placeholder, which needs the collation.
+            // Each WHEN becomes `placeholder = value`. The placeholder ([Typed::CaseTest]) copies
+            // the collation of the test value, so set that collation now.
             return self.assign_expr_collations(test);
         };
         // The operands are WHEN, THEN, WHEN, THEN, .., ELSE.

@@ -872,8 +872,8 @@ impl StatementTypingState {
         tables: &TableReferences,
         mut keep_evaluated_parts: impl FnMut(&mut Expr) -> Result<()>,
     ) -> Result<()> {
-        // A column without a type is text here, as in any other result list. This also gives a
-        // parameter in the column its type.
+        // A column without a type is text here, as in a plain SELECT. So in `EXISTS (SELECT $1)`,
+        // `$1` is text.
         self.typer.borrow_mut().finish_result_list(
             &mut columns.iter_mut().map(|c| &mut c.expr).collect::<Vec<_>>(),
             ResultListUse::Query,

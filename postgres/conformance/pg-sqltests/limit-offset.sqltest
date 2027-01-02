@@ -277,8 +277,8 @@ expect error {
     LIMIT must not be negative
 }
 
-# PostgreSQL binds OFFSET before LIMIT. So OFFSET gives the first error, and the type of a
-# parameter.
+# PostgreSQL binds OFFSET before LIMIT. So an error in OFFSET comes first, and OFFSET has the first
+# use of a parameter.
 test offset-is-read-before-limit {
     SELECT 1 LIMIT nope1 OFFSET nope2;
 }

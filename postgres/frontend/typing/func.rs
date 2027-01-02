@@ -686,7 +686,6 @@ impl ParseState<'_> {
             self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
         }
         if matches!(distinctness, Some(Distinctness::Distinct)) {
-            // With DISTINCT, each sort key must be an argument.
             if order_by.iter().any(|sorted| !args.contains(&sorted.expr)) {
                 return Err(Report::new(
                     errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
@@ -697,8 +696,8 @@ impl ParseState<'_> {
             for arg in args.iter_mut() {
                 self.add_distinct_aggregate_argument(arg)?;
             }
-            // DISTINCT sorts the input by the argument, with NULL last: `array_agg(DISTINCT x)`
-            // returns `{1,3,NULL}`. Add that ORDER BY for core.
+            // DISTINCT sorts the input, with NULL last: for 3, NULL, 1 and 3, `array_agg(DISTINCT
+            // x)` returns `{1,3,NULL}`. Add that ORDER BY for core.
             if let ([arg], true) = (args.as_slice(), order_by.is_empty()) {
                 order_by.push(SortedColumn {
                     expr: arg.clone(),

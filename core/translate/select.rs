@@ -1165,7 +1165,8 @@ fn bind_select_clauses(
         }
 
         // DISTINCT compares the columns, so PostgreSQL makes a column without a type text here,
-        // before it binds LIMIT. Example: `SELECT DISTINCT $1 LIMIT length(concat($1, 'x'))`.
+        // before it binds LIMIT. So `$1` is text in `SELECT DISTINCT $1 LIMIT length(concat($1,
+        // 'x'))`.
         if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
             && !columns_never_evaluated
         {

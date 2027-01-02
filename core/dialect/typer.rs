@@ -275,12 +275,11 @@ pub trait StatementTyper {
     ) -> Result<()>;
 
     /// Picks the function of a call from the types of its arguments, and casts the arguments.
-    /// Example: `round(2.5)` is `round(numeric)`, not `round(float8)`.
-    /// Core calls this early, because only the function tells whether the call is an aggregate.
-    /// The ORDER BY of an aggregate has no types yet: a cast of an argument can give a type to a
-    /// parameter in ORDER BY.
-    /// Fails for a window call in an argument of a window call, as in `rank(rank() OVER ()) OVER ()`.
-    /// Core does not check this.
+    /// Example: `round(2.5)` is `round(numeric)`, not `round(float8)`. Core calls this early,
+    /// because only the function tells whether the call is an aggregate. The ORDER BY of an
+    /// aggregate is typed after this. Example: in `string_agg($1, ',' ORDER BY $1)`, the first `$1`
+    /// becomes text, so the second one is text too. Fails for a window call in an argument of a
+    /// window call, as in `rank(rank() OVER ()) OVER ()`. Core does not check this.
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
