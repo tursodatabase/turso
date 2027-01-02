@@ -699,11 +699,12 @@ fn translate_statement(
     }
 
     if is_write {
-        if registers_its_writes {
-            // DML translators register their actual write database. Keep a
-            // main read transaction to coordinate connection-level autocommit,
-            // without upgrading an unrelated main snapshot for attached-only
-            // writes.
+        if registers_its_writes || program.has_write_database() {
+            // DML translators, and the DDL translators that register a
+            // database, register their actual write database. Keep a main
+            // read transaction to coordinate connection-level autocommit,
+            // without upgrading an unrelated main snapshot for writes to temp
+            // or attached databases.
             //
             // `translate_dialect_catalog` registers a write only for a statement
             // that changes the catalog. The read transaction compares the schema
