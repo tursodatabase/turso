@@ -105,6 +105,8 @@ pub enum Refusal<'a> {
         columns: usize,
         values: usize,
     },
+    /// DEFAULT is not a value of the VALUES list of an INSERT. Example: `SELECT DEFAULT`.
+    MisplacedDefault,
     /// An INSERT gives the generated column `column` a value other than DEFAULT.
     InsertIntoGeneratedColumn { column: &'a str },
     /// An UPDATE or an ON CONFLICT DO UPDATE sets the generated column `column`, to a value
@@ -204,6 +206,7 @@ impl Refusal<'_> {
             | Self::SetValueCount { .. }
             | Self::ReservedObjectName { .. }
             | Self::InsertValueCount { .. }
+            | Self::MisplacedDefault
             | Self::InsertIntoGeneratedColumn { .. }
             | Self::UpdateOfGeneratedColumn { .. }
             | Self::DuplicateWindow { .. }
@@ -325,6 +328,7 @@ impl Refusal<'_> {
                 "table {} has {columns} columns but {values} values were supplied",
                 table.legacy_name()
             ),
+            Self::MisplacedDefault => "DEFAULT is only valid in INSERT VALUES".to_string(),
             Self::InsertIntoGeneratedColumn { column } => {
                 format!("cannot INSERT into generated column \"{column}\"")
             }
