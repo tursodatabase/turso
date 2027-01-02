@@ -486,6 +486,10 @@ In a trigger, `NEW.x` and `OLD.x` name it `x`. Other expressions get their text 
 name. A view and CREATE TABLE AS name a column reference by the column it reads instead,
 so there `rowid` gets the name of the `INTEGER PRIMARY KEY` column.
 
+When two columns have the same name, `CREATE TABLE c AS SELECT 1 AS a, 2 AS a` names them
+`a` and `a:1`, as in SQLite. In the PostgreSQL frontend, the statement fails with SQLSTATE
+`42701`, as in PostgreSQL.
+
 ## Common Table Expressions (CTE)
 
 A WITH clause defines one or more temporary named result sets that exist for the duration of the query.

@@ -77,6 +77,11 @@ pub struct NameFacts {
     /// `a.rowid = c.rowid`. PostgreSQL matches only the columns that `*` expands to.
     pub parenthesized_join_names_row_ids: bool,
 
+    /// Whether CREATE TABLE AS gives a new name to a column whose name an earlier column has.
+    /// Example: `CREATE TABLE c AS SELECT 1 AS a, 2 AS a` makes the columns `a` and `a:1` in
+    /// SQLite. PostgreSQL fails with 42701.
+    pub create_table_as_renames_repeated_columns: bool,
+
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
@@ -296,6 +301,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
+        create_table_as_renames_repeated_columns: true,
         binding_stops_at_first_error: false,
         checks_window_clause: false,
     },

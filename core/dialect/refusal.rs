@@ -105,6 +105,8 @@ pub enum Refusal<'a> {
         columns: usize,
         values: usize,
     },
+    /// CREATE TABLE has two columns with the name `column`.
+    RepeatedTableColumn { column: &'a str },
     /// An INSERT gives the generated column `column` a value other than DEFAULT.
     InsertIntoGeneratedColumn { column: &'a str },
     /// ALTER TABLE DROP COLUMN of a column that core cannot remove from the table, because
@@ -176,6 +178,7 @@ impl Refusal<'_> {
             | Self::MissingColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
+            Self::RepeatedTableColumn { .. } => LimboError::DuplicateColumn,
             Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
                 LimboError::AmbiguousColumn
             }
@@ -309,6 +312,7 @@ impl Refusal<'_> {
             Self::SetValueCount { columns, values } => {
                 format!("{columns} columns assigned {values} values")
             }
+            Self::RepeatedTableColumn { column } => format!("duplicate column name: {column}"),
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
             }
