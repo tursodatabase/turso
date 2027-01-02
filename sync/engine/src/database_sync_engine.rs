@@ -212,10 +212,16 @@ pub fn sync_database_file_paths(main_db_path: &str) -> Vec<String> {
         create_changes_path(main_db_path),
         // MVCC may be selected only after the remote protocol is known.
         create_main_db_log_path(main_db_path),
-        create_replace_base_marker_path(main_db_path),
     ];
+    // Older versions named the log after the file name without its last
+    // extension. A log with that name can be left from an older version.
+    let old_log_path = create_old_main_db_log_path(main_db_path);
+    if !paths.contains(&old_log_path) {
+        paths.push(old_log_path);
+    }
+    paths.push(create_replace_base_marker_path(main_db_path));
     paths.extend(
-        replace_base_file_specs(main_db_path)
+        replace_base_file_specs(main_db_path, &create_main_db_log_path(main_db_path))
             .map(|(_, name)| replace_base_backup_path(main_db_path, name)),
     );
     paths
@@ -224,6 +230,11 @@ fn create_main_db_wal_path(main_db_path: &str) -> String {
     format!("{main_db_path}-wal")
 }
 fn create_main_db_log_path(main_db_path: &str) -> String {
+    turso_core::logical_log_path(main_db_path)
+        .to_string_lossy()
+        .to_string()
+}
+fn create_old_main_db_log_path(main_db_path: &str) -> String {
     std::path::Path::new(main_db_path)
         .with_extension("db-log")
         .to_string_lossy()
@@ -245,11 +256,11 @@ fn replace_base_backup_path(main_db_path: &str, name: &str) -> String {
     format!("{main_db_path}-replace-base-apply-{name}.backup")
 }
 
-fn replace_base_file_specs(main_db_path: &str) -> [(String, &'static str); 5] {
+fn replace_base_file_specs(main_db_path: &str, log_path: &str) -> [(String, &'static str); 5] {
     [
         (main_db_path.to_string(), "main-db"),
         (create_main_db_wal_path(main_db_path), "main-wal"),
-        (create_main_db_log_path(main_db_path), "main-log"),
+        (log_path.to_string(), "main-log"),
         (create_revert_db_wal_path(main_db_path), "revert-wal"),
         (create_meta_path(main_db_path), "metadata"),
     ]
@@ -518,12 +529,14 @@ async fn copy_sync_engine_file<Ctx, IO: SyncEngineIo>(
 }
 
 impl<IO: SyncEngineIo> ReplaceBaseApplyGuard<IO> {
+    /// `log_path` is the logical log that the open database writes to.
     #[allow(dead_code)]
     async fn create<Ctx>(
         coro: &Coro<Ctx>,
         io: Arc<dyn turso_core::IO>,
         sync_engine_io: SyncEngineIoStats<IO>,
         main_db_path: &str,
+        log_path: &str,
         previous_synced_revision: Option<DatabasePullRevision>,
     ) -> Result<Self> {
         if is_memory(main_db_path) {
@@ -532,7 +545,7 @@ impl<IO: SyncEngineIo> ReplaceBaseApplyGuard<IO> {
             ));
         }
         let metadata_path = create_meta_path(main_db_path);
-        let file_specs = replace_base_file_specs(main_db_path);
+        let file_specs = replace_base_file_specs(main_db_path, log_path);
         let mut files = Vec::with_capacity(file_specs.len());
         for (path, name) in file_specs {
             let backup_path = replace_base_backup_path(main_db_path, name);
@@ -1206,7 +1219,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             // distinguishes user artifacts from those automatically created files.
             let recovery_paths = std::iter::once(create_replace_base_marker_path(main_db_path))
                 .chain(
-                    replace_base_file_specs(main_db_path)
+                    replace_base_file_specs(main_db_path, &create_main_db_log_path(main_db_path))
                         .into_iter()
                         .map(|(_, name)| replace_base_backup_path(main_db_path, name)),
                 );
@@ -2826,12 +2839,24 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         let mut logical_table_names_by_stable_id =
             self.meta().logical_table_names_by_stable_id.clone();
         let mut replace_base_guard = if replace_base_pages {
+            // A replica that an older version created can write to a log with
+            // the old name. The restore must bring back the log in use, and it
+            // must not change a log that can belong to a different database.
+            let log_path = main_conn
+                .mv_store()
+                .as_ref()
+                .and_then(|mv_store| mv_store.logical_log_path())
+                .map_or_else(
+                    || create_main_db_log_path(&self.main_db_path),
+                    |path| path.to_string_lossy().into_owned(),
+                );
             Some(
                 ReplaceBaseApplyGuard::create(
                     coro,
                     self.io.clone(),
                     self.sync_engine_io.clone(),
                     &self.main_db_path,
+                    &log_path,
                     previous_synced_revision,
                 )
                 .await?,
@@ -3888,6 +3913,7 @@ mod tests {
                 "replica.sqlite-wal-revert",
                 "replica.sqlite-info",
                 "replica.sqlite-changes",
+                "replica.sqlite-log",
                 "replica.db-log",
                 "replica.sqlite-replace-base-apply",
                 "replica.sqlite-replace-base-apply-main-db.backup",
@@ -4553,9 +4579,15 @@ mod tests {
                     .db_opts(opts.db_opts)
                     .encryption(opts.local_options()),
             )?;
-            let _guard =
-                ReplaceBaseApplyGuard::create(&coro, io.clone(), stats.clone(), &path, None)
-                    .await?;
+            let _guard = ReplaceBaseApplyGuard::create(
+                &coro,
+                io.clone(),
+                stats.clone(),
+                &path,
+                &create_main_db_log_path(&path),
+                None,
+            )
+            .await?;
             let interrupted = main_db.connect(opts.connect_options())?;
             interrupted.execute("INSERT INTO private_table VALUES ('interrupted replacement')")?;
             drop(interrupted);
@@ -4822,9 +4854,15 @@ mod tests {
         let stats = SyncEngineIoStats::new(host.clone());
         let mut gen = genawaiter::sync::Gen::new(|co| async {
             let coro: Coro<()> = co.into();
-            let _guard =
-                ReplaceBaseApplyGuard::create(&coro, io.clone(), stats.clone(), &path, None)
-                    .await?;
+            let _guard = ReplaceBaseApplyGuard::create(
+                &coro,
+                io.clone(),
+                stats.clone(),
+                &path,
+                &create_main_db_log_path(&path),
+                None,
+            )
+            .await?;
             super::full_write(
                 &coro,
                 io.clone(),
@@ -4848,11 +4886,18 @@ mod tests {
                 !ReplaceBaseApplyGuard::recover_pending(&coro, io.clone(), stats.clone(), &path)
                     .await?
             );
-            let mut guard =
-                ReplaceBaseApplyGuard::create(&coro, io.clone(), stats, &path, None).await?;
+            let mut guard = ReplaceBaseApplyGuard::create(
+                &coro,
+                io.clone(),
+                stats,
+                &path,
+                &create_main_db_log_path(&path),
+                None,
+            )
+            .await?;
             guard.mark_complete(&coro).await?;
             for name in std::iter::once(create_replace_base_marker_path(&path)).chain(
-                super::replace_base_file_specs(&path)
+                super::replace_base_file_specs(&path, &create_main_db_log_path(&path))
                     .map(|(_, name)| replace_base_backup_path(&path, name)),
             ) {
                 assert_eq!(
@@ -4901,6 +4946,7 @@ mod tests {
                     io.clone(),
                     sync_stats,
                     &main_path,
+                    &create_main_db_log_path(&main_path),
                     Some(old_revision),
                 )
                 .await?;
@@ -4966,6 +5012,7 @@ mod tests {
                     io.clone(),
                     sync_stats.clone(),
                     &main_path,
+                    &create_main_db_log_path(&main_path),
                     None,
                 )
                 .await?;
@@ -5021,9 +5068,15 @@ mod tests {
             let main_path = main_path.clone();
             move |coro| async move {
                 let coro: Coro<()> = coro.into();
-                let mut guard =
-                    ReplaceBaseApplyGuard::create(&coro, io.clone(), sync_stats, &main_path, None)
-                        .await?;
+                let mut guard = ReplaceBaseApplyGuard::create(
+                    &coro,
+                    io.clone(),
+                    sync_stats,
+                    &main_path,
+                    &create_main_db_log_path(&main_path),
+                    None,
+                )
+                .await?;
                 std::fs::write(&main_path, b"main-new").unwrap();
                 guard.mark_complete(&coro).await?;
                 Result::Ok(())

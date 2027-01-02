@@ -87,6 +87,18 @@ impl Replica {
         Self::open_with_io_at_path(dir, server, opts, io, &db_path)
     }
 
+    pub(crate) fn open_at_path(
+        dir: &Arc<TempDir>,
+        server: InProcessServer,
+        logical_mvcc_pull: Option<bool>,
+        io: Arc<dyn IO>,
+        db_path: &str,
+    ) -> Result<Self> {
+        let mut opts = replica_opts(database_opts());
+        opts.logical_mvcc_pull = logical_mvcc_pull;
+        Self::open_with_io_at_path(dir, server, opts, io, db_path)
+    }
+
     fn open_with_io_at_path(
         dir: &Arc<TempDir>,
         server: InProcessServer,
