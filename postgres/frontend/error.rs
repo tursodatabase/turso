@@ -1,8 +1,9 @@
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
-    ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
+    ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
 };
-use turso_pg_catalog::errcodes::*;
+use turso_pg_parser::errcodes::*;
+use turso_pg_parser::SqlState;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -62,21 +63,58 @@ impl From<LimboError> for Error {
     }
 }
 
+/// An error that this frontend raises itself, with the fields that PostgreSQL
+/// reports for it. The engine carries it as a [`LimboError::Dialect`].
+#[derive(Debug, Clone)]
+pub(crate) struct PgError {
+    pub(crate) code: SqlState,
+    pub(crate) message: String,
+    /// PostgreSQL's DETAIL: more about the error, such as the objects that
+    /// keep a DROP from dropping something.
+    pub(crate) detail: Option<String>,
+    /// PostgreSQL's HINT: what the user can do about the error.
+    pub(crate) hint: Option<String>,
+}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PgError {}
+
+impl DialectErrorType for PgError {}
+
+#[cfg(test)]
+impl PgError {
+    /// The error of this frontend that `error` carries. Panics if `error` is
+    /// an error of the engine.
+    #[track_caller]
+    pub(crate) fn expect(error: &LimboError) -> &Self {
+        match error {
+            LimboError::Dialect(error) => Self::decode(error),
+            other => panic!("an error of the engine: {other:?}"),
+        }
+    }
+}
+
 /// An engine error with the message `message`, which reports SQLSTATE
 /// `sqlstate` to the client, with the DETAIL `detail` if there is one. Use
 /// it for errors that the PostgreSQL frontend raises itself, also in the
 /// PostgreSQL functions that the engine runs.
 pub fn sqlstate_error(
-    sqlstate: &'static str,
+    sqlstate: SqlState,
     message: impl Into<String>,
     detail: Option<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: sqlstate,
         message: message.into(),
         detail,
         hint: None,
-    }))
+    }
+    .encode()
 }
 
 /// PostgreSQL's `feature_not_supported` error, reading "`what` is not
@@ -93,30 +131,32 @@ pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
 /// a way that tursopg supports.
 /// An error with PostgreSQL's DETAIL and HINT.
 pub(crate) fn dialect_error(
-    code: &'static str,
+    code: SqlState,
     message: String,
     detail: Option<String>,
     hint: Option<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code,
         message,
         detail,
         hint,
-    }))
+    }
+    .encode()
 }
 
 pub(crate) fn sqlstate_error_with_hint(
-    sqlstate: &'static str,
+    sqlstate: SqlState,
     message: impl Into<String>,
     hint: impl Into<String>,
 ) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: sqlstate,
         message: message.into(),
         detail: None,
         hint: Some(hint.into()),
-    }))
+    }
+    .encode()
 }
 
 const DROP_CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
@@ -127,18 +167,19 @@ pub(crate) fn several_dropped_objects_have_dependents(error: LimboError) -> Limb
     let LimboError::DependentObjects(refusal) = error else {
         return error;
     };
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
         message: "cannot drop desired object(s) because other objects depend on them".into(),
         detail: Some(refusal.dependents.join("\n")),
         hint: Some(DROP_CASCADE_HINT.into()),
-    }))
+    }
+    .encode()
 }
 
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
 pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
+    PgError {
         code: ERRCODE_WRONG_OBJECT_TYPE,
         message: format!("\"{name}\" is not a {expected_kind}"),
         detail: None,
@@ -146,7 +187,8 @@ pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -
             "Use DROP {} to remove a {kind}.",
             kind.to_uppercase()
         )),
-    }))
+    }
+    .encode()
 }
 
 /// The engine error for SQL that `turso_pg_parser` refuses, which keeps the
@@ -157,12 +199,13 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
             sqlstate,
             message,
             hint,
-        } => LimboError::Dialect(Box::new(DialectError {
+        } => PgError {
             code: sqlstate,
             message,
             detail: None,
             hint,
-        })),
+        }
+        .encode(),
         // pg_query itself failed, for example on a protobuf. That is not a PostgreSQL error.
         error @ turso_pg_parser::ParseError::PgQuery(_) => {
             sqlstate_error(ERRCODE_INTERNAL_ERROR, error.to_string(), None)
@@ -175,7 +218,7 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
 /// ends it.
 pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
     sqlstate_error(
-        turso_pg_catalog::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
+        turso_pg_parser::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of transaction block",
         None,
     )
@@ -183,7 +226,7 @@ pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
 
 #[derive(Debug, Clone)]
 pub struct ErrorReport {
-    pub sqlstate: &'static str,
+    pub sqlstate: SqlState,
     pub message: String,
     pub detail: Option<String>,
     pub hint: Option<String>,
@@ -252,6 +295,7 @@ impl From<&LimboError> for ErrorReport {
             report.message = "canceling statement due to user request".into();
         }
         if let LimboError::Dialect(error) = error {
+            let error = PgError::decode(error);
             report.detail.clone_from(&error.detail);
             report.hint.clone_from(&error.hint);
         }
@@ -446,7 +490,7 @@ fn format_value(value: &Value) -> String {
     }
 }
 
-pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
+pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
     match error {
         LimboError::ConstraintViolation(cv) => match cv.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => ERRCODE_UNIQUE_VIOLATION,
@@ -494,9 +538,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::MisusedAggregate(_) => ERRCODE_GROUPING_ERROR,
         LimboError::MisusedWindowFunction(_) => ERRCODE_WINDOWING_ERROR,
         LimboError::InvalidColumnReference(_) => ERRCODE_INVALID_COLUMN_REFERENCE,
-        LimboError::SqlError(msg) => sql_error_sqlstate(msg),
-        // FIXME(pg-engine-errors): every planning error gets 42000. A typed error replaces this.
-        LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+        // FIXME(pg-engine-errors): each of these errors gets 42000, with core's text. Typed
+        // errors replace this.
+        LimboError::SqlError(_) | LimboError::PlanningError(_) => {
+            ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
+        }
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
         LimboError::InvalidTextRepresentation(_) | LimboError::MalformedJson => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
@@ -536,10 +582,10 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::OutOfMemory => ERRCODE_OUT_OF_MEMORY,
         LimboError::TableLocked | LimboError::Busy => ERRCODE_LOCK_NOT_AVAILABLE,
         LimboError::Interrupt => ERRCODE_QUERY_CANCELED,
-        LimboError::Raise(_, error) => raise_sqlstate(&error.to_string()),
+        LimboError::Raise(..) => ERRCODE_RAISE_EXCEPTION,
         LimboError::RaiseIgnore => ERRCODE_ASSERT_FAILURE,
         LimboError::Corrupt(_) | LimboError::NotADB => ERRCODE_DATA_CORRUPTED,
-        LimboError::Dialect(error) => error.code,
+        LimboError::Dialect(error) => PgError::decode(error).code,
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -556,37 +602,15 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 }
 
 /// The SQLSTATE of a parse error that the engine raised.
-fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
-        || (msg.starts_with("error in table ")
-            && msg.contains(" after drop column: no such column"))
-    {
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
-    } else if msg.starts_with("cannot INSERT into generated column ")
-        || msg.starts_with("cannot UPDATE generated column ")
-        || is_identity_write_error(msg)
-    {
+fn parse_error_sqlstate(msg: &str) -> SqlState {
+    if is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("cannot compare type ") {
-        // tursopg refuses comparisons that PostgreSQL may run, and it does not know
-        // which ones. PostgreSQL itself reports 42883 for some of these, so this
-        // code differs from 42883 only where PostgreSQL also refuses.
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change ownership of identity sequence")
-        || msg == "subqueries in policies are not supported"
-        || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
-        || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
     } else {
@@ -607,38 +631,6 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
 }
 
-// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed
-// `Refusal::MissingNamespace { name }` replaces this.
-/// The SQLSTATE of an error that a statement of the engine raised when it ran.
-// FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
-// dialect's error replaces this.
-fn sql_error_sqlstate(msg: &str) -> &'static str {
-    if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
-        || msg.contains("more than one row returned by a subquery used as an expression")
-    {
-        ERRCODE_CARDINALITY_VIOLATION
-    } else if msg == "NOT NULL constraint failed" {
-        ERRCODE_NOT_NULL_VIOLATION
-    } else {
-        // FIXME(pg-engine-errors): no rule matched, so 42000 with core's text.
-        ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
-    }
-}
-
-/// The SQLSTATE of a RAISE. The translator and the types of the engine check
-/// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
-// FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
-// replaces this.
-fn raise_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else {
-        ERRCODE_RAISE_EXCEPTION
-    }
-}
-
-// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed `Refusal` for a
-// missing savepoint replaces this.
 fn permission_denied_message(denial: &PermissionDenied) -> String {
     match (&denial.reason, &denial.object) {
         (Reason::Owner, object) => return format!("must be owner of {}", object_name(object)),
@@ -801,52 +793,12 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            (
-                "SELECT DISTINCT ON with a volatile function in the select list is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
             ("\"t\" is not a sequence", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t\" is not an index", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t_x\" is an index", ERRCODE_WRONG_OBJECT_TYPE),
             (
-                "cannot change ownership of identity sequence",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "subqueries in policies are not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "cannot change column \"c\" of table \"t\" because policy \"p\" uses it",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "error in table t after drop column: no such column: a",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
-                "cannot INSERT into generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
-            ),
-            (
-                "cannot UPDATE generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
             ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",

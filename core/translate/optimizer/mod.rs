@@ -10,29 +10,29 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId};
 use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
-use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
+use crate::translate::plan::{update_changes_key, BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
     function::{AggFunc, Deterministic, Func},
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
+    namespace::NamespaceId,
     numeric::Numeric,
-    schema::{
-        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, Column, Index, IndexColumn,
-        Schema, Table, ROWID_SENTINEL,
-    },
+    schema::{BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table},
+    stats::STATS_TABLE,
     translate::{
         expr::{
             bind_and_rewrite_expr, expr_references_any_subquery, expr_references_outer_query,
-            expr_references_subquery_id, expression_can_fail_on_input, walk_expr, BindScope,
-            WalkControl,
+            expr_references_subquery_id, expression_can_fail_on_input, skip_parens_and_collate,
+            walk_expr, BindScope, WalkControl,
         },
+        expression_index::index_expression_position,
         insert::ROWID_COLUMN,
         optimizer::{
             access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
@@ -48,7 +48,7 @@ use crate::{
             NameSource, NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan,
             SeekKeyComponent, SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
+        trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -63,7 +63,7 @@ use crate::{
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use constraints::{
-    add_implied_column_equalities, constraints_from_where_clause, partial_index,
+    add_implied_column_equalities, constraints_from_where_clause, null_test, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
@@ -94,6 +94,9 @@ mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
+mod untyped_nodes;
+
+pub(super) use untyped_nodes::debug_assert_no_untyped_nodes;
 
 #[derive(Debug, Default)]
 pub(super) struct AvailableIndexes {
@@ -714,6 +717,7 @@ pub(crate) fn optimize_plan(
     {
         program.release_registers(*start, *count);
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
     // When debug tracing is enabled, print the optimized plan as a SQL string for debugging
     tracing::debug!(plan_sql = plan.to_string());
     Ok(())
@@ -910,6 +914,8 @@ fn transform_match_to_fts_match(
                     };
                     args.push(rhs.clone());
 
+                    // A typed statement has no `Expr::Like`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     let func_call = Expr::FunctionCall {
                         name: Name::exact("fts_match".to_string()),
                         distinctness: None,
@@ -1474,6 +1480,8 @@ fn simplify_select_plan_form(plan: &mut SelectPlan, resolver: &Resolver) -> Resu
                     .select_limit_mut()
                     .expect("an EXISTS subquery is a SELECT");
                 if limit.is_none() {
+                    // `emit_limit_counter` accepts an untyped number.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     *limit = Some(Box::new(Expr::Literal(ast::Literal::Numeric(
                         "1".to_string(),
                     ))));
@@ -1820,13 +1828,31 @@ fn optimize_update_plan(
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
     transform_match_to_fts_match(&mut plan.where_clause, resolver, &target_tables)?;
-    let available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
+    let mut available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
     rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
     if let ConstantConditionEliminationResult::ImpossibleCondition =
         eliminate_constant_conditions(&mut plan.where_clause, false)?
     {
         plan.contains_constant_false_condition = true;
         return Ok(());
+    }
+
+    // If no WHERE term reads the table, the UPDATE reads and writes each row of
+    // it. The scan of an index that has all the columns of the SET clause then
+    // only adds a seek into the table for each row, and a list of the rowids when
+    // the UPDATE changes that index. SQLite does not use such a scan for an UPDATE
+    // either (WHERE_ONEPASS_DESIRED in whereLoopAddBtree).
+    //
+    // If a WHERE term reads the table, the planner can still scan an index, where
+    // SQLite scans the table. For few rows that match, the scan of the index and
+    // the seeks read much fewer pages than the scan of a table with long rows.
+    // See DmlSafetyReason::ScanOrder for the order of the rows.
+    let updates_all_rows = plan
+        .where_clause
+        .iter()
+        .all(|term| term.expr.is_constant(resolver));
+    if updates_all_rows && plan.target_table.indexed.is_none() {
+        available_indexes = AvailableIndexes::default();
     }
 
     let mut order_by = vec![];
@@ -1910,8 +1936,7 @@ fn update_write_set_reason(
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
-            TriggerEvent::Update,
-            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
+            &FiringEvent::update(btree_table, UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {
@@ -1977,15 +2002,13 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
-            set_clause.column_index != ROWID_SENTINEL
-                && btree_table.columns()[set_clause.column_index].is_rowid_alias()
-        });
-        let direct_rowid_update = plan
-            .set_clauses
-            .iter()
-            .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        let updates_rowid = rowid_alias_used || direct_rowid_update;
+        let updates_rowid = update_changes_key(
+            btree_table.columns(),
+            plan.set_clauses
+                .iter()
+                .map(|set_clause| set_clause.column_index),
+            &plan.columns_modified_by_triggers,
+        );
 
         // REPLACE deletes the conflicting rows from the table and from all of its
         // indexes, also from the index that the scan iterates. The REPLACE can come
@@ -2018,10 +2041,152 @@ fn update_write_set_reason(
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
+
+        // The plan scans the index because it has all columns that the UPDATE reads. If SQLite
+        // cannot use an index, it scans the table and updates the rows in rowid order.
+        if matches!(table_ref.op, Operation::Scan(_))
+            && table_ref.indexed.is_none()
+            && row_order_can_change_result(plan, btree_table)
+            && !sqlite_can_use_index(table_ref, &plan.where_clause, resolver)?
+        {
+            break 'requires Some(DmlSafetyReason::ScanOrder);
+        }
         break 'requires None;
     };
 
     Ok(reason)
+}
+
+/// Whether an UPDATE can give another result if it updates its rows in another order.
+fn row_order_can_change_result(plan: &UpdatePlan, table: &BTreeTable) -> bool {
+    // Two rows can have the same key while the UPDATE runs, and only in one of the orders.
+    let has_unique_key = plan.indexes_to_update.iter().any(|index| index.unique);
+    // FAIL keeps the changes of the rows before the row that fails. The constraint can be on a
+    // generated column, which is not in the SET clause.
+    let keeps_rows_before_failure = match plan.or_conflict {
+        Some(conflict) => conflict == ResolveType::Fail,
+        None => table
+            .columns()
+            .iter()
+            .any(|column| column.notnull_conflict_clause == Some(ResolveType::Fail)),
+    };
+    // The subquery can read the rows that the UPDATE changed before.
+    let reads_changed_rows = plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.origin == SubqueryOrigin::DmlSet && subquery.correlated);
+    has_unique_key || keeps_rows_before_failure || reads_changed_rows
+}
+
+/// Whether SQLite can find the rows of an UPDATE with an index of the table. It then updates the rows
+/// in the order of this index, and not in rowid order.
+fn sqlite_can_use_index(
+    table: &JoinedTable,
+    where_clause: &[WhereTerm],
+    resolver: &Resolver,
+) -> Result<bool> {
+    resolver.with_schema(table.namespace.database_id, |schema| {
+        let is_analyzed = schema
+            .get_btree_table(NamespaceId::ROOT, STATS_TABLE)
+            .is_some();
+        for index in schema.get_indices(table.namespace.id, table.table.name()) {
+            // SQLite also scans a partial index if the WHERE clause implies that of the index. It
+            // finds implications that Turso does not find, for example from `likely(x <> 0)`. So
+            // each partial index counts.
+            if index.where_clause.is_some() {
+                return Ok(true);
+            }
+            // SQLite can seek with the first key. After ANALYZE, it can also seek with a later key
+            // and skip the keys before it (skip-scan).
+            let seek_keys = if is_analyzed { index.columns.len() } else { 1 };
+            if sqlite_can_seek(index, seek_keys, table, where_clause)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// Whether SQLite can seek with one of the first `seek_keys` keys of `index`. Turso has no seek for
+/// some of the WHERE terms, for example for `x IS NOT NULL`. This function looks in each term for an
+/// operator that can seek and has such a key as an operand. SQLite does not seek for all of these
+/// terms, for example not for `x LIKE '%a'`.
+fn sqlite_can_seek(
+    index: &Index,
+    seek_keys: usize,
+    table: &JoinedTable,
+    where_clause: &[WhereTerm],
+) -> Result<bool> {
+    let is_seek_key = |expr: &ast::Expr| {
+        let position = match skip_parens_and_collate(expr) {
+            ast::Expr::Column {
+                table: id, column, ..
+            } if *id == table.internal_id => index.column_table_pos_to_index_pos(*column),
+            expr => index_expression_position(index, expr, table),
+        };
+        position.is_some_and(|position| position < seek_keys)
+    };
+    let is_operand = |expr: &ast::Expr| match skip_parens_and_collate(expr) {
+        // A row value, for example in `(x, y) > (1, 2)`.
+        ast::Expr::Parenthesized(values) => values.iter().any(|value| is_seek_key(value)),
+        expr => is_seek_key(expr),
+    };
+    // `x IS NOT NULL` is always true for a NOT NULL column, so SQLite does not use it.
+    let is_not_null_column = |expr: &ast::Expr| {
+        matches!(skip_parens_and_collate(expr), ast::Expr::Column { column, .. }
+            if table.columns()[*column].notnull())
+    };
+    let mut can_seek = false;
+    for term in where_clause {
+        walk_expr(&term.expr, &mut |expr: &ast::Expr| {
+            if let Some((operand, is_null)) = null_test(expr) {
+                can_seek |= is_seek_key(operand) && (is_null || !is_not_null_column(operand));
+                return Ok(WalkControl::Continue);
+            }
+            can_seek |= match expr {
+                ast::Expr::Binary(
+                    lhs,
+                    ast::Operator::Equals
+                    | ast::Operator::Is
+                    | ast::Operator::Less
+                    | ast::Operator::LessEquals
+                    | ast::Operator::Greater
+                    | ast::Operator::GreaterEquals,
+                    rhs,
+                ) => is_operand(lhs) || is_operand(rhs),
+                ast::Expr::InList {
+                    lhs,
+                    not: false,
+                    rhs: _rhs,
+                } => is_operand(lhs),
+                ast::Expr::Like {
+                    lhs,
+                    not: false,
+                    op: _op,
+                    rhs: _rhs,
+                    escape: _escape,
+                } => is_operand(lhs),
+                // `like(pattern, x)` is the same as `x LIKE pattern`.
+                ast::Expr::FunctionCall {
+                    name,
+                    args,
+                    distinctness: _distinctness,
+                    order_by: _order_by,
+                    within_group: _within_group,
+                    filter_over: _filter_over,
+                    schema_expr: _schema_expr,
+                } => {
+                    let is_like = ["like", "glob"]
+                        .iter()
+                        .any(|like| name.as_str().eq_ignore_ascii_case(like));
+                    is_like && args.iter().any(|arg| is_operand(arg))
+                }
+                _ => false,
+            };
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    Ok(can_seek)
 }
 
 pub(super) fn collect_subquery_ids_from_exprs<'a>(
@@ -2133,6 +2298,7 @@ pub(super) fn write_set_plan(
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
@@ -3341,6 +3507,8 @@ fn plan_unmatched_right_rows(
                 || term.origin.join_origin().is_some()
                 || !available_tables.contains_all_set_bits_of(&term_tables)
             {
+                // `conditions` below leaves out consumed terms, so this is never emitted.
+                // ast-grep-ignore: no-untyped-node-after-typing
                 term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
                 term.consumed = true;
             }
@@ -4620,18 +4788,20 @@ impl Optimizable for ast::Expr {
             // runs for each row, to see what a volatile set_config() did before it.
             Expr::Typed(typed) => {
                 // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
-                // and an aggregate from the rows. PostgreSQL never folds CoerceToDomain, so its
-                // checks fail only when a row needs the value.
+                // and an aggregate or a window call from the rows. PostgreSQL never folds
+                // CoerceToDomain, so its checks fail only when a row needs the value. An ExecParam
+                // reads a register that the program writes, as Expr::Register does: the column of
+                // the NEW row that a trigger WHEN condition reads changes from row to row.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
                         | ast::Typed::CoerceToDomainValue { .. }
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
-                ) && crate::translate::expr::typed_node_volatility(
-                    typed,
-                    resolver.catalog.typer(),
-                ) == crate::dialect::FunctionVolatility::Immutable;
+                        | ast::Typed::WindowFunc { .. }
+                        | ast::Typed::ExecParam { .. }
+                ) && resolver.catalog.typer().node_properties(typed).volatility
+                    == crate::dialect::FunctionVolatility::Immutable;
                 typed.for_each_child(&mut |child| {
                     constant = constant && child.is_constant(resolver)
                 });
@@ -4866,12 +5036,6 @@ fn ephemeral_index_build(
         where_clause,
         resolver,
     );
-    // An automatic index has no key expression and no partial index WHERE
-    // clause. The prefilter is in Index::prefilter.
-    let bound = BoundIndexExpressions {
-        keys: ephemeral_columns.iter().map(|_| None).try_collect()?,
-        where_clause: None,
-    };
     let ephemeral_index = Index {
         name: Ident::internal(format!(
             "ephemeral_{}_{}",
@@ -4891,8 +5055,10 @@ fn ephemeral_index_build(
             .is_some_and(|btree| btree.has_rowid),
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
-        bound: Some(bound),
+        constraint: None,
+        // An automatic index has no key expression and no partial index WHERE
+        // clause. The prefilter is in Index::prefilter.
+        bound: None,
     };
 
     Ok(ephemeral_index)

@@ -3,7 +3,7 @@
 //!
 //! The stored form of an `aclitem` is a blob of 16 bytes: the grantee oid
 //! (4 bytes), the grantor oid (4 bytes) and the privileges `ai_privs`
-//! (8 bytes), each in big-endian order. The low 32 bits of `ai_privs` are
+//! (8 bytes), each in little-endian order, as in the C struct `AclItem`. The low 32 bits of `ai_privs` are
 //! the privileges, and the high 32 bits are the grant options. An ACL is an
 //! array of `aclitem` of one dimension with no NULL.
 //!
@@ -131,19 +131,18 @@ impl AclItem {
 
     fn to_bytes(self) -> [u8; 16] {
         let mut bytes = [0; 16];
-        bytes[..4].copy_from_slice(&self.ai_grantee.to_be_bytes());
-        bytes[4..8].copy_from_slice(&self.ai_grantor.to_be_bytes());
-        bytes[8..].copy_from_slice(&self.ai_privs.to_be_bytes());
+        bytes[..4].copy_from_slice(&self.ai_grantee.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.ai_grantor.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.ai_privs.to_le_bytes());
         bytes
     }
 
     fn from_bytes(bytes: &[u8]) -> Self {
         let bytes: &[u8; 16] = bytes.try_into().expect("an aclitem has 16 bytes");
-        let u32_at = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
         Self {
-            ai_grantee: u32_at(0),
-            ai_grantor: u32_at(4),
-            ai_privs: u64::from_be_bytes(bytes[8..].try_into().expect("8 bytes")),
+            ai_grantee: datum::read_u32(bytes, 0),
+            ai_grantor: datum::read_u32(bytes, 4),
+            ai_privs: u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes")),
         }
     }
 }
@@ -613,10 +612,9 @@ fn convert_aclright_to_string(aclright: AclMode) -> &'static str {
 mod tests {
     use super::*;
     use crate::functions::session::{FixedCatalog, FixedCatalogSession};
-    use crate::functions::tests::row_of;
     use crate::functions::tests::set_port;
+    use crate::functions::tests::{row_of, Raised};
     use crate::functions::{oid_function_call, FixedSession, Site};
-    use turso_core::LimboError;
 
     /// The roles of the reference server: `create role "Mixed Case"` got
     /// the oid 21854.
@@ -656,11 +654,8 @@ mod tests {
         datum::get_text(&call("array_out", &[value.clone()]).unwrap()).to_string()
     }
 
-    fn error(result: Result<Value>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn error(result: Result<Value>) -> Raised {
+        result.unwrap_err().into()
     }
 
     #[test]

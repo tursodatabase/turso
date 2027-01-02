@@ -13,6 +13,11 @@
 //! - **isMultiWrite**: the statement may modify more than one row (or more than
 //!   one table, e.g. FK counter + data table). A single-row write is atomic —
 //!   either all writes happen or none do — so no partial state to roll back.
+//!   Thus the code of such a statement must do everything that can fail before
+//!   its first write: the constraint checks, the key expressions and the
+//!   conditions of the indexes, and the records of the indexes and of the table.
+//!   If the database is full, the write itself fails. Then the transaction rolls
+//!   back, as in SQLite.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
@@ -25,11 +30,11 @@
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
 
-use crate::ast::{ResolveType, TriggerEvent};
+use crate::ast::ResolveType;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
-use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
+use crate::translate::trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
 
@@ -224,7 +229,14 @@ pub(super) fn set_insert_stmt_journal_flags(
             has_unique,
         );
 
-    // UPSERT is multi-write because DO UPDATE modifies an existing row.
+    // A DO UPDATE arm writes its row only after all constraint checks, like an
+    // UPDATE of one row. But its triggers and foreign key actions can write
+    // more rows, and nextval() writes the state of the sequence before the row.
+    // Change data capture writes a record after the row, and this record can be
+    // too large.
+    let captures_changes = program.capture_data_changes_info().is_some();
+    let upsert_is_multi_write = has_upsert && (captures_changes || program.has_extra_write())
+        || has_upsert_do_update && has_fks;
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers
@@ -232,7 +244,7 @@ pub(super) fn set_insert_stmt_journal_flags(
         && !has_materialized_views
         && !has_index_method
         && !any_replace
-        && !has_upsert
+        && !upsert_is_multi_write
         && !has_autoincrement
     {
         program.set_multi_write(false);
@@ -262,8 +274,7 @@ pub(super) fn set_update_stmt_journal_flags(
     let has_triggers = has_triggers_including_temp(
         resolver,
         namespace,
-        TriggerEvent::Update,
-        Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
+        &FiringEvent::update(&btree_table, UpdatedColumns::SetClauses(&plan.set_clauses)),
         &btree_table,
         connection,
     );

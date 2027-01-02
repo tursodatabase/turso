@@ -1,7 +1,7 @@
 //! The `TimeZone` setting of a session.
 
 use turso_core::LimboError;
-use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
+use turso_pg_parser::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
 
 use crate::error::sqlstate_error;
 
@@ -89,6 +89,7 @@ fn offset_zone_name(west_seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
 
     #[test]
     fn a_number_of_hours_is_a_posix_zone() {
@@ -125,9 +126,6 @@ mod tests {
     }
 
     fn code_of(result: turso_core::Result<Option<String>>) -> String {
-        match result {
-            Err(LimboError::Dialect(error)) => error.code.to_string(),
-            other => panic!("{other:?}"),
-        }
+        PgError::expect(&result.unwrap_err()).code.to_string()
     }
 }

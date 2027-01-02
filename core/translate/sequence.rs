@@ -20,13 +20,15 @@ use std::sync::Arc;
 
 use crate::ast;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
+use crate::schema::ident::IdentRules;
 use crate::schema::{
-    BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
-    SQLITE_SEQUENCE_TABLE_NAME,
+    BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Sequence, Type,
+    AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX, SQLITE_SEQUENCE_TABLE_NAME,
 };
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::functions::{names_mangled_sequence, qualify_sequence_argument};
+use crate::translate::roles;
 use crate::translate::schema;
 use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
@@ -124,13 +126,12 @@ fn emit_sequence_initial_row(
     seq: &Sequence,
 ) -> Result<()> {
     let backing_table_name = sequence_backing_table_name(seq_name);
-    let sql = sequence_backing_table_sql(seq_name);
 
     // Open the newly-created table by its root page register and insert the initial row.
-    // This is a SQLite table, so the dialect reads its SQL with engine types.
+    // The schema gets the table only at ParseSchema, so the cursor gets the table from here.
     let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
-        resolver.catalog.dialect.parse_table_sql(schema, &sql, 0)
-    })?);
+        sequence_backing_table(schema.ident_rules(), seq_name)
+    }));
     let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -163,6 +164,47 @@ fn emit_sequence_initial_row(
     });
 
     Ok(())
+}
+
+/// The backing table of sequence `seq_name`, for a cursor on its new B-tree. It has the
+/// columns of [`sequence_backing_table_sql`], and no root page: the B-tree does not
+/// have one when the statement is compiled.
+fn sequence_backing_table(rules: &'static dyn IdentRules, seq_name: &str) -> BTreeTable {
+    let integer_column = |name: &str, flags: ColDefFlags| {
+        Column::new(
+            name.to_string(),
+            "INTEGER",
+            None,
+            None,
+            Type::Integer,
+            None,
+            ColDef {
+                flags,
+                ..Default::default()
+            },
+        )
+    };
+    let mut columns = crate::alloc::vec![integer_column(
+        "value",
+        ColDefFlags::PrimaryKey | ColDefFlags::RowIdAlias,
+    )];
+    columns.extend(
+        ["is_called", "start", "inc", "min", "max", "cycle"]
+            .into_iter()
+            .map(|name| integer_column(name, ColDefFlags::empty())),
+    );
+    BTreeTable::new(
+        rules,
+        0,
+        sequence_backing_table_name(seq_name),
+        crate::alloc::vec![("value".to_string(), ast::SortOrder::Asc)],
+        columns,
+        BTreeCharacteristics::HAS_ROWID,
+        crate::alloc::vec![],
+        crate::alloc::vec![],
+        crate::alloc::vec![],
+        None,
+    )
 }
 
 /// The root page of the backing table of sequence `seq_name`, and a cursor for it.
@@ -1166,6 +1208,20 @@ pub(super) fn translate_create_sequence(
         ));
     }
 
+    // The errors have the order of PostgreSQL: the options, the role, the taken name. With IF NOT
+    // EXISTS the options come last, so that a taken name skips the statement whatever they say.
+    let sequence = Sequence::new(
+        normalized_name.clone(),
+        *start,
+        *increment,
+        *min_value,
+        *max_value,
+        cycle,
+    );
+    if sequence.is_err() && !if_not_exists {
+        return sequence.map(drop);
+    }
+    roles::check_create_in_schema(resolver, seq_name)?;
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
         return Ok(());
     }
@@ -1184,16 +1240,7 @@ pub(super) fn translate_create_sequence(
         );
     }
 
-    // Validate parameters early (gives immediate error instead of deferred)
-    let seq = Sequence::new(
-        normalized_name.clone(),
-        *start,
-        *increment,
-        *min_value,
-        *max_value,
-        cycle,
-    )?;
-
+    let seq = sequence?;
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     // The statement has always opened sqlite_schema before it creates the
     // B-tree. A catalog that writes a row for the sequence finds the cursor
@@ -1331,16 +1378,19 @@ pub(super) fn translate_drop_sequence(
             name: normalized_name,
         });
     };
-    let dropped = crate::dialect::DroppedRelation::Sequence(&normalized_name);
-    let sequences = std::slice::from_ref(&normalized_name);
-    connection.dialect().checks().check_drop_of_used_relation(
+    connection.dialect().checks().check_removal(
         connection,
         namespace,
-        dropped,
-        &|| {
-            schema::refuse_drop_of_used_sequences(
-                resolver, connection, namespace, sequences, dropped,
-            )
+        crate::dialect::Removal::Sequence {
+            name: &normalized_name,
+            check_calls: &|| {
+                schema::refuse_drop_of_called_sequence(
+                    resolver,
+                    connection,
+                    namespace,
+                    &normalized_name,
+                )
+            },
         },
     )?;
     let database_id = namespace.database_id;
@@ -1456,7 +1506,7 @@ pub(super) fn translate_alter_sequence_owned_by(
         });
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
-        bail_parse_error!("cannot change ownership of identity sequence");
+        bail_error!(NotSupported, "cannot change ownership of identity sequence");
     }
     let owner_column = match owner {
         Some((table_name, column)) => {

@@ -1,6 +1,8 @@
 use super::*;
 use crate::translate::{
-    plan::IndexMethodQuery, planner::determine_where_to_eval_term,
+    expr::{translate_terms, ComputedOperand},
+    plan::IndexMethodQuery,
+    planner::determine_where_to_eval_term,
     subquery::emit_non_from_clause_subquery,
 };
 
@@ -100,40 +102,63 @@ enum SubqueryRefFilter {
     WithSubqueryRefs,
 }
 
-/// Emit `term`. `any_index_method` is false when no table has an index method
-/// that can evaluate the term, and then the term is emitted as an expression.
-pub(super) fn emit_where_term(
+/// Emit `terms` in order. The first term that is not true jumps to `next`.
+/// `any_index_method` is false when no table has an index method that can
+/// evaluate a term, and then the terms are emitted as expressions.
+pub(super) fn emit_where_terms<'t>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
-    term: &WhereTerm,
+    terms: impl Iterator<Item = &'t WhereTerm>,
+    next: BranchOffset,
+    any_index_method: impl Fn() -> bool,
+    resolver: &Resolver,
+) -> Result<()> {
+    translate_terms(
+        terms,
+        |term| &term.expr,
+        resolver,
+        |term, resolver| {
+            let any_index_method = any_index_method();
+            emit_where_term(
+                program,
+                table_references,
+                term,
+                next,
+                any_index_method,
+                resolver,
+            )
+        },
+    )
+}
+
+/// Emit `term`. Returns the operand that the expression always computes, as
+/// [translate_jump_if_not_true()] does.
+fn emit_where_term<'t>(
+    program: &mut ProgramBuilder,
+    table_references: &TableReferences,
+    term: &'t WhereTerm,
     next: BranchOffset,
     any_index_method: bool,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<ComputedOperand<'t>>> {
     let index_method_predicate = if any_index_method {
         crate::translate::optimizer::plan_index_method_predicate(term, table_references, resolver)
     } else {
         None
     };
     let Some((table, query)) = index_method_predicate else {
-        let matched = program.allocate_label();
-        translate_condition_expr(
+        return translate_jump_if_not_true(
             program,
-            table_references,
+            Some(table_references),
             &term.expr,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: matched,
-                jump_target_when_false: next,
-                jump_target_when_null: next,
-            },
+            ConditionKind::Clause,
+            next,
             resolver,
-        )?;
-        program.preassign_label_to_next_insn(matched);
-        return Ok(());
+        );
     };
 
-    emit_index_method_predicate(program, table_references, table, &query, next, resolver)
+    emit_index_method_predicate(program, table_references, table, &query, next, resolver)?;
+    Ok(None)
 }
 
 fn emit_index_method_predicate(
@@ -386,7 +411,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
             self.subqueries,
             self.join_index,
         )?;
-        for cond in placements
+        let conditions = placements
             .predicates
             .iter()
             .zip(&placements.terms)
@@ -413,24 +438,21 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                     placement.eval_at == Some(EvalAt::Loop(self.join_index))
                 }
             })
-            .map(|(cond, _)| cond)
-        {
-            let any_index_method = *placements.any_index_method.get_or_init(|| {
-                crate::translate::optimizer::any_table_has_index_method(
-                    placements.table_references,
-                    resolver,
-                )
-            });
-            emit_where_term(
-                self.program,
-                placements.table_references,
-                cond,
-                self.condition_fail_target,
-                any_index_method,
-                resolver,
-            )?;
-        }
-
-        Ok(())
+            .map(|(cond, _)| cond);
+        emit_where_terms(
+            self.program,
+            placements.table_references,
+            conditions,
+            self.condition_fail_target,
+            || {
+                *placements.any_index_method.get_or_init(|| {
+                    crate::translate::optimizer::any_table_has_index_method(
+                        placements.table_references,
+                        resolver,
+                    )
+                })
+            },
+            resolver,
+        )
     }
 }

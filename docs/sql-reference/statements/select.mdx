@@ -675,6 +675,21 @@ ORDER BY p.price DESC
 LIMIT 20;
 ```
 
+## Row Identifier in the PostgreSQL Frontend
+
+In the PostgreSQL frontend, `__turso_rowid` reads the row id of a table, a `bigint`. `SELECT *` does not return it. Use it in a predicate or in `RETURNING` to name one row, also in a table without a primary key:
+
+```sql
+CREATE TABLE t (a int);
+INSERT INTO t VALUES (1), (1);
+SELECT __turso_rowid, a FROM t;                                     -- 1 | 1  and  2 | 1
+DELETE FROM t WHERE __turso_rowid = 2 RETURNING __turso_rowid, a;   -- 2 | 1
+```
+
+A search by row id finds the row directly. `__turso_rowid = ANY ($1)` reads the whole table. Use `__turso_rowid IN (SELECT unnest($1::bigint[]))` instead.
+
+A statement cannot write the row id, and no column can have the name `__turso_rowid` (SQLSTATE `0A000`). When a table has a primary key of one `smallint`, `integer` or `bigint` column, the row id is the key. `rowid` is an ordinary name in this frontend: `SELECT rowid FROM t` fails with SQLSTATE `42703` when the table has no column with that name.
+
 ## PostgreSQL Catalog Queries
 
 `pg_catalog.pg_class` lists public-schema sequences with `relkind = 'S'`,
@@ -688,14 +703,15 @@ The catalog currently returns no rows. Select `tableoid` explicitly; it is
 not included in `SELECT *`. The catalog has the columns of PostgreSQL 18, and
 `pg_attribute` lists them.
 
-`pg_catalog.pg_trigger` has the columns of PostgreSQL 18, such as `tgparentid`
-for parent-trigger lookup during `pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
-must be selected explicitly and is not included in `SELECT *`. This catalog
-currently returns no rows.
+`pg_catalog.pg_trigger` has a row for each trigger of `CREATE TRIGGER`, with
+the columns of PostgreSQL 18, such as `tgparentid` for parent-trigger lookup
+during `pg_dump` discovery. It also exposes the hidden system column
+`tableoid`, which must be selected explicitly and is not included in
+`SELECT *`.
 
-`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL for
-missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
-supported, so no trigger definitions are available.
+`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` give the
+`CREATE TRIGGER` statement of a trigger, as PostgreSQL writes it. They return
+NULL for missing trigger OIDs and NULL arguments.
 
 `pg_partition_ancestors(regclass)` works in the `FROM` clause and in a select
 list. It returns no rows, because partitioned tables are not supported.

@@ -198,6 +198,41 @@ fn recovery_reads_an_index_on_an_enum_column_of_the_log() {
     );
 }
 
+/// The log adds labels to an enum between writes to an index on it. A label that sorts
+/// before an older one is refused while an index uses the enum, so the test drops the table
+/// first and creates it again after.
+#[test]
+fn recovery_reads_an_index_on_an_enum_that_the_log_adds_labels_to() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (id int, m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'ok')",
+        ],
+        &[
+            "INSERT INTO t VALUES (2, 'sad')",
+            "ALTER TYPE mood ADD VALUE 'happy'",
+            "INSERT INTO t VALUES (3, 'happy')",
+            "DELETE FROM t WHERE m = 'ok'",
+            "DROP TABLE t",
+            "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+            "CREATE TABLE t (id int, m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'happy'), (2, 'ok'), (3, 'meh'), (4, 'sad')",
+            "CREATE TABLE u (a int)",
+            "DELETE FROM t WHERE m = 'ok'",
+        ],
+        &[
+            ("SELECT id FROM t ORDER BY m", "4 ; 3 ; 1"),
+            ("SELECT id FROM t WHERE m > 'sad' ORDER BY m", "3 ; 1"),
+        ],
+        &[(
+            "INSERT INTO t VALUES (9, 'meh')",
+            "23505",
+            "duplicate key value violates unique constraint \"t_m_key\"",
+        )],
+    );
+}
+
 const ENUM_INDEX_QUERIES: &[(&str, &str)] = &[
     (
         "SELECT id, m::text AS label FROM t WHERE m > 'sad' ORDER BY m, id",
@@ -289,6 +324,30 @@ fn recovery_reads_a_table_of_an_enum_when_the_catalog_tables_are_in_the_log() {
     assert_eq!(rows(&conn, "SELECT a::text FROM s.t"), "ok");
 }
 
+#[test]
+fn row_id_finds_rows_after_mvcc_recovery() {
+    check_reopen(
+        &[
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1), (1), (1)",
+        ],
+        &[
+            "DELETE FROM t WHERE __turso_rowid = 2",
+            "UPDATE t SET a = 3 WHERE __turso_rowid = 3",
+            "INSERT INTO t VALUES (4)",
+        ],
+        &[
+            (
+                "SELECT __turso_rowid, a FROM t ORDER BY __turso_rowid",
+                "1|1 ; 3|3 ; 4|4",
+            ),
+            ("SELECT a FROM t WHERE __turso_rowid = 3", "3"),
+            ("SELECT a FROM t WHERE __turso_rowid = 2", ""),
+        ],
+        &[],
+    );
+}
+
 /// Runs `file` and checkpoints it, then runs `log`, which stays in the log. Checks `queries`
 /// and `errors` before and after a reopen.
 fn check_reopen(
@@ -319,7 +378,7 @@ fn check_reopen(
         for (sql, sqlstate, message) in errors {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (*sqlstate, *message),
                 "{when}: {sql}"
             );

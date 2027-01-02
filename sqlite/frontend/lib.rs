@@ -11,13 +11,13 @@ use std::sync::Arc;
 use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, DialectFacts,
-    DialectTyper, ExistsQuery, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog,
-    Visibility, SQLITE_FACTS,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, DialectFacts,
+    DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext, SqliteCatalog,
+    TriggerCondition, Visibility, SQLITE_FACTS,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
+use turso_core::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
-use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::trigger_body::{FiringEvent, TriggerBodyBuilder};
 use turso_core::{
     Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
     Result, ScalarFunc, Value,
@@ -32,6 +32,21 @@ pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+        event: &FiringEvent<'_>,
+    ) -> Vec<Arc<Trigger>> {
+        // A SQLite database keeps its triggers in sqlite_schema.
+        schema
+            .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event))
+            .cloned()
+            .collect()
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
@@ -45,15 +60,29 @@ impl Dialect for SqliteDialect {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
         // A SQLite trigger runs its commands in their order.
-        for command in &trigger.commands {
+        for command in &SqliteTriggerData::of(trigger).commands {
             let statement = trigger_cmd_to_stmt(command, builder);
             builder.append_statement(statement)?;
         }
         Ok(())
+    }
+
+    fn trigger_condition(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>> {
+        // As in SQLite's codeRowTrigger, the names of the condition are
+        // resolved when the trigger fires, and not at CREATE TRIGGER.
+        let when_clause = SqliteTriggerData::of(trigger).when_clause.clone();
+        Ok(when_clause.map(TriggerCondition::Written))
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -99,30 +128,6 @@ impl Dialect for SqliteDialect {
         error.into_sqlite_error()
     }
 
-    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        reject_postgres_table_sql(sql)?;
-        BTreeTable::from_stored_sql(self, sql, root_page, false)
-    }
-
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        reject_postgres_table_sql(sql)?;
-        parse_table_sql_ast(self, sql)
-    }
-
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        reject_postgres_table_sql(sql)?;
-        table_sql_for_replay(self, sql)
-    }
-
-    fn format_table_sql(
-        &self,
-        _input: &str,
-        tbl_name: &QualifiedName,
-        body: &CreateTableBody,
-    ) -> Result<String> {
-        format_table_sql(tbl_name, body)
-    }
-
     fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
@@ -130,51 +135,6 @@ impl Dialect for SqliteDialect {
         _typer: &dyn DialectTyper,
     ) -> Result<String> {
         unreachable!("a dialect without a typer records no calls")
-    }
-
-    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
-        turso_core::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    // Every stored table is engine text.
-    fn rewrite_stored_table_sql(
-        &self,
-        _sql: &str,
-        _change: &turso_core::dialect::TableChange<'_>,
-    ) -> Result<turso_core::dialect::StoredRewrite> {
-        Ok(turso_core::dialect::StoredRewrite::ByEngine)
-    }
-
-    fn format_index_sql(
-        &self,
-        _index: &turso_core::dialect::CreateIndex<'_>,
-        engine_sql: String,
-        _idx_name: &ast::Name,
-        _tbl_name: &ast::Name,
-    ) -> Result<String> {
-        Ok(engine_sql)
-    }
-
-    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
-        turso_core::dialect::parse_statement(self, sql)
-    }
-
-    // Every stored index is engine text.
-    fn rewrite_stored_index_sql(
-        &self,
-        _sql: &str,
-        _change: &turso_core::dialect::TableChange<'_>,
-    ) -> Result<turso_core::dialect::StoredRewrite> {
-        Ok(turso_core::dialect::StoredRewrite::ByEngine)
-    }
-
-    fn apply_schema_state_rows(
-        &self,
-        _schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.is_empty(), "the SQLite dialect has no state table");
-        Ok(())
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
@@ -212,25 +172,6 @@ impl Dialect for SqliteDialect {
 
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
         refusal.sqlite_error()
-    }
-
-    fn relation_name_in_messages(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        name: &str,
-    ) -> String {
-        name.to_string()
-    }
-
-    fn relation_dependents(
-        &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _name: &str,
-    ) -> Vec<Dependent> {
-        Vec::new()
     }
 
     fn is_catalog_relation(&self, _name: &str) -> bool {
@@ -337,6 +278,72 @@ impl Dialect for SqliteDialect {
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
     }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+impl turso_core::dialect::StoredSql for SqliteDialect {
+    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
+        reject_postgres_table_sql(sql)?;
+        BTreeTable::from_stored_sql(self, sql, root_page, false)
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        reject_postgres_table_sql(sql)?;
+        parse_table_sql_ast(self, sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        reject_postgres_table_sql(sql)?;
+        table_sql_for_replay(self, sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        _input: &str,
+        tbl_name: &QualifiedName,
+        body: &CreateTableBody,
+    ) -> Result<String> {
+        format_table_sql(tbl_name, body)
+    }
+
+    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
+    }
+
+    // Every stored table is engine text.
+    fn rewrite_stored_table_sql(
+        &self,
+        _sql: &str,
+        _change: &turso_core::dialect::TableChange<'_>,
+    ) -> Result<turso_core::dialect::StoredRewrite> {
+        Ok(turso_core::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn format_index_sql(
+        &self,
+        _index: &turso_core::dialect::CreateIndex<'_>,
+        engine_sql: String,
+        _idx_name: &ast::Name,
+        _tbl_name: &ast::Name,
+    ) -> Result<String> {
+        Ok(engine_sql)
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        turso_core::dialect::parse_statement(self, sql)
+    }
+
+    // Every stored index is engine text.
+    fn rewrite_stored_index_sql(
+        &self,
+        _sql: &str,
+        _change: &turso_core::dialect::TableChange<'_>,
+    ) -> Result<turso_core::dialect::StoredRewrite> {
+        Ok(turso_core::dialect::StoredRewrite::ByEngine)
+    }
 }
 
 /// SQLite accepts each of these statements, except a name of a table as a value.
@@ -356,21 +363,31 @@ impl DialectChecks for SqliteDialect {
 
     /// SQLite accepts every foreign key target, without looking it up. A
     /// write with foreign keys on then fails with "foreign key mismatch".
-    fn check_foreign_key_target<'a>(
+    fn check_new_foreign_key(
         &self,
-        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        _schema: &Schema,
+        _key: &ForeignKey,
+        _table: &BTreeTable,
+        _references_new_table: bool,
+        _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
         Ok(())
     }
 
-    fn check_drop_of_used_relation(
+    fn check_removal(
         &self,
         _connection: &Connection,
         _namespace: turso_core::NamespaceRef,
-        _dropped: turso_core::dialect::DroppedRelation<'_>,
-        sequence_uses: &dyn Fn() -> Result<()>,
+        removal: Removal<'_>,
     ) -> Result<()> {
-        sequence_uses()
+        match removal {
+            Removal::Sequence { check_calls, .. } => check_calls(),
+            Removal::Table(_)
+            | Removal::View(_)
+            | Removal::Index(_)
+            | Removal::Column { .. }
+            | Removal::AllRows(_) => Ok(()),
+        }
     }
 
     /// User tables are in the root namespace, and a statement may read the schema table.
@@ -387,11 +404,11 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_missing_key_column(&self, _column: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_repeated_key_column(&self, _column: &str, _is_primary_key: bool) -> Result<()> {
+    fn check_key_columns(
+        &self,
+        _new_table: Option<&BTreeTable>,
+        _key: &turso_core::schema::UniqueSet,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -417,38 +434,28 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_truncate(
+    fn check_column_change(
         &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _table: &str,
-        _dependents: &[Dependent],
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_index_removal(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _index: &Index,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_removal(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
         _table: &BTreeTable,
-        _column_index: usize,
+        _column: &str,
+        _change: &ast::ColumnChange,
     ) -> Result<()> {
         Ok(())
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_second_row_of_scalar_subquery(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_do_update_of_written_row(&self) -> Result<()> {
         Ok(())
     }
 
@@ -463,6 +470,10 @@ impl DialectChecks for SqliteDialect {
         _terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
+        Err(refusal.sqlite_error())
     }
 
     // Core already refuses a non-deterministic function in a schema expression, as SQLite does:

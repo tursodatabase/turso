@@ -1,0 +1,144 @@
+# The order of the checks of a new foreign key, for a role that may not reference the table. The
+# referenced columns and their unique key come first, then the privilege, and then the number and the
+# types of the columns.
+# PostgreSQL roles belong to the whole server, not to one database, so every
+# test uses its own role names.
+
+@database :memory:
+
+test create-table-checks-the-privilege-before-a-column-count {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_1;
+    GRANT CREATE ON SCHEMA public TO fkp_role_1;
+    SET ROLE fkp_role_1;
+    CREATE TABLE fkp_c (x int, y text, FOREIGN KEY (x) REFERENCES fkp_p (a, b));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table fkp_p
+}
+
+test alter-table-checks-the-privilege-before-a-column-count {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_2;
+    GRANT CREATE ON SCHEMA public TO fkp_role_2;
+    SET ROLE fkp_role_2;
+    CREATE TABLE fkp_c (x int, y text);
+    ALTER TABLE fkp_c ADD FOREIGN KEY (x) REFERENCES fkp_p (a, b);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table fkp_p
+}
+
+test create-table-checks-the-privilege-before-column-types {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_3;
+    GRANT CREATE ON SCHEMA public TO fkp_role_3;
+    SET ROLE fkp_role_3;
+    CREATE TABLE fkp_c (x int, y text, FOREIGN KEY (x, y) REFERENCES fkp_p (a, b));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table fkp_p
+}
+
+test alter-table-checks-the-privilege-before-column-types {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_4;
+    GRANT CREATE ON SCHEMA public TO fkp_role_4;
+    SET ROLE fkp_role_4;
+    CREATE TABLE fkp_c (x int, y text);
+    ALTER TABLE fkp_c ADD FOREIGN KEY (x, y) REFERENCES fkp_p (a, b);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table fkp_p
+}
+
+test create-table-checks-the-privilege-after-a-missing-unique-key {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_5;
+    GRANT CREATE ON SCHEMA public TO fkp_role_5;
+    SET ROLE fkp_role_5;
+    CREATE TABLE fkp_c (x int, y text, FOREIGN KEY (x) REFERENCES fkp_p (a));
+}
+@sqlstate 42830
+expect error {
+    there is no unique constraint matching given keys for referenced table "fkp_p"
+}
+
+test alter-table-checks-the-privilege-after-a-missing-unique-key {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_6;
+    GRANT CREATE ON SCHEMA public TO fkp_role_6;
+    SET ROLE fkp_role_6;
+    CREATE TABLE fkp_c (x int, y text);
+    ALTER TABLE fkp_c ADD FOREIGN KEY (x) REFERENCES fkp_p (a);
+}
+@sqlstate 42830
+expect error {
+    there is no unique constraint matching given keys for referenced table "fkp_p"
+}
+
+test create-table-checks-the-privilege-after-a-missing-column {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_7;
+    GRANT CREATE ON SCHEMA public TO fkp_role_7;
+    SET ROLE fkp_role_7;
+    CREATE TABLE fkp_c (x int, y text, FOREIGN KEY (x) REFERENCES fkp_p (zz));
+}
+@sqlstate 42703
+expect error {
+    column "zz" referenced in foreign key constraint does not exist
+}
+
+test alter-table-checks-the-privilege-after-a-missing-column {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_8;
+    GRANT CREATE ON SCHEMA public TO fkp_role_8;
+    SET ROLE fkp_role_8;
+    CREATE TABLE fkp_c (x int, y text);
+    ALTER TABLE fkp_c ADD FOREIGN KEY (x) REFERENCES fkp_p (zz);
+}
+@sqlstate 42703
+expect error {
+    column "zz" referenced in foreign key constraint does not exist
+}
+
+test create-table-checks-the-privilege-after-a-missing-primary-key {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_9;
+    GRANT CREATE ON SCHEMA public TO fkp_role_9;
+    SET ROLE fkp_role_9;
+    CREATE TABLE fkp_c (x int, y text, FOREIGN KEY (x) REFERENCES fkp_p);
+}
+@sqlstate 42704
+expect error {
+    there is no primary key for referenced table "fkp_p"
+}
+
+test alter-table-checks-the-privilege-after-a-missing-primary-key {
+    CREATE TABLE fkp_p (a int, b int, UNIQUE (a, b));
+    CREATE ROLE fkp_role_10;
+    GRANT CREATE ON SCHEMA public TO fkp_role_10;
+    SET ROLE fkp_role_10;
+    CREATE TABLE fkp_c (x int, y text);
+    ALTER TABLE fkp_c ADD FOREIGN KEY (x) REFERENCES fkp_p;
+}
+@sqlstate 42704
+expect error {
+    there is no primary key for referenced table "fkp_p"
+}
+
+test create-table-checks-the-privilege-before-an-action-on-a-generated-column {
+    CREATE TABLE fkp_p (a int PRIMARY KEY);
+    CREATE ROLE fkp_role_11;
+    GRANT CREATE ON SCHEMA public TO fkp_role_11;
+    SET ROLE fkp_role_11;
+    CREATE TABLE fkp_c (x int, g int GENERATED ALWAYS AS (x + 1) STORED REFERENCES fkp_p ON DELETE SET NULL);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table fkp_p
+}

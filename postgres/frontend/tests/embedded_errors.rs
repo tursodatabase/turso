@@ -721,6 +721,43 @@ fn upsert_do_update_unique_violation_reports_structured_fields() {
 }
 
 #[test]
+fn upsert_do_update_primary_key_violation_reports_structured_fields() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1), (2, 2)").unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET id = 2",
+    );
+    assert_eq!(e.sqlstate, "23505");
+    let cv = constraint_violation(&e);
+    assert_eq!(cv.constraint_name.as_deref(), Some("t_pkey"));
+    assert_eq!(cv.table_name.as_deref(), Some("t"));
+    assert_eq!(cv.detail.as_deref(), Some("Key (id)=(2) already exists."));
+}
+
+#[test]
+fn upsert_that_writes_a_row_twice_has_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "INSERT INTO t VALUES (1, 1), (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+    );
+    assert_eq!(e.sqlstate, "21000");
+    assert_eq!(
+        e.message,
+        "ON CONFLICT DO UPDATE command cannot affect row a second time"
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")
+    );
+}
+
+#[test]
 fn foreign_key_update_keeps_key_values_when_later_rows_reuse_registers() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")
@@ -1576,6 +1613,27 @@ fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
     }
 }
 
+/// A BEFORE INSERT trigger reads NULL in NEW for a key that the statement does not give, and
+/// the statement checks the key after the triggers. The expected text is PostgreSQL 18's.
+#[test]
+fn not_null_detail_shows_the_null_key_that_a_before_insert_trigger_read() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, b int)",
+        "CREATE FUNCTION copy_id() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.b := COALESCE(NEW.id, 0); RETURN NEW; END $$",
+        "CREATE TRIGGER t_copy BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_id()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "INSERT INTO t (b) VALUES (5)");
+    assert_eq!(e.sqlstate, "23502", "{e}");
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some("Failing row contains (null, 0).")
+    );
+}
+
 /// Values longer than 64 bytes are cut. Each expected text is PostgreSQL 18's.
 #[test]
 fn constraint_details_write_values_with_the_output_function_of_their_type() {
@@ -2028,7 +2086,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.set_query_timeout_override(Some(Some(std::time::Duration::from_nanos(1))));
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to statement timeout")
     );
 
@@ -2036,7 +2094,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.interrupt();
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to user request")
     );
 }
@@ -2056,7 +2114,7 @@ fn a_write_in_a_read_only_transaction_names_its_command() {
         conn.execute("BEGIN READ ONLY").unwrap();
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (
                 "25006",
                 format!("cannot execute {command} in a read-only transaction").as_str()
@@ -3900,6 +3958,110 @@ fn removal_of_what_a_foreign_key_needs_reports_postgres_message_detail_and_hint(
     );
 }
 
+/// The DETAIL names the keys in the order in which the statements made them.
+#[test]
+fn drop_index_names_each_foreign_key_that_depends_on_the_index() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE p (id int, code int)",
+        "CREATE UNIQUE INDEX p_code_uq ON p (code)",
+        "CREATE TABLE c1 (code int REFERENCES p (code))",
+        "CREATE TABLE c0 (code int)",
+        "CREATE TABLE c2 (code int REFERENCES p (code))",
+        "ALTER TABLE c0 ADD CONSTRAINT late FOREIGN KEY (code) REFERENCES p (code)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DROP INDEX p_code_uq");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c1_code_fkey on table c1 depends on index p_code_uq\n\
+             constraint c2_code_fkey on table c2 depends on index p_code_uq\n\
+             constraint late on table c0 depends on index p_code_uq"
+        )
+    );
+}
+
+/// The error comes from the check of the key, before the foreign key reads the columns of the key.
+/// tursopg has no system columns.
+#[test]
+fn foreign_key_to_a_key_of_its_own_table_with_a_missing_column_fails_for_the_key() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (ctid))",
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (a, ctid))",
+        "CREATE TABLE t (a int, b int REFERENCES t (a), UNIQUE (ctid))",
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (zz))",
+        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (zz) REFERENCES t)",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "42703", "{sql}");
+    }
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)";
+    assert_eq!(exec_err(&conn, sql).sqlstate, "0A000");
+}
+
+/// PostgreSQL drops both keys with the column. tursopg cannot drop a key.
+#[test]
+fn drop_column_names_each_foreign_key_that_has_the_column_on_both_sides() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE s (t int, id int, up int, down int, UNIQUE (t, id), \
+         CONSTRAINT z FOREIGN KEY (t, up) REFERENCES s (t, id))",
+        "ALTER TABLE s ADD CONSTRAINT a FOREIGN KEY (t, down) REFERENCES s (t, id)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "ALTER TABLE s DROP COLUMN t");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint z on table s depends on column t\n\
+             constraint a on table s depends on column t"
+        )
+    );
+}
+
+/// The DETAIL has the keys in the order in which they were made, not in the order of their tables.
+#[test]
+fn drop_index_names_each_foreign_key_that_only_the_index_checks() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE p (a int, b int)",
+        "CREATE UNIQUE INDEX u1 ON p (b, a)",
+        "CREATE UNIQUE INDEX u2 ON p (a, b)",
+        "CREATE TABLE c0 (x int, y int)",
+        "CREATE TABLE c1 (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b))",
+        "ALTER TABLE c0 ADD CONSTRAINT late FOREIGN KEY (x, y) REFERENCES p (a, b)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DROP INDEX u2");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c1_x_y_fkey on table c1 is checked with index u2\n\
+             constraint late on table c0 is checked with index u2"
+        )
+    );
+}
+
+/// A view of information_schema has no pg_class row. The search for foreign keys must not need one.
+#[test]
+fn truncate_of_a_view_of_information_schema_is_refused() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    for sql in [
+        "TRUNCATE information_schema.tables",
+        "TRUNCATE t, information_schema.tables",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "42809", "{sql}");
+    }
+}
+
 /// A DROP INDEX prepared before a foreign key uses the index compiles again
 /// when it runs. It must refuse, because without the index each later write
 /// to the child table fails with "foreign key mismatch".
@@ -3967,8 +4129,38 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     ] {
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (sqlstate, message),
+            "{sql}"
+        );
+    }
+}
+
+/// A parse error keeps the HINT of PostgreSQL (PG 18.7).
+#[test]
+fn parse_errors_have_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    for (sql, sqlstate, hint) in [
+        (
+            r"SELECT U&'\zz'",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+        (
+            r"SELECT E'\u12'",
+            "22025",
+            r"Unicode escapes must be \uXXXX or \UXXXXXXXX.",
+        ),
+        (
+            r"CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM U&'\zz'; RETURN NEW; END $$",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+    ] {
+        let error = exec_err(&conn, sql);
+        assert_eq!(
+            (error.sqlstate.as_str(), error.hint.as_deref()),
+            (sqlstate, Some(hint)),
             "{sql}"
         );
     }
@@ -4038,6 +4230,33 @@ fn a_type_that_an_index_converts_to_is_not_dropped() {
     }
 }
 
+/// DROP SCHEMA ... CASCADE cannot drop a column of another schema. Its error names the
+/// schema, and its DETAIL lists each object that depends on a type of the schema.
+#[test]
+fn drop_schema_cascade_lists_the_objects_that_use_its_types() {
+    let (_io, conn) = pg_connection();
+    for statement in [
+        "CREATE SCHEMA s",
+        "CREATE DOMAIN s.a AS int",
+        "CREATE DOMAIN s.b AS int",
+        "CREATE TABLE t (x s.a)",
+    ] {
+        conn.execute(statement).unwrap();
+    }
+    let e = exec_err(&conn, "DROP SCHEMA s CASCADE");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.message,
+        "DROP SCHEMA \"s\" CASCADE is not supported when an object of another schema depends \
+         on an object of the schema"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("column x of table t depends on type s.a")
+    );
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+}
+
 /// DROP TYPE lists each object that uses the type, in PostgreSQL's order: the
 /// uses of the array type first, and an object that uses another dependent
 /// after that dependent.
@@ -4102,7 +4321,8 @@ fn drop_type_lists_the_objects_that_use_the_type() {
 }
 
 /// DROP FUNCTION lists each object that uses the function, in PostgreSQL's
-/// order. With several functions, the uses of the last one come first.
+/// order. With several functions, the uses of the last one come first. DROP
+/// SCHEMA lists the functions of the schema with their uses.
 #[test]
 fn drop_function_lists_the_objects_that_use_the_function() {
     for (statements, drop, message, detail) in [
@@ -4132,6 +4352,22 @@ fn drop_function_lists_the_objects_that_use_the_function() {
             "default value for column b of table t depends on function g()\n\
              default value for column a of table t depends on function f()",
         ),
+        (
+            &[
+                "CREATE SCHEMA app",
+                "CREATE FUNCTION app.f() RETURNS trigger LANGUAGE plpgsql \
+                 AS 'BEGIN RETURN NEW; END'",
+                "CREATE FUNCTION app.g() RETURNS trigger LANGUAGE plpgsql \
+                 AS 'BEGIN RETURN NEW; END'",
+                "CREATE TABLE t (a int)",
+                "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION app.f()",
+            ][..],
+            "DROP SCHEMA app",
+            "cannot drop schema app because other objects depend on it",
+            "function app.f() depends on schema app\n\
+             trigger tr on table t depends on function app.f()\n\
+             function app.g() depends on schema app",
+        ),
     ] {
         let (_io, conn) = pg_connection();
         for statement in statements {
@@ -4141,6 +4377,80 @@ fn drop_function_lists_the_objects_that_use_the_function() {
         assert_eq!(e.sqlstate, "2BP01");
         assert_eq!(e.message, message);
         assert_eq!(e.detail.as_deref(), Some(detail));
+    }
+}
+
+/// DROP SCHEMA lists the objects of the schema and the objects that use them, in PostgreSQL's
+/// order. It does not list the parts of a table of the schema.
+#[test]
+fn drop_schema_lists_the_objects_of_the_schema() {
+    for (statements, detail) in [
+        (
+            &[
+                "CREATE TABLE s.t (id serial PRIMARY KEY, a int DEFAULT 3 CHECK (a > 0))",
+                "CREATE INDEX ti ON s.t (a)",
+                "CREATE SEQUENCE s.q",
+                "CREATE TYPE s.m AS ENUM ('x')",
+                "CREATE DOMAIN s.d AS int CHECK (VALUE > 0)",
+                "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "CREATE TABLE u (m s.m, n int DEFAULT s.f(), t int REFERENCES s.t)",
+            ][..],
+            "table s.t depends on schema s\n\
+             constraint u_t_fkey on table u depends on table s.t\n\
+             sequence s.q depends on schema s\n\
+             type s.m depends on schema s\n\
+             column m of table u depends on type s.m\n\
+             type s.d depends on schema s\n\
+             function s.f() depends on schema s\n\
+             default value for column n of table u depends on function s.f()",
+        ),
+        (
+            &[
+                "CREATE SEQUENCE s.q",
+                "CREATE TYPE s.m AS ENUM ('x')",
+                "CREATE DOMAIN s.d AS int CHECK (VALUE > 0)",
+                "CREATE TABLE s.t (
+                    id int GENERATED ALWAYS AS IDENTITY,
+                    m s.m,
+                    d s.d[],
+                    g int GENERATED ALWAYS AS (1 + 1) STORED
+                )",
+                "CREATE INDEX ti ON s.t (m)",
+                "ALTER SEQUENCE s.q OWNED BY s.t.id",
+                "CREATE SEQUENCE s.r",
+                "ALTER SEQUENCE s.r OWNED BY s.t.id",
+                "CREATE TABLE s.c (a int, b int GENERATED ALWAYS AS (a + 1) STORED)",
+            ][..],
+            "type s.m depends on schema s\n\
+             type s.d depends on schema s\n\
+             table s.t depends on schema s\n\
+             table s.c depends on schema s",
+        ),
+        (
+            &[
+                "CREATE EXTENSION pgcrypto SCHEMA s",
+                "CREATE TABLE u (a uuid DEFAULT s.gen_random_uuid())",
+            ][..],
+            "extension pgcrypto depends on schema s\n\
+             default value for column a of table u depends on function s.gen_random_uuid()",
+        ),
+    ] {
+        let (_io, conn) = pg_connection();
+        conn.execute("CREATE SCHEMA s").unwrap();
+        for statement in statements {
+            conn.execute(statement).unwrap();
+        }
+        let e = exec_err(&conn, "DROP SCHEMA s");
+        assert_eq!(e.sqlstate, "2BP01");
+        assert_eq!(
+            e.message,
+            "cannot drop schema s because other objects depend on it"
+        );
+        assert_eq!(e.detail.as_deref(), Some(detail));
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("Use DROP ... CASCADE to drop the dependent objects too.")
+        );
     }
 }
 

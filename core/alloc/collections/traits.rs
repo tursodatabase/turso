@@ -38,6 +38,32 @@ pub trait TursoVecExt<T>: Sized {
     fn try_push(&mut self, value: T) -> Result<(), TryReserveError>;
 }
 
+/// A buffer that can give its spare room back to the allocator.
+pub(crate) trait DropSpareRoom {
+    /// Shrinks the buffer to its content. A buffer with less than
+    /// [MIN_ROOM_TO_SHRINK] bytes of spare room keeps it, because the memory is
+    /// not worth a call of the allocator.
+    fn drop_spare_room(&mut self);
+}
+
+const MIN_ROOM_TO_SHRINK: usize = 1024;
+
+impl DropSpareRoom for crate::alloc::String {
+    fn drop_spare_room(&mut self) {
+        if self.capacity() - self.len() >= MIN_ROOM_TO_SHRINK {
+            self.shrink_to_fit();
+        }
+    }
+}
+
+impl DropSpareRoom for crate::alloc::Vec<u8> {
+    fn drop_spare_room(&mut self) {
+        if self.capacity() - self.len() >= MIN_ROOM_TO_SHRINK {
+            self.shrink_to_fit();
+        }
+    }
+}
+
 pub trait TursoVecInExt<T, A>: Sized {
     fn new_in(alloc: A) -> Self;
     fn with_capacity_in(capacity: usize, alloc: A) -> Self;

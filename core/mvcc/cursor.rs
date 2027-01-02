@@ -7,7 +7,7 @@ use turso_macros::spec;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    RowKey, RowVersions, SortableIndexKey, TransactionState, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -603,7 +603,7 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// type, read before the MVCC peek was taken.
     /// See [`Self::mvcc_head_is_stale`].
     mvcc_peek_epoch: u64,
-    /// The write counter and the abort flag of the cursor's transaction. See
+    /// The state, the write counter and the abort flag of the cursor's transaction. See
     /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
     tx_shared: Arc<TxSharedState>,
     /// The value of the write counter before the MVCC peek was taken.
@@ -797,6 +797,19 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 row_id,
                 versions,
             } => {
+                // Each move of the cursor invalidates the record. While the cursor stays on
+                // the row, only a write of the own transaction or its end can change what
+                // the cursor sees.
+                let has_current_record = self
+                    .reusable_immutable_record
+                    .as_ref()
+                    .is_some_and(|record| !record.is_invalidated())
+                    && self.tx_shared.writes.load(AtomicOrdering::SeqCst)
+                        == self.mvcc_peek_tx_writes
+                    && self.tx_shared.state == TransactionState::Active;
+                if has_current_record {
+                    return Ok(IOResult::Done(self.reusable_immutable_record.as_ref()));
+                }
                 if self.reusable_immutable_record.is_none() {
                     // Each read below reserves the size of its row, so an empty record
                     // gets the room of the first row, not a guess.
@@ -2038,14 +2051,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         panic!("RowKey::Record requires Index cursor type");
                     };
                     if index_info.has_rowid {
-                        match sortable_key.key.last_value() {
-                            Some(Ok(crate::types::ValueRef::Numeric(
-                                crate::numeric::Numeric::Integer(rowid),
-                            ))) => Some(rowid),
-                            _ => {
-                                crate::bail_parse_error!("Failed to parse rowid from index record")
-                            }
-                        }
+                        Some(crate::types::index_rowid(sortable_key.key.get_payload())?)
                     } else {
                         crate::bail_parse_error!("Indexes without rowid are not supported in MVCC");
                     }
@@ -2216,7 +2222,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         let row_id = match key {
             BTreeKey::TableRowId((rowid, _)) => RowID::new(self.table_id, RowKey::Int(*rowid)),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
                     panic!("BTreeKey::IndexKey requires Index cursor type");
                 };
@@ -2245,7 +2251,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 )
             }
             MvccCursorType::Index(_) => {
-                let BTreeKey::IndexKey(_) = key else {
+                let (BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_)) = key else {
                     return Err(LimboError::InternalError(
                         "Index cursor requires an IndexKey".to_string(),
                     )

@@ -1,7 +1,8 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
-use crate::error::SQLITE_ERROR;
+use crate::error::LimboError;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
+use crate::security::permission::Object;
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
@@ -22,7 +23,6 @@ use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
-use compact_str::CompactString;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
@@ -155,11 +155,13 @@ pub(super) fn bind_delete(
 
     let target = &bound.tables.joined_tables()[0];
     let mut reads_target_columns = roles::columns_read_of(
+        &resolver.typing,
         target.internal_id,
         bound.predicates.iter().map(|term| &term.expr),
         &bound.where_subqueries,
     )?;
     reads_target_columns.add(&roles::columns_read_of(
+        &resolver.typing,
         target.internal_id,
         bound.returning.columns.iter().map(|column| &column.expr),
         &bound.returning.subqueries,
@@ -176,20 +178,21 @@ pub(super) fn bind_delete(
     );
 
     if truncate {
-        let dependents = crate::translate::view::dependents_outside_removal(
+        // PostgreSQL checks the privilege first, so the refusal of a removal does not tell a role
+        // without it which table has a foreign key to this one.
+        roles::check_privilege(
             resolver,
             connection,
             target.namespace,
             &lowercase_name,
-        );
-        resolver.with_schema(target.namespace.database_id, |schema| {
-            connection.dialect().checks().check_truncate(
-                schema,
-                target.namespace.id,
-                &lowercase_name,
-                &dependents,
-            )
-        })?;
+            ast::Privilege::Truncate,
+            || Object::Table(lowercase_name.to_string()),
+        )?;
+        connection.dialect().checks().check_removal(
+            connection,
+            target.namespace,
+            crate::dialect::Removal::AllRows(&lowercase_name),
+        )?;
     }
 
     let mut commands = vec![command];
@@ -298,10 +301,9 @@ pub(super) fn emit_delete_of_dropped_table(
                 cursor_id,
                 pc_if_empty: is_empty,
             });
-            program.emit_halt_err(
-                SQLITE_ERROR,
-                CompactString::const_new("foreign keys on WITHOUT ROWID tables are not supported"),
-            );
+            program.emit_halt_err(LimboError::SqlError(
+                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
+            ));
             program.preassign_label_to_next_insn(is_empty);
             program.emit_insn(Insn::Close { cursor_id });
         }
@@ -541,9 +543,12 @@ fn prepare_delete_plan(
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
     // on the target table -- presumably due to lack of static analysis capabilities to determine whether it's safe
     // to skip the rowset materialization.
-    let has_delete_triggers = btree_table_for_triggers
-        .as_ref()
-        .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
+    // TRUNCATE is a statement of PostgreSQL, which never fires row triggers
+    // for it.
+    let has_delete_triggers = command != Command::Truncate
+        && btree_table_for_triggers
+            .as_ref()
+            .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
 
     // A TRUNCATE of a dialect that runs no foreign key actions on table
     // removal does no foreign key work for the rows it deletes.
@@ -595,6 +600,7 @@ fn prepare_delete_plan(
         non_from_clause_subqueries,
         safety,
         checks_fks,
+        fires_triggers: has_delete_triggers,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
@@ -786,6 +792,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,

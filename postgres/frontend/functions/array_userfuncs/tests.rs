@@ -247,7 +247,7 @@ fn cat() {
         assert_eq!(
             report(cat(a, b)),
             (
-                "2202E",
+                "2202E".to_string(),
                 "cannot concatenate incompatible arrays".to_string(),
                 Some(format!(
                     "Arrays {detail} are not compatible for concatenation."
@@ -282,7 +282,7 @@ fn cat() {
     assert_eq!(
         report(cat(&ints("{1}"), &array("{1}", INT2OID))),
         (
-            "42804",
+            "42804".to_string(),
             "cannot concatenate incompatible arrays".to_string(),
             Some(
                 "Arrays with element types integer and smallint are not compatible for \

@@ -10,9 +10,9 @@ use turso_core::ast;
 use turso_core::dialect::{
     AggregateRequest, AssignTarget, BinaryExprSide, CallResolution, CallTarget, DeclaredType,
     DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc, DialectTableFunc,
-    DialectTyper, DomainConstraints, ExprClauseKind, ForeignKeyComparison, FunctionProperties,
-    HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily, ResultListUse,
-    ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
+    FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, NodeProperties,
+    OperatorFamily, ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -141,6 +141,10 @@ impl DialectTyper for PgTyper {
             },
             ..row
         }
+    }
+
+    fn node_properties(&self, node: &ast::Typed) -> NodeProperties {
+        crate::typing::clauses::node_properties(self, node)
     }
 
     fn call_schema_qualifier(&self, target: CallTarget) -> Option<String> {
@@ -367,9 +371,18 @@ impl DialectTyper for PgTyper {
 
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
         match request {
-            AggregateRequest::Function(function) => crate::runtime::aggregate_code(self, function),
+            AggregateRequest::Function(function) => {
+                crate::runtime::aggregate_code(self, function, false)
+            }
+            AggregateRequest::Moving(function) => {
+                crate::runtime::aggregate_code(self, function, true)
+            }
             AggregateRequest::ArraySubLink { column } => crate::runtime::array_sublink_code(column),
         }
+    }
+
+    fn window_func(&self, function: ast::FunctionId) -> Result<DialectWindowFunc> {
+        crate::runtime::window_func(self, function)
     }
 
     fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
@@ -644,12 +657,35 @@ impl StatementTyper for PgStatementTyper {
         self.0.resolve_call(call, context)
     }
 
+    fn check_window_frame(
+        &mut self,
+        frame: &ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.check_window_frame(frame, order_by, context)
+    }
+
+    fn window_frame_offset(
+        &mut self,
+        offset: &mut ast::Expr,
+        mode: ast::FrameMode,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.window_frame_offset(offset, mode, order_by, context)
+    }
+
     fn enter_sql_body(&mut self, function: ast::FunctionId) {
         self.0.enter_sql_body(function.0);
     }
 
     fn leave_sql_body(&mut self) {
         self.0.leave_sql_body();
+    }
+
+    fn simplify(&self, expr: &mut ast::Expr) {
+        self.0.simplify(expr);
     }
 
     fn finish_expr(
@@ -715,9 +751,11 @@ impl StatementTyper for PgStatementTyper {
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.0.function_columns(call, name, alias, columns, context)
+        self.0
+            .function_columns(call, name, alias, columns, clause, context)
     }
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {

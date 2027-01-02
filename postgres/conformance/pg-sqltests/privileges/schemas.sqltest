@@ -503,6 +503,28 @@ expect error {
     permission denied for schema public
 }
 
+test create-type-in-a-read-only-transaction-is-refused-before-its-privileges {
+    CREATE ROLE st_read_only_typer;
+    SET ROLE st_read_only_typer;
+    BEGIN READ ONLY;
+    CREATE TYPE public.st_read_only_mood AS ENUM ('happy');
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE TYPE in a read-only transaction
+}
+
+test create-domain-in-a-read-only-transaction-is-refused-before-its-privileges {
+    CREATE ROLE st_read_only_domain_creator;
+    SET ROLE st_read_only_domain_creator;
+    BEGIN READ ONLY;
+    CREATE DOMAIN public.st_read_only_domain AS int;
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE DOMAIN in a read-only transaction
+}
+
 @setup usage_objects
 test alter-table-of-another-owner-is-refused-before-its-column-type {
     CREATE ROLE st_column_adder;
@@ -1978,4 +2000,194 @@ test a-column-default-may-not-name-a-type-of-a-schema-without-usage {
 @sqlstate 42501
 expect error {
     permission denied for schema su
+}
+
+test select-into-reports-an-unknown-column-before-the-missing-create-privilege {
+    CREATE SCHEMA ps_into_col_s;
+    CREATE ROLE ps_into_col;
+    SET ROLE ps_into_col;
+    SELECT nocol INTO ps_into_col_s.x;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test select-into-without-the-create-privilege {
+    CREATE SCHEMA ps_into_s;
+    CREATE ROLE ps_into;
+    SET ROLE ps_into;
+    SELECT 1 AS a INTO ps_into_s.x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ps_into_s
+}
+
+test create-table-as-reports-a-taken-name-before-the-missing-create-privilege {
+    CREATE SCHEMA ps_ctas_s;
+    CREATE TABLE ps_ctas_s.t (a int);
+    CREATE ROLE ps_ctas;
+    SET ROLE ps_ctas;
+    CREATE TABLE ps_ctas_s.t AS SELECT 1 AS a;
+}
+@sqlstate 42P07
+expect error {
+    relation "t" already exists
+}
+
+test create-sequence-reports-a-wrong-option-before-the-missing-create-privilege {
+    CREATE SCHEMA ps_seq_s;
+    CREATE ROLE ps_seq;
+    SET ROLE ps_seq;
+    CREATE SEQUENCE ps_seq_s.x INCREMENT 0;
+}
+@sqlstate 22023
+expect error {
+    INCREMENT must not be zero
+}
+
+test create-table-reports-a-read-only-transaction-before-the-missing-create-privilege {
+    CREATE SCHEMA ps_ro_s;
+    CREATE ROLE ps_ro;
+    SET ROLE ps_ro;
+    BEGIN READ ONLY;
+    CREATE TABLE ps_ro_s.x (a int);
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE TABLE in a read-only transaction
+}
+
+test create-sequence-if-not-exists-reports-a-read-only-transaction-before-the-missing-create-privilege {
+    CREATE SCHEMA ps_ro_seq_s;
+    CREATE ROLE ps_ro_seq;
+    SET ROLE ps_ro_seq;
+    BEGIN READ ONLY;
+    CREATE SEQUENCE IF NOT EXISTS ps_ro_seq_s.x;
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE SEQUENCE in a read-only transaction
+}
+
+# PostgreSQL makes the sequence.
+@compat-gap "syntax:create-sequence"
+test create-temporary-sequence-if-not-exists-by-a-role-without-create {
+    CREATE ROLE ps_temp_seq;
+    SET ROLE ps_temp_seq;
+    CREATE TEMP SEQUENCE IF NOT EXISTS x;
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE TEMPORARY SEQUENCE is not supported
+}
+
+# With IF NOT EXISTS, a taken name skips the statement before the options are checked.
+test create-sequence-if-not-exists-of-a-taken-name-skips-a-wrong-option {
+    CREATE SCHEMA ps_seq_skip_s;
+    CREATE SEQUENCE ps_seq_skip_s.q;
+    CREATE ROLE ps_seq_skip;
+    GRANT USAGE, CREATE ON SCHEMA ps_seq_skip_s TO ps_seq_skip;
+    SET ROLE ps_seq_skip;
+    CREATE SEQUENCE IF NOT EXISTS ps_seq_skip_s.q INCREMENT 0;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test create-sequence-if-not-exists-of-a-free-name-reports-a-wrong-option {
+    CREATE SCHEMA ps_seq_free_s;
+    CREATE SEQUENCE ps_seq_free_s.q;
+    CREATE ROLE ps_seq_free;
+    GRANT USAGE, CREATE ON SCHEMA ps_seq_free_s TO ps_seq_free;
+    SET ROLE ps_seq_free;
+    CREATE SEQUENCE IF NOT EXISTS ps_seq_free_s.x INCREMENT 0;
+}
+@sqlstate 22023
+expect error {
+    INCREMENT must not be zero
+}
+
+test create-sequence-if-not-exists-of-a-taken-name-reports-the-missing-create-privilege-before-a-wrong-option {
+    CREATE SCHEMA ps_seq_no_taken_s;
+    CREATE SEQUENCE ps_seq_no_taken_s.q;
+    CREATE ROLE ps_seq_no_taken;
+    SET ROLE ps_seq_no_taken;
+    CREATE SEQUENCE IF NOT EXISTS ps_seq_no_taken_s.q INCREMENT 0;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ps_seq_no_taken_s
+}
+
+test create-sequence-if-not-exists-of-a-free-name-reports-the-missing-create-privilege-before-a-wrong-option {
+    CREATE SCHEMA ps_seq_no_free_s;
+    CREATE SEQUENCE ps_seq_no_free_s.q;
+    CREATE ROLE ps_seq_no_free;
+    SET ROLE ps_seq_no_free;
+    CREATE SEQUENCE IF NOT EXISTS ps_seq_no_free_s.x INCREMENT 0;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ps_seq_no_free_s
+}
+
+test create-sequence-reports-the-missing-create-privilege-before-a-taken-name {
+    CREATE SCHEMA ps_seq_plain_s;
+    CREATE SEQUENCE ps_seq_plain_s.q;
+    CREATE ROLE ps_seq_plain;
+    SET ROLE ps_seq_plain;
+    CREATE SEQUENCE ps_seq_plain_s.q;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema ps_seq_plain_s
+}
+
+test create-sequence-reports-a-wrong-option-before-a-taken-name {
+    CREATE SEQUENCE ps_seq_both;
+    CREATE SEQUENCE ps_seq_both INCREMENT 0;
+}
+@sqlstate 22023
+expect error {
+    INCREMENT must not be zero
+}
+
+test create-type-in-pg-catalog-by-a-role-without-create {
+    CREATE ROLE schemas_builtin_type_r;
+    SET ROLE schemas_builtin_type_r;
+    SET search_path = pg_catalog, public;
+    CREATE TYPE sp_x AS ENUM ('a');
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_catalog
+}
+
+test create-domain-in-pg-catalog-by-a-role-without-create {
+    CREATE ROLE schemas_builtin_domain_r;
+    SET ROLE schemas_builtin_domain_r;
+    SET search_path = pg_catalog, public;
+    CREATE DOMAIN sp_x AS int;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_catalog
+}
+
+test create-function-in-pg-catalog-by-a-role-without-create {
+    CREATE ROLE schemas_builtin_function_r;
+    SET ROLE schemas_builtin_function_r;
+    SET search_path = pg_catalog, public;
+    CREATE FUNCTION sp_x() RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_catalog
 }

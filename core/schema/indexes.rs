@@ -4,7 +4,7 @@ use crate::alloc::*;
 use crate::ast::ResolveType;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::Index;
-use crate::util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
+use crate::util::normalize_ident;
 use crate::{turso_assert, turso_debug_assert};
 
 /// The indexes of one namespace, by table, and the table of each index by
@@ -200,12 +200,7 @@ impl IndexGroup {
     fn of(index: &Index) -> Self {
         if index.on_conflict == Some(ResolveType::Replace) {
             Self::Replace
-        } else if index
-            .name
-            .as_str()
-            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        {
-            // CREATE INDEX refuses a name with this prefix.
+        } else if index.enforces_constraint() {
             Self::Automatic
         } else {
             Self::CreateIndex

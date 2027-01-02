@@ -5,7 +5,7 @@ use crate::functions::FixedSession;
 use crate::typing::Oid;
 use turso_core::security::roles::RoleId;
 use turso_core::{Connection, Numeric, Result, Value};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_NAME, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_OBJECT,
 };
@@ -72,7 +72,7 @@ pub(crate) fn parse_regclass(text: &str) -> Result<RegClassInput> {
         return Ok(RegClassInput::Oid(0));
     }
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-        return match input_function_call(&FixedSession::default(), OIDIN, text, 0, -1)? {
+        return match input_function_call(&FixedSession::default(), OIDIN, Some(text), 0, -1)? {
             Value::Numeric(Numeric::Integer(oid)) => Ok(RegClassInput::Oid(oid)),
             other => unreachable!("oidin gives an integer, not {other:?}"),
         };
@@ -115,13 +115,13 @@ pub(crate) fn parse_regclass(text: &str) -> Result<RegClassInput> {
 /// `regclassin` for a regclass constant, with the session's search_path and USAGE checks.
 pub(crate) fn regclass_oid_of_text(conn: &Connection, text: &str) -> Result<i64> {
     let session = crate::runtime::ConnectionSession::of(conn)?;
-    let oid = input_function_call(&session, REGCLASSIN, text, 0, -1)?;
+    let oid = input_function_call(&session, REGCLASSIN, Some(text), 0, -1)?;
     Ok(oid.as_int().expect("regclassin gives an oid"))
 }
 
 /// `regtypein` for a regtype constant, with the session's search_path and USAGE checks.
 pub(crate) fn regtype_oid_of_text(conn: &Connection, text: &str) -> Result<i64> {
     let session = crate::runtime::ConnectionSession::of(conn)?;
-    let oid = input_function_call(&session, REGTYPEIN, text, 0, -1)?;
+    let oid = input_function_call(&session, REGTYPEIN, Some(text), 0, -1)?;
     Ok(oid.as_int().expect("regtypein gives an oid"))
 }

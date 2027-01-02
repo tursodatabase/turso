@@ -53,7 +53,6 @@ expect {
 }
 
 @setup users
-@compat-gap "syntax:update-set-row"
 test table-update-column-list-from-subquery {
     UPDATE users SET (name, age) = (SELECT name, age FROM users WHERE id = 3) WHERE id = 1;
     SELECT name, age FROM users ORDER BY id;
@@ -62,10 +61,6 @@ expect {
     carol|35
     bob|25
     carol|35
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a SET of several columns to one row value yet
 }
 
 @setup users
@@ -1604,10 +1599,6 @@ test foreign-key-on-a-column-the-table-does-not-have {
 expect error {
     column "nosuch" referenced in foreign key constraint does not exist
 }
-@sqlstate 42703
-expect @tursopg error {
-    unknown column "nosuch" in foreign key definition
-}
 
 test drop-column-drops-its-references-clause {
     CREATE TABLE fk_drop_parent (a int PRIMARY KEY);
@@ -2072,9 +2063,70 @@ test drop-column-drops-its-unique-constraint {
 expect {
     0
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
-    cannot drop column "b": UNIQUE
+    DROP COLUMN of column "b" of table "t" is not supported: a UNIQUE constraint of the table uses the column
+}
+
+# PostgreSQL drops the primary key with its column.
+@compat-gap "syntax:alter-table"
+test drop-column-drops-its-primary-key {
+    CREATE TABLE t (a int PRIMARY KEY, b int);
+    ALTER TABLE t DROP COLUMN a;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'p';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of column "a" of table "t" is not supported: the primary key of the table uses the column
+}
+
+# PostgreSQL drops an index with its key column.
+@compat-gap "syntax:alter-table"
+test drop-column-drops-its-index {
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX ti ON t (a);
+    ALTER TABLE t DROP COLUMN a;
+    SELECT count(*) FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of column "a" of table "t" is not supported: the index "ti" uses the column
+}
+
+# A table of PostgreSQL can have no columns.
+@compat-gap "syntax:alter-table"
+test drop-column-of-the-only-column {
+    CREATE TABLE t (a int);
+    ALTER TABLE t DROP COLUMN a;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of column "a" of table "t" is not supported: the table has no other column
+}
+
+# A table of PostgreSQL can have only generated columns.
+@compat-gap "syntax:alter-table"
+test drop-column-leaves-only-generated-columns {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (1) STORED);
+    ALTER TABLE t DROP COLUMN a;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of column "a" of table "t" is not supported: each other column of the table is a generated column
 }
 
 # A column cannot have the name of a system column (CheckAttributeNamesTypes

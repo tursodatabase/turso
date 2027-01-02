@@ -1753,33 +1753,6 @@ fn assert_builtin_class_rows(pg: &turso_pg::PgConnection) {
     assert_eq!(count("relkind = 'i' OR relnamespace <> 11"), 0);
 }
 
-/// A relation that a user makes in pg_catalog or information_schema is in
-/// the root namespace of the engine. Its row has the oid of pg_catalog.
-#[turso_macros::test(mvcc)]
-fn a_relation_in_a_catalog_schema_has_a_class_row(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE SEQUENCE information_schema.root_seq")
-        .unwrap();
-    pg.execute("CREATE TABLE pg_catalog.root_table (a int)")
-        .unwrap();
-    let read = || {
-        pg.prepare(
-            "SELECT relname, relnamespace FROM pg_class \
-             WHERE relname IN ('root_seq', 'root_table') ORDER BY relname",
-        )
-        .unwrap()
-        .run_collect_rows()
-        .unwrap()
-    };
-    let expected = vec![
-        vec![Value::from_text("root_seq"), Value::from_i64(11)],
-        vec![Value::from_text("root_table"), Value::from_i64(11)],
-    ];
-    assert_eq!(read(), expected);
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    assert_eq!(read(), expected);
-}
-
 #[turso_macros::test(mvcc)]
 fn column_ddl_does_not_rewrite_relation_identity(db: TempDatabase) {
     let pg = db.connect_postgres();
@@ -2203,4 +2176,228 @@ fn generated_array_column_keeps_its_element_and_dimensions_after_reopen() {
     let rows = pg.query("SELECT atttypid = 'mood[]'::regtype::oid FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'items'")
         .unwrap().unwrap().run_collect_rows().unwrap();
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}
+
+/// The names of the index rows of the schema table of the engine for the
+/// tables of the schema `public`.
+fn engine_index_names(conn: &turso_pg::Connection) -> Vec<String> {
+    let mut rows = conn
+        .inner()
+        .prepare_internal("SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name")
+        .unwrap();
+    let mut names = Vec::new();
+    while let turso_core::StepResult::Row = rows.step().unwrap() {
+        // Filtered here because a PostgreSQL internal statement has no GLOB.
+        let name = rows.row().unwrap().get_value(0).to_string();
+        if name.starts_with("__turso_ns2200_") {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The engine names the index of a PRIMARY KEY or UNIQUE constraint after
+/// the constraint, as `pg_class` does. So each constraint finds its own index
+/// after a reopen, in any order of the constraints, and the index keeps its
+/// name when its table is renamed.
+#[turso_macros::test(mvcc)]
+fn a_unique_before_the_primary_key_keeps_its_index(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (
+            a text UNIQUE, b text PRIMARY KEY, c text, d text, e text, UNIQUE (c, d)
+        )",
+        "ALTER TABLE t ADD CONSTRAINT t_e_key UNIQUE (e)",
+        "ALTER TABLE t RENAME TO u",
+        "INSERT INTO u VALUES ('a1', 'b1', 'c1', 'd1', 'e1')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let names = conn
+        .query(
+            "SELECT relname FROM pg_class
+             WHERE relkind = 'i' AND oid >= 16384 ORDER BY relname",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let names: Vec<String> = names.iter().map(|row| row[0].to_string()).collect();
+    assert_eq!(names, ["t_a_key", "t_c_d_key", "t_e_key", "t_pkey"]);
+    assert_eq!(
+        engine_index_names(&conn),
+        [
+            "__turso_ns2200_t_a_key",
+            "__turso_ns2200_t_c_d_key",
+            "__turso_ns2200_t_e_key",
+            "__turso_ns2200_t_pkey"
+        ]
+    );
+    // Each constraint finds the rows of its own index.
+    for (row, constraint) in [
+        ("('a1', 'b2', 'c2', 'd2', 'e2')", "t_a_key"),
+        ("('a2', 'b1', 'c2', 'd2', 'e2')", "t_pkey"),
+        ("('a2', 'b2', 'c1', 'd1', 'e2')", "t_c_d_key"),
+        ("('a2', 'b2', 'c2', 'd2', 'e1')", "t_e_key"),
+    ] {
+        let error = conn
+            .execute(format!("INSERT INTO u VALUES {row}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(constraint), "{row}: {error}");
+    }
+    conn.execute("INSERT INTO u VALUES ('a2', 'b2', 'c2', 'd2', 'e2')")
+        .unwrap();
+}
+
+/// A constraint can have a name that SQLite gives the index of a constraint.
+/// The engine made such a name for the index of the UNIQUE constraint, so
+/// the database did not open again.
+#[turso_macros::test(mvcc)]
+fn a_constraint_named_as_an_index_of_sqlite_opens_again(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE x (
+            a int CONSTRAINT sqlite_autoindex___turso_ns2200_x_1 PRIMARY KEY, b text UNIQUE
+        )",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO x VALUES (1, 'b')").unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    for (row, constraint) in [
+        ("(1, 'c')", "sqlite_autoindex___turso_ns2200_x_1"),
+        ("(2, 'b')", "x_b_key"),
+    ] {
+        let error = conn
+            .execute(format!("INSERT INTO x VALUES {row}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(constraint), "{row}: {error}");
+    }
+}
+
+/// A sequence can have a name that SQLite gives the index of a constraint.
+/// The engine made that name for the index of the UNIQUE constraint of the
+/// table, so CREATE TABLE found two relations with one name.
+#[turso_macros::test(mvcc)]
+fn a_sequence_named_as_an_index_of_sqlite_does_not_stop_a_table(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE SEQUENCE sqlite_autoindex___turso_ns2200_x_1",
+        "CREATE TABLE x (b text UNIQUE)",
+        "INSERT INTO x VALUES ('b')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let error = conn
+        .execute("INSERT INTO x VALUES ('b')")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("x_b_key"), "{error}");
+    let next = conn
+        .query("SELECT nextval('sqlite_autoindex___turso_ns2200_x_1')")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(next, vec![vec![Value::from_i64(1)]]);
+}
+
+/// PostgreSQL makes the sequence of an identity column before the indexes of
+/// its table. A default index name that is the name of that sequence gets a
+/// number, where it made CREATE TABLE fail.
+#[turso_macros::test(mvcc)]
+fn a_default_key_name_differs_from_the_identity_sequence_of_the_statement(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_pkey) PRIMARY KEY, \
+         c bigint GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME t_d_key), d text UNIQUE)",
+    )
+    .unwrap();
+    assert_eq!(index_names(&conn), ["t_d_key1", "t_pkey1"]);
+}
+
+/// The index of a constraint has the name of the constraint, and the engine
+/// keeps the names that start with `__turso_internal_` for its own indexes.
+/// Such a constraint name made the statement panic.
+#[turso_macros::test(mvcc)]
+fn a_key_constraint_named_as_an_index_of_the_engine_is_refused(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE kept (a int, b text)").unwrap();
+    for sql in [
+        "CREATE TABLE t (a int CONSTRAINT __turso_internal_x UNIQUE)",
+        "CREATE TABLE t (a text CONSTRAINT __turso_internal_x PRIMARY KEY)",
+        "CREATE TABLE t (a int CONSTRAINT __turso_internal_x PRIMARY KEY)",
+        "ALTER TABLE kept ADD CONSTRAINT __turso_internal_x UNIQUE (b)",
+    ] {
+        let error = conn.execute(sql).unwrap_err().to_string();
+        assert!(
+            error.contains("the name \"__turso_internal_x\" is not supported"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(index_names(&conn), Vec::<String>::new());
+}
+
+/// The names of the indexes of the user's tables in `pg_class`, in order.
+fn index_names(conn: &turso_pg::Connection) -> Vec<String> {
+    let rows = conn
+        .query("SELECT relname FROM pg_class WHERE relkind = 'i' AND oid >= 16384 ORDER BY relname")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    rows.iter().map(|row| row[0].to_string()).collect()
+}
+
+/// UNIQUE constraints with the same columns share one index, as in
+/// PostgreSQL. The index has the name that the statement gives to one of
+/// them, so the default name stays free for another constraint.
+#[turso_macros::test(mvcc)]
+fn a_named_unique_names_the_index_of_an_equal_unnamed_unique(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE t (a text UNIQUE CONSTRAINT foo UNIQUE, b text CONSTRAINT t_a_key UNIQUE)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t VALUES ('x', 'y')").unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(index_names(&conn), ["foo", "t_a_key"]);
+    for (row, constraint) in [("('x', 'z')", "\"foo\""), ("('w', 'y')", "\"t_a_key\"")] {
+        let error = conn
+            .execute(format!("INSERT INTO t VALUES {row}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(constraint), "{row}: {error}");
+    }
+}
+
+/// A UNIQUE constraint that shares the index of an equal constraint takes
+/// no default name. So the next index with the same default name gets the
+/// number 1, as in PostgreSQL.
+#[turso_macros::test(mvcc)]
+fn an_equal_unique_does_not_take_a_default_name(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a_b text UNIQUE, a text, b text, UNIQUE (a_b), UNIQUE (a, b))")
+        .unwrap();
+    assert_eq!(index_names(&conn), ["t_a_b_key", "t_a_b_key1"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(index_names(&conn), ["t_a_b_key", "t_a_b_key1"]);
 }

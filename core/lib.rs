@@ -115,7 +115,6 @@ use schema::Schema;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
-pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
 pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
 
@@ -145,18 +144,18 @@ pub(crate) use database::{DatabaseCatalog, InitState};
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable,
-    Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks, DialectTyper, DropColumn,
-    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
-    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
+    CatalogCmd, CatalogEffect, ChangeColumn, CmdContext, CmdOrigin, CreateIndex,
+    CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView,
+    CreateVirtualTable, Dialect, DialectChecks, DialectTyper, DropColumn, DropIndex, DropSchema,
+    DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn,
+    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression,
+    SqliteCatalog, StateRows, StatementTimes, StoredSchema, StoredSchemaRow, TableText,
     TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    DialectErrorTemplate, DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -212,9 +211,7 @@ pub use util::{
     SchemaExprOwner,
 };
 pub use vdbe::builder::{CursorType, ProgramBuilder};
-pub use vdbe::insn::{
-    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,
-};
+pub use vdbe::insn::{to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral};
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
     builder::QueryMode, explain::EXPLAIN_COLUMNS, explain::EXPLAIN_QUERY_PLAN_COLUMNS,

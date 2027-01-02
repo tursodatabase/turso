@@ -102,10 +102,10 @@ impl VirtualTable {
         Self::function_of_module(dialect, name, syms.vtab_modules.get(name))
     }
 
-    /// The overlay of the stored table `name`: a table-valued function of
-    /// `module` that has the name of the table. See
-    /// [`crate::OpenOptions::table_overlay`].
-    pub(crate) fn overlay(
+    /// The table-valued function `name` of `module`, which the symbol table does not have: an
+    /// overlay of the stored table with that name ([`crate::OpenOptions::table_overlay`]), or a
+    /// function of a namespace ([`crate::OpenOptions::namespace_function`]).
+    pub(crate) fn of_module(
         dialect: &dyn crate::dialect::Dialect,
         name: &str,
         module: &Arc<crate::ext::VTabImpl>,
@@ -276,7 +276,8 @@ impl VirtualTable {
                 .split(' ')
                 .filter(|word| !word.eq_ignore_ascii_case("HIDDEN"))
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(" ")
+                .into();
         }
         Ok(columns)
     }

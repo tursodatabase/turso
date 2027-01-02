@@ -6,6 +6,7 @@
 
 mod builtins;
 pub(crate) mod catalog;
+pub(crate) mod clauses;
 mod coerce;
 mod collate;
 mod env;
@@ -25,13 +26,15 @@ mod subscript;
 mod tablecmds;
 mod typcache;
 mod typer;
+mod window;
 
 pub(crate) use self::{
-    builtins::{type_row, Builtins},
+    builtins::{proc_row, type_row, Builtins},
     catalog::{AggregateRow, Catalog, Oid, ProcRow, TypeRow},
     coerce::CoercionContext,
     env::Environment,
     namespace::SearchPath,
+    parse_type::type_name_to_string,
     tablecmds::ForeignKeyOperators,
     typer::{StatementTyperState, TyperState},
 };

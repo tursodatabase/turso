@@ -261,7 +261,7 @@ mod tests {
     use super::*;
     use crate::functions::call::{oid_function_call, Site};
     use crate::functions::session::FixedSession;
-    use crate::functions::tests::{error_of, i, run};
+    use crate::functions::tests::{error_of, i, run, Raised};
     use turso_pg_catalog::PgProc;
 
     fn lsn_of(text: &str) -> Value {
@@ -676,7 +676,7 @@ FFFFFFFF/FFFFFFFF|FFFFFFFF/FFFFFFFF|t|f|f|t|f|t|0|FFFFFFFF/FFFFFFFF|FFFFFFFF/FFF
         .all(|function| crate::functions::implementation(function).is_some());
         if !numeric_is_ported {
             for symbol in ["pg_lsn_mi", "pg_lsn_pli", "pg_lsn_mii"] {
-                let (code, _) = error_of(symbol, &[lsn(1), lsn(0)]);
+                let Raised(code, _) = error_of(symbol, &[lsn(1), lsn(0)]);
                 assert_eq!(code, "0A000", "{symbol}");
             }
             return;
@@ -698,7 +698,7 @@ FFFFFFFF/FFFFFFFF|FFFFFFFF/FFFFFFFF|t|f|f|t|f|t|0|FFFFFFFF/FFFFFFFF|FFFFFFFF/FFF
                 let actual = match crate::functions::tests::call(symbol, &args) {
                     Ok(value) => format!("OK {}", text_of(value)),
                     Err(_) => {
-                        let (code, message) = error_of(symbol, &args);
+                        let Raised(code, message) = error_of(symbol, &args);
                         format!("{code} {message}")
                     }
                 };

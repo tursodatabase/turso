@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
@@ -82,6 +83,13 @@ impl TyperHandle {
         }
     }
 
+    /// Calls `check` in a typed statement.
+    pub(super) fn when_typed(&self, check: impl FnOnce()) {
+        if self.0.is_some() {
+            check();
+        }
+    }
+
     /// Calls [StatementTypingState::keep_written_calls].
     pub(super) fn keep_written_calls(&self) {
         if let Some(typing) = &self.0 {
@@ -94,6 +102,18 @@ impl TyperHandle {
         match &self.0 {
             Some(typing) => typing.written_calls(),
             None => Vec::new(),
+        }
+    }
+
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
         }
     }
 
@@ -132,6 +152,18 @@ impl TyperHandle {
             .map_or(0, |typing| typing.volatile_calls.get())
     }
 
+    /// The columns of the row of `table`, when the statement names the row: `t` or `(t).a`.
+    pub(super) fn whole_row_columns(&self, table: TableInternalId) -> Option<Vec<usize>> {
+        self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
+    }
+
+    /// Calls [StatementTyper::simplify]. Does nothing for a statement with no typer.
+    pub(super) fn simplify(&self, expr: &mut Expr) {
+        if let Some(typing) = &self.0 {
+            typing.typer.borrow().simplify(expr);
+        }
+    }
+
     /// Calls [StatementTypingState::assign_insert_value].
     pub(super) fn assign_insert_value<'c>(
         &self,
@@ -150,9 +182,12 @@ impl TyperHandle {
         &self,
         set: &mut ast::Set,
         tables: &TableReferences,
+        dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => crate::translate::update::assign_set_values(set, tables, typing),
+            Some(typing) => {
+                crate::translate::update::assign_set_values(set, tables, typing, dialect)
+            }
             None => Ok(()),
         }
     }
@@ -300,6 +335,14 @@ impl TyperHandle {
         Ok(())
     }
 
+    /// The name of a result column whose column reference a rewrite replaced, such as a
+    /// trigger's `NEW.x`: `written`, the name of the reference as written, because a typed
+    /// statement names each result column. None without a typer: SQLite gives the column no
+    /// name, so that a compound ORDER BY does not match it by name.
+    pub(super) fn replaced_column_name(&self, written: &str) -> Option<CompactString> {
+        self.0.as_ref().map(|_| CompactString::from(written))
+    }
+
     /// Asserts that a result column of a typed statement has a name. Otherwise it gets an
     /// SQLite name such as `columnN`.
     pub(super) fn assert_result_column_has_name(
@@ -323,9 +366,14 @@ impl TyperHandle {
     }
 
     /// Calls [StatementTypingState::set_subquery_columns].
-    pub(super) fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+    pub(super) fn set_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        plan: &Plan,
+        calls_volatile_function: bool,
+    ) {
         if let Some(typing) = &self.0 {
-            typing.set_subquery_columns(subquery_id, plan);
+            typing.set_subquery_columns(subquery_id, plan, calls_volatile_function);
         }
     }
 
@@ -380,6 +428,18 @@ impl TyperHandle {
             bind_column_default(&mut default, DefaultBind::Stored, column, resolver)
         })?;
         Ok(Some(default))
+    }
+
+    /// Calls [crate::translate::select::assign_query_value].
+    pub(super) fn assign_query_value(
+        &self,
+        plan: &mut Plan,
+        target: &AssignTarget<'_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::select::assign_query_value(plan, target, typing),
+            None => Ok(()),
+        }
     }
 
     /// Calls [crate::translate::select::assign_insert_source].
@@ -485,6 +545,9 @@ pub(crate) struct StatementTypingState {
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
     /// See [TyperHandle::volatile_calls].
     volatile_calls: Cell<usize>,
+    /// The columns of each table whose row the statement names. The typed expression of `(t).a` is
+    /// only the column `a`, but as in PostgreSQL the role needs SELECT on each column of `t`.
+    whole_rows: RefCell<HashMap<TableInternalId, Vec<usize>>>,
     /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
     clock: StatementClock,
 }
@@ -504,6 +567,7 @@ impl StatementTypingState {
             aggregates: RefCell::default(),
             written_calls: RefCell::default(),
             volatile_calls: Cell::default(),
+            whole_rows: RefCell::default(),
             clock,
         }
     }
@@ -535,6 +599,11 @@ impl StatementTypingState {
     /// Records that the statement calls a volatile function.
     pub(super) fn count_volatile_call(&self) {
         self.volatile_calls.set(self.volatile_calls.get() + 1);
+    }
+
+    /// Records that the statement names the row of `table`, which has the columns `columns`.
+    pub(super) fn add_whole_row(&self, table: TableInternalId, columns: Vec<usize>) {
+        self.whole_rows.borrow_mut().insert(table, columns);
     }
 
     /// Keeps the call site and function of the aggregate call `call`, for the planner.
@@ -584,6 +653,36 @@ impl StatementTypingState {
             .resolve_call(call, &self.bound_names(tables))
     }
 
+    /// Calls [StatementTyper::check_window_frame].
+    pub(super) fn check_window_frame(
+        &self,
+        frame: &ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .check_window_frame(frame, order_by, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::window_frame_offset] and makes sure that the offset got a type.
+    pub(super) fn window_frame_offset(
+        &self,
+        offset: &mut Expr,
+        mode: ast::FrameMode,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer.borrow_mut().window_frame_offset(
+            offset,
+            mode,
+            order_by,
+            &self.bound_names(tables),
+        )?;
+        assert_typed(offset);
+        Ok(())
+    }
+
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.
     pub(super) fn finish_expr(
         &self,
@@ -599,7 +698,7 @@ impl StatementTypingState {
     }
 
     /// Calls [StatementTyper::coerce_to_column], then [Self::finish_expr] as [ExprClauseKind::Stored].
-    fn coerce_to_column(
+    pub(super) fn coerce_to_column(
         &self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
@@ -797,18 +896,24 @@ impl StatementTypingState {
         }
     }
 
-    /// Calls [StatementTyper::function_columns] for a call in FROM.
+    /// Calls [StatementTyper::function_columns].
     pub(super) fn function_columns(
         &self,
         call: &Expr,
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         tables: Option<&TableReferences>,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.typer
-            .borrow()
-            .function_columns(call, name, alias, columns, &self.bound_names(tables))
+        self.typer.borrow().function_columns(
+            call,
+            name,
+            alias,
+            columns,
+            clause,
+            &self.bound_names(tables),
+        )
     }
 
     /// Calls [Self::value_type] for a schema expression of `self_table`, whose own columns are bound
@@ -846,18 +951,28 @@ impl StatementTypingState {
             .check_recursive_column(name, index, declared, overall)
     }
 
-    /// Stores the result column types of a subquery expression, such as `(SELECT max(y) FROM t)`,
+    /// Stores the [SubqueryColumns] of a subquery expression, such as `(SELECT max(y) FROM t)`,
     /// for the typer to read when it types the node that holds the subquery.
-    fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+    fn set_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        plan: &Plan,
+        calls_volatile_function: bool,
+    ) {
         let mut outer_tables = Vec::new();
         crate::translate::expr::for_each_outer_read(plan, &mut |read| {
             outer_tables.push(read.internal_id);
             Ok(())
         })
         .expect("the visitor does not fail");
-        self.subquery_columns
-            .borrow_mut()
-            .insert(subquery_id, (result_value_types(plan), outer_tables));
+        self.subquery_columns.borrow_mut().insert(
+            subquery_id,
+            SubqueryColumns {
+                types: result_value_types(plan),
+                outer_tables,
+                calls_volatile_function,
+            },
+        );
     }
 
     /// Gives `copy_id`, a copy of subquery `subquery_id`, the same column types.
@@ -894,9 +1009,15 @@ struct BoundNames<'a> {
     subquery_columns: &'a RefCell<HashMap<TableInternalId, SubqueryColumns>>,
 }
 
-/// The result column types of a subquery expression, and the tables of the queries around it
-/// that it reads.
-type SubqueryColumns = (Vec<ast::ValueType>, Vec<TableInternalId>);
+/// What the typer reads about a subquery expression.
+#[derive(Clone)]
+struct SubqueryColumns {
+    /// The type of each result column.
+    types: Vec<ast::ValueType>,
+    /// The tables of the queries around the subquery that it reads.
+    outer_tables: Vec<TableInternalId>,
+    calls_volatile_function: bool,
+}
 
 impl ast::ColumnTypes for BoundNames<'_> {
     fn column_type(&self, table: TableInternalId, column: usize) -> ast::ValueType {
@@ -919,7 +1040,7 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ast::ValueType> {
-        self.subquery(subquery_id).0.clone()
+        self.subquery(subquery_id).types.clone()
     }
 
     fn column_level(&self, table: TableInternalId) -> usize {
@@ -936,7 +1057,11 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId> {
-        self.subquery(subquery_id).1.clone()
+        self.subquery(subquery_id).outer_tables.clone()
+    }
+
+    fn subquery_calls_volatile_function(&self, subquery_id: TableInternalId) -> bool {
+        self.subquery(subquery_id).calls_volatile_function
     }
 }
 
@@ -988,6 +1113,7 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
     match node {
         Expr::Typed(_)
         | Expr::Column { .. }
+        | Expr::RowId { .. }
         | Expr::IsNull(_)
         | Expr::NotNull(_)
         | Expr::SubqueryResult { .. }

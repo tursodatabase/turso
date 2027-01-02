@@ -76,12 +76,26 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   error. The new patch keeps only the field `payload_param` of `NotifyStmt`.
   Thus the Protobuf schema and `protobuf.rs` keep this field, but the grammar
   never sets it.
+- `libpg_query/src/pg_query_parse_plpgsql.c`: `pg_query_create_function`
+  compiles a function under the last part of its name. libpg_query takes the
+  first part, which is the schema in `CREATE FUNCTION public.f()`. The
+  outermost block of a PL/pgSQL function has the name of the function, so
+  `RETURN f.new` in this function must compile, as in PostgreSQL.
 - `libpg_query/protobuf/pg_query.upb.h`: PostgreSQL 18.7 adds the value
   `WCO_VIEW_CONFLICT_CHECK` to `WCOKind`. The value is added to this file by
   hand, because the generator of this file needs protoc 36.2 with the upb
   plugin. The value is in `pg_query.proto` and in `protobuf.rs` too. To write
   `protobuf.rs` again from `pg_query.proto`, build `turso_pg_parser` with
   `protoc` installed and `REGENERATE_PROTOBUF=1`.
+- `libpg_query/pg_query.h`: `PgQueryError` has the fields `sqlerrcode` and
+  `hint`, the SQLSTATE and the HINT of the error. Each function of
+  libpg_query that makes a `PgQueryError` sets them: from the `ErrorData` of
+  PostgreSQL, or to `ERRCODE_INTERNAL_ERROR` and `NULL` for an error of
+  libpg_query itself. Each function that frees a `PgQueryError` frees the
+  hint too. The errors `Error::Parse` and `Error::Scan` of `error.rs` have
+  the SQLSTATE and the HINT, and `error_parts` in `error.rs` reads them.
+  Thus tursopg reports the SQLSTATE and the HINT of PostgreSQL for SQL that
+  the parser refuses.
 
 ## How to update the Rust files
 
@@ -100,6 +114,8 @@ copy, add the lint to the list on the module.
    sources that libpg_query needs into `src/postgres/`.
 4. Copy `src/`, `pg_query.h`, `pg_query_scan_tokens.h` and
    `protobuf/pg_query.proto` from the clone into `libpg_query/`.
+5. Add the fields `sqlerrcode` and `hint` of `PgQueryError` again, as the
+   list above tells.
 
 libpg_query does step 3 on macOS. On Linux, step 3 needs these changes:
 

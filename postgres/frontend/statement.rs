@@ -36,8 +36,9 @@ pub(crate) enum TxRole {
 /// A WARNING that did not stop its statement. The server sends it as a NoticeResponse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warning {
-    pub sqlstate: &'static str,
+    pub sqlstate: turso_pg_parser::SqlState,
     pub message: &'static str,
+    pub hint: Option<&'static str>,
 }
 
 /// Per-session transaction state that PostgreSQL keeps and Turso's core
@@ -668,7 +669,7 @@ impl Statement {
         match types.get(index.get() - 1) {
             Some(ty) => Ok(Some(*ty)),
             None => Err(crate::error::sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_PROTOCOL_VIOLATION,
+                turso_pg_parser::errcodes::ERRCODE_PROTOCOL_VIOLATION,
                 format!(
                     "bind supplies parameter ${index}, but the statement has {} parameters",
                     types.len()
@@ -791,7 +792,8 @@ impl Statement {
             .map(|io| turso_core::types::IOCompletions(io.0.clone()))
     }
 
-    pub(crate) fn clear_bindings(&mut self) {
+    #[turso_macros::keep_visibility("programs that embed turso use this")]
+    pub fn clear_bindings(&mut self) {
         self.inner.clear_bindings();
     }
 

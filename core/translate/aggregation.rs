@@ -6,7 +6,6 @@ use crate::translate::expr_context::ExprContext;
 
 use crate::{
     function::{AccumulatorFunc, AggFunc},
-    schema::Table,
     sync::Arc,
     translate::collate::CollationSeq,
     util::exprs_are_equivalent,
@@ -20,10 +19,11 @@ use crate::{
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
     expr::{
-        resolve_expr, translate_condition_expr, translate_expr, translate_expr_no_constant_opt,
-        walk_expr, ConditionMetadata, NoConstantOptReason, WalkControl,
+        resolve_expr, translate_expr, translate_expr_no_constant_opt,
+        translate_jump_if_not_all_true, walk_expr, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
+    main_loop::emit_null_rows,
     plan::{
         Aggregate, Distinctness, EvalAt, NonFromClauseSubquery, SelectPlan, SubqueryEvalPhase,
         SubqueryOrigin, SubqueryState, TableReferences,
@@ -91,23 +91,13 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
     if let Some(group_by) = &plan.group_by {
         if group_by.exprs.is_empty() {
             if let Some(having) = &group_by.having {
-                for expr in having.iter() {
-                    let if_true_target = program.allocate_label();
-                    translate_condition_expr(
-                        program,
-                        &plan.table_references,
-                        expr,
-                        ConditionMetadata {
-                            jump_if_condition_is_true: false,
-                            jump_target_when_false: end_label,
-                            jump_target_when_true: if_true_target,
-                            // treat null result as false
-                            jump_target_when_null: end_label,
-                        },
-                        &t_ctx.resolver,
-                    )?;
-                    program.preassign_label_to_next_insn(if_true_target);
-                }
+                translate_jump_if_not_all_true(
+                    program,
+                    &plan.table_references,
+                    having,
+                    end_label,
+                    &t_ctx.resolver,
+                )?;
             }
         }
     }
@@ -143,28 +133,11 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
         // Set all table cursors to NullRow so that Column instructions return NULL
         // instead of leaking stale values from the last scanned (but non-matching) row.
         // Also null out coroutine output registers for CTEs/subqueries.
-        for table_ref in plan.table_references.joined_tables() {
-            let (table_cursor_id, index_cursor_id) =
-                table_ref.resolve_cursors(program, OperationMode::SELECT)?;
-            for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
-                program.emit_insn(Insn::NullRow { cursor_id });
-            }
-            if let Table::FromClauseSubquery(subquery) = &table_ref.table {
-                if let Some(start_reg) = subquery.result_columns_start_reg {
-                    let num_cols = subquery.columns.len();
-                    if num_cols > 0 {
-                        program.emit_insn(Insn::Null {
-                            dest: start_reg,
-                            dest_end: if num_cols > 1 {
-                                Some(start_reg + num_cols - 1)
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        emit_null_rows(
+            program,
+            plan.table_references.joined_tables(),
+            &OperationMode::SELECT,
+        )?;
         // A result column subquery that runs inside the loop last ran for a
         // row that never reached the aggregate. Run it again so that it reads
         // the NULL row too.
@@ -749,6 +722,8 @@ pub(super) fn translate_aggregation_step(
         }
         AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
+            // An aggregate in a typed statement uses `AggFunc::Dialect`.
+            // ast-grep-ignore: no-untyped-node-after-typing
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
             let expr_reg = translate_const_arg(program, referenced_tables, resolver, &expr)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
@@ -764,6 +739,8 @@ pub(super) fn translate_aggregation_step(
                 arg(program, 1)?
             } else {
                 let delimiter_expr =
+                    // An aggregate in a typed statement uses `AggFunc::Dialect`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     ast::Expr::Literal(ast::Literal::String(String::from("\",\"")));
                 translate_const_arg(program, referenced_tables, resolver, &delimiter_expr)?
             };

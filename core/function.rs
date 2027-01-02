@@ -638,7 +638,40 @@ pub enum WindowFunc {
     External(Arc<ExtFunc>),
 }
 
+/// What a window function returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFuncResult {
+    /// A count or a position, such as `rank()`.
+    Integer,
+    /// A number from 0 to 1, such as `cume_dist()`.
+    Float,
+    /// The first argument of some row, not changed, such as `lag(x)`. The function never looks at
+    /// the value, so it can have any type.
+    FirstArgument,
+}
+
 impl WindowFunc {
+    /// What this function returns. A dialect compares it with the type that it declares.
+    pub fn result(&self) -> WindowFuncResult {
+        match self {
+            Self::RowNumber | Self::Rank | Self::DenseRank | Self::Ntile => {
+                WindowFuncResult::Integer
+            }
+            Self::PercentRank | Self::CumeDist => WindowFuncResult::Float,
+            Self::Lag | Self::Lead | Self::FirstValue | Self::LastValue | Self::NthValue => {
+                WindowFuncResult::FirstArgument
+            }
+            Self::External(_) => unreachable!(
+                "WindowFunc::External is not constructible: ExtFunc has no Window variant"
+            ),
+        }
+    }
+
+    /// Can a call have `count` arguments?
+    pub fn takes_arguments(&self, count: usize) -> bool {
+        self.arities().iter().any(|arity| *arity as usize == count)
+    }
+
     /// SQL name of this window function. Matches the strings used by
     /// `Display` so EXPLAIN output and error messages agree.
     pub fn as_str(&self) -> &'static str {
@@ -715,18 +748,21 @@ impl WindowFunc {
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::CurrentRow,
                 exclude: None,
+                ignored: None,
             }),
             Self::Rank | Self::DenseRank => Some(Frame {
                 mode: FrameMode::Range,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::CurrentRow,
                 exclude: None,
+                ignored: None,
             }),
             Self::PercentRank => Some(Frame {
                 mode: FrameMode::Groups,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::UnboundedFollowing,
                 exclude: None,
+                ignored: None,
             }),
             Self::CumeDist => Some(Frame {
                 mode: FrameMode::Groups,
@@ -735,18 +771,21 @@ impl WindowFunc {
                 )))),
                 end: FrameBound::UnboundedFollowing,
                 exclude: None,
+                ignored: None,
             }),
             Self::Ntile => Some(Frame {
                 mode: FrameMode::Rows,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::UnboundedFollowing,
                 exclude: None,
+                ignored: None,
             }),
             Self::Lead => Some(Frame {
                 mode: FrameMode::Rows,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::UnboundedFollowing,
                 exclude: None,
+                ignored: None,
             }),
             Self::FirstValue | Self::LastValue | Self::NthValue => None,
             Self::External(_) => unreachable!(

@@ -1,11 +1,12 @@
 # Real trigger functions, in the forms that applications use. Each test uses
 # several features, and its label names the main feature that it needs.
 #
-# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
-# default `expect` block is the answer of PostgreSQL 18, and its
-# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
-# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
-# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+# tursopg runs only trigger functions whose body returns NEW, OLD or NULL.
+# Each gap test has a `@compat-gap` label: its default `expect` block is the
+# answer of PostgreSQL 18, and its `expect @tursopg` block is the current
+# answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
+# fails with "gap fixed". Then delete only `@compat-gap` and the
+# `expect @tursopg` block, and keep the test.
 #
 # The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
 # the message. A change that adds part of PL/pgSQL must refuse the other parts
@@ -39,7 +40,6 @@ expect @tursopg error {
 }
 
 # Keep the time of the last change of each row.
-@compat-gap "syntax:plpgsql-assignment"
 test set-updated-at {
     CREATE TABLE posts (id int PRIMARY KEY, title text, updated_at timestamptz);
     INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00');
@@ -55,13 +55,9 @@ test set-updated-at {
 expect {
     b|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # Change updated_at only when an UPDATE changes a value. The second UPDATE
 # writes the title that the row already has.
-@compat-gap "syntax:trigger-when"
 test set-updated-at-when-row-changes {
     CREATE TABLE posts (id int PRIMARY KEY, title text, updated_at timestamptz);
     INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00'), (2, 'b', '2000-01-01 00:00:00+00');
@@ -80,13 +76,9 @@ expect {
     1|c|t
     2|b|f
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # Store each email address in lowercase, so that a search for the lowercase
 # address finds it.
-@compat-gap "syntax:plpgsql-assignment"
 test lowercase-email {
     CREATE TABLE users (id int PRIMARY KEY, email text UNIQUE);
     CREATE FUNCTION lowercase_email() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -101,12 +93,8 @@ test lowercase-email {
 expect {
     1|ann@example.com
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # Keep the creation time when an UPDATE tries to change it.
-@compat-gap "syntax:plpgsql-assignment"
 test keep-created-at {
     CREATE TABLE posts (id int PRIMARY KEY, title text, created_at timestamptz);
     INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00');
@@ -122,12 +110,8 @@ test keep-created-at {
 expect {
     b|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # Refuse to delete rows that other records must keep.
-@compat-gap "syntax:plpgsql-raise"
 test refuse-deletes {
     CREATE TABLE invoices (id int PRIMARY KEY, total int);
     INSERT INTO invoices VALUES (1, 100);
@@ -141,9 +125,6 @@ test refuse-deletes {
 @sqlstate P0001
 expect error {
     invoice 1 cannot be deleted
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # Refuse a row that breaks a rule, with the SQLSTATE of a CHECK constraint.

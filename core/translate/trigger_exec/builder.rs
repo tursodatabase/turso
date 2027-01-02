@@ -11,25 +11,34 @@
 //! Each operation of [TriggerBodyBuilder] adds code to the body. Its name and
 //! its comment say what the code does, not which statement of a trigger
 //! language uses it. An operation comes only with the change that needs it.
+//!
+//! The code that runs can end before the end of the body: a skip of the row
+//! or an error ends it. The builder remembers whether the code at the place
+//! of the next operation can run, and an operation at a place that no code
+//! reaches fails an assertion.
 
 use std::num::NonZero;
 
 use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerTime};
+use crate::dialect::{AssignKind, AssignTarget};
+use crate::error::DialectErrorTemplate;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::BindScope;
-use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::expr::{emit_output_text, BindScope};
+use crate::translate::plan::{ColumnMask, Plan, QueryDestination};
 use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
-use crate::vdbe::insn::Insn;
-use crate::{bail_parse_error, Connection, QueryMode, Result};
+use crate::vdbe::builder::CursorType;
+use crate::vdbe::insn::{to_u32, HaltError, Insn};
+use crate::vdbe::CursorID;
+use crate::{bail_parse_error, Connection, LimboError, QueryMode, Result};
 
 use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
 
@@ -60,6 +69,12 @@ pub struct TriggerBodyBuilder<'a> {
     /// the flag of the program before its code, and adds the flag after its
     /// code to this one.
     may_abort: bool,
+    /// The cursors from here on can still be open: the next statement closes
+    /// them.
+    first_open_cursor: CursorID,
+    /// Whether the code at the place of the next operation does not run,
+    /// because a skip of the row or an error ended the code before it.
+    ended: bool,
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
@@ -86,16 +101,17 @@ impl<'a> TriggerBodyBuilder<'a> {
         // temp database keeps the name unqualified, so that the name finds a
         // table by the rules of SQLite: first in temp, then in main.
         //
-        // FIXME(pg-search-path): this qualifier and the resolver of the body
-        // below find a table without a qualifier by the rules of SQLite, for
-        // each dialect. PostgreSQL finds such a table by the search path when
-        // the trigger runs: a trigger on s.t whose function writes `log`
-        // writes public.log with the default search path. A method of the
-        // Dialect trait will decide this. Also, `namespace` is the database
-        // of the table and not of the trigger, so a TEMP trigger on a table
-        // of an attached database qualifies its targets with that database,
-        // where SQLite finds them in temp, then main, then the attached
-        // databases.
+        // FIXME(pg-search-path): this qualifier finds the target of a
+        // statement of the body by the rules of SQLite, for each dialect.
+        // PostgreSQL finds it by the search path: a trigger on s.t whose
+        // function writes `log` writes public.log with the default search
+        // path. The resolver of the body below already finds the tables that
+        // the body reads by the search path when the dialect does
+        // (NameFacts::trigger_body_looks_up_tables_as_statement), and this
+        // qualifier will follow it. Also, `namespace` is the database of the
+        // table and not of the trigger, so a TEMP trigger on a table of an
+        // attached database qualifies its targets with that database, where
+        // SQLite finds them in temp, then main, then the attached databases.
         let database = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
             || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
         {
@@ -147,6 +163,8 @@ impl<'a> TriggerBodyBuilder<'a> {
             conflict_override: key.conflict_override,
             database,
             may_abort: false,
+            first_open_cursor: 0,
+            ended: false,
         }))
     }
 
@@ -157,7 +175,9 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// firing statement does not count them. Fails for a statement other than
     /// INSERT, UPDATE, DELETE and SELECT.
     pub fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
+        self.assert_reachable();
         let changes_rows = self.prepare_statement(&mut statement)?;
+        self.close_cursors();
         // The translation of an INSERT, UPDATE or DELETE sets the flag from
         // its own analysis, or keeps this conservative value. A SELECT does
         // not set it: it may abort only through the function calls and
@@ -177,6 +197,100 @@ impl<'a> TriggerBodyBuilder<'a> {
             self.program.emit_insn(Insn::ResetCount);
         }
         Ok(())
+    }
+
+    /// Appends the end of the body that skips the row of the firing statement,
+    /// as `RAISE(IGNORE)` does: the firing statement does not write, delete or
+    /// count the row, and the later triggers of the row do not run.
+    pub fn append_skip_row(&mut self) {
+        self.assert_reachable();
+        self.program.emit_raise_ignore();
+        self.ended = true;
+    }
+
+    /// Appends the end of the body that raises `error`: the body stops, and
+    /// the firing statement fails with the error, which undoes the changes of
+    /// the statement. The body computes `values` here, in their order, for
+    /// [DialectErrorTemplate::fill]. In a value, `NEW.c` and `OLD.c` read the
+    /// columns of the rows of the trigger.
+    pub fn append_error(
+        &mut self,
+        error: impl DialectErrorTemplate + 'static,
+        values: Vec<ast::Expr>,
+    ) -> Result<()> {
+        self.assert_reachable();
+        let error = if values.is_empty() {
+            HaltError::Known(LimboError::Dialect(error.fill(&[])))
+        } else {
+            let count = values.len();
+            let start_reg = self.program.alloc_registers(count);
+            for (reg, value) in (start_reg..).zip(values) {
+                self.emit_value_text(value, reg)?;
+            }
+            HaltError::Dialect {
+                template: Arc::new(error),
+                start_reg: to_u32(start_reg),
+                count: to_u32(count),
+            }
+        };
+        self.program.emit_halt_err(error);
+        self.may_abort = true;
+        self.ended = true;
+        Ok(())
+    }
+
+    /// Computes `value` into `dest`: the text that the output function of its
+    /// type gives, or NULL. A value without a type of the dialect stays as it
+    /// is stored.
+    fn emit_value_text(&mut self, mut value: ast::Expr, dest: usize) -> Result<()> {
+        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
+        self.program.set_may_abort(false);
+        let reg = self.program.alloc_register();
+        let resolver = &self.resolver;
+        let query = bind_query(
+            scalar_select(value, ast::Name::exact_str("text")),
+            resolver,
+            &mut self.program.binding(),
+            scalar_destination(reg),
+            self.connection,
+            &BindScope::default(),
+            false,
+        )?;
+        refuse_set_returning_call(&query.plan, "a text of an error of a trigger")?;
+        let value_type = query.plan.result_value_types();
+        compile_query(query, resolver, &mut self.program, self.connection)?;
+        let text = match value_type.as_deref() {
+            Some([ty]) => emit_output_text(&mut self.program, resolver, ty.ty.id, reg)?,
+            Some(types) => unreachable!("a query of one value has {} types", types.len()),
+            None => reg,
+        };
+        self.program.emit_insn(Insn::Copy {
+            src_reg: text,
+            dst_reg: dest,
+            extra_amount: 0,
+        });
+        self.may_abort |= self.program.may_abort();
+        Ok(())
+    }
+
+    /// Closes the b-tree cursors that the body opened before. The next
+    /// statement does not use them, and each write to a table saves the
+    /// position of the other cursors that are open on this table. The cursors
+    /// of the last statement need no instruction, because the program closes
+    /// all its cursors when it ends.
+    #[inline(never)]
+    fn close_cursors(&mut self) {
+        let end = self.program.cursor_ref.len();
+        for cursor_id in self.first_open_cursor..end {
+            let (_, cursor_type) = &self.program.cursor_ref[cursor_id];
+            if matches!(
+                cursor_type,
+                CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
+            ) {
+                self.program.emit_insn(Insn::Close { cursor_id });
+            }
+        }
+        self.first_open_cursor = end;
     }
 
     /// Refuses a statement that a trigger body cannot run, and rewrites NEW
@@ -205,9 +319,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// Appends an assignment of `value` to the column `column` of the NEW row:
     /// the row that the firing statement writes. The value is converted to the
     /// type of the column, and a later read of the column, in this body or
-    /// after it, reads the new value. Fails if the trigger has no NEW row that
-    /// it can change (an AFTER trigger, or a DELETE trigger), if the table has
-    /// no column `column`, or if the column is the rowid. An assignment to a
+    /// after it, reads the new value. An assignment to the rowid alias column
+    /// sets the key of the row. Fails if the trigger has no NEW row that it can
+    /// change (an AFTER trigger, or a DELETE trigger), if the table has no
+    /// column `column`, if the column is the rowid alias and the dialect makes
+    /// keys, or if the value has a set-returning call. An assignment to a
     /// generated column has no effect on the row, because the firing statement
     /// computes the column after its BEFORE triggers.
     ///
@@ -225,6 +341,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         column: &ast::Name,
         mut value: ast::Expr,
     ) -> Result<()> {
+        self.assert_reachable();
         let is_before = self.trigger.time == TriggerTime::Before;
         let has_new = TriggerRow::New.exists_for(&self.trigger.event);
         if !is_before || !has_new {
@@ -234,31 +351,22 @@ impl<'a> TriggerBodyBuilder<'a> {
             );
         }
         let (index, table_column) = assigned_column(self.table, column)?;
-        if table_column.is_rowid_alias() {
+        let is_key = table_column.is_rowid_alias();
+        // A statement of a dialect that makes keys shows NEW's rowid to its
+        // BEFORE INSERT triggers in a copy (see
+        // emit_new_rowid_for_before_triggers), and checks a new key of an
+        // UPDATE before its BEFORE triggers (see emit_update_column_values).
+        if is_key && self.resolver.facts().writes.generates_integer_primary_keys {
             bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
         }
-        let parameter = self.inputs.param(TriggerRow::New, Some(index));
+        // A read of the rowid alias column reads the rowid parameter (see
+        // rewrite_row_reference), so the assignment writes that parameter: the
+        // key that the statement reads after its BEFORE triggers.
+        let parameter = self
+            .inputs
+            .param(TriggerRow::New, (!is_key).then_some(index));
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
-        let select = ast::Select {
-            with: None,
-            body: ast::SelectBody {
-                select: ast::OneSelect::Select {
-                    distinctness: None,
-                    // A typed statement's result column needs a name. Nothing reads it.
-                    columns: vec![ast::ResultColumn::Expr(
-                        Box::new(value),
-                        Some(ast::As::ImplicitColumnName(column.clone())),
-                    )],
-                    from: None,
-                    where_clause: None,
-                    group_by: None,
-                    window_clause: vec![],
-                },
-                compounds: vec![],
-            },
-            order_by: vec![],
-            limit: None,
-        };
+        let select = scalar_select(value, column.clone());
         // The value is computed as a scalar subquery, so it can have
         // subqueries. As for a SELECT, the program builder records the
         // function calls and RAISE(ABORT) expressions that may abort.
@@ -266,12 +374,16 @@ impl<'a> TriggerBodyBuilder<'a> {
         let resolver = &self.resolver;
         let connection = self.connection;
         let value_reg = match table_column.value_type() {
-            Some(_) => emit_typed_value(
+            Some(ty) => emit_typed_value(
                 &mut self.program,
                 resolver,
                 connection,
                 select,
-                table_column,
+                &AssignTarget {
+                    column: table_column.name.as_str(),
+                    ty,
+                    kind: AssignKind::NewRow,
+                },
             )?,
             None => emit_converted_value(
                 &mut self.program,
@@ -305,6 +417,17 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(())
     }
 
+    /// Asserts that the code at the place of the next operation runs. The
+    /// dialect writes no operation after the end of the code, because the
+    /// operation would not run.
+    fn assert_reachable(&self) {
+        assert!(
+            !self.ended,
+            "an operation of trigger \"{}\" after the end of the code of its body",
+            self.trigger.name
+        );
+    }
+
     /// The rewrite of NEW and OLD in a statement or an expression of the body,
     /// for [visit_stmt_mut] and [visit_expr_with_subqueries_mut]: each
     /// expression that the walk visits, also in the WITH and RETURNING clauses
@@ -325,6 +448,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     fn row_references(&mut self) -> impl FnMut(&mut ast::Expr) -> Result<()> + '_ {
         let (inputs, table) = (&mut self.inputs, self.table);
         move |expr| inputs.rewrite_row_reference(expr, table)
+    }
+
+    /// The table of the trigger.
+    pub fn table(&self) -> &'a BTreeTable {
+        self.table
     }
 
     /// The conflict resolution that the statements of the body take in place
@@ -364,15 +492,16 @@ impl<'a> TriggerBodyBuilder<'a> {
     }
 }
 
-/// Compiles `select`, whose one column is a value that a trigger assigns to the typed `column`,
-/// into a new register. The typer casts the value to the column's type as it casts an
-/// INSERT value. Example: `NEW.n := '7'` stores 7 in an int4 column.
+/// Compiles `select`, whose one column is a value that a trigger assigns to a column of NEW,
+/// into a new register. The typer converts the value to the type of `target`, as the dialect
+/// converts the value of an assignment to NEW. Example: `NEW.n := '7'` stores 7 in an int4
+/// column.
 fn emit_typed_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     select: ast::Select,
-    column: &Column,
+    target: &AssignTarget<'_>,
 ) -> Result<usize> {
     let reg = program.alloc_register();
     let mut query = bind_query(
@@ -384,13 +513,51 @@ fn emit_typed_value(
         &BindScope::default(),
         true,
     )?;
+    refuse_set_returning_call(&query.plan, "a value that a trigger assigns to NEW")?;
     resolver
         .typing
-        .assign_insert_source(&mut query.plan, &|position| {
-            (position == 0).then_some(column)
-        })?;
+        .assign_query_value(&mut query.plan, target)?;
     compile_query(query, resolver, program, connection)?;
     Ok(reg)
+}
+
+/// Refuses a set-returning call, such as `generate_series(1, 3)`, in `plan`, the query of one
+/// value of a trigger body that `what` names. The call gives the value one row for each row of
+/// the call, in a scan that the binding adds to the query. The value has one row: PostgreSQL
+/// gives NULL for no row, and fails for more than one row.
+fn refuse_set_returning_call(plan: &Plan, what: &str) -> Result<()> {
+    if let Plan::Select(plan) = plan {
+        if !plan.joined_tables().is_empty() {
+            return Err(LimboError::NotSupported(format!(
+                "a set-returning function in {what} is not supported"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The SELECT of `value` without FROM, whose one result column has the name
+/// `name`. A typed statement's result column needs a name. Nothing reads it.
+fn scalar_select(value: ast::Expr, name: ast::Name) -> ast::Select {
+    ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![ast::ResultColumn::Expr(
+                    Box::new(value),
+                    Some(ast::As::ImplicitColumnName(name)),
+                )],
+                from: None,
+                where_clause: None,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    }
 }
 
 /// The destination of a SELECT that computes one value into `reg`.

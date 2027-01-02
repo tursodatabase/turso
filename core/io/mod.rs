@@ -998,6 +998,9 @@ impl Buffer {
     }
 }
 
+// A cache of plain memory, which no database owns. A buffer keeps the bytes
+// of its last use, so the caller overwrites them.
+// ast-grep-ignore: no-thread-local
 crate::thread::thread_local! {
     /// thread local cache to re-use temporary buffers to prevent churn when pool overflows
     pub(crate) static TEMP_BUFFER_CACHE: RefCell<TempBufferCache> = RefCell::new(TempBufferCache::new());

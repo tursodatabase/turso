@@ -5,7 +5,9 @@
 use turso_ast as ast;
 use turso_ast::{Expr, Literal, OperatorName, SqlValueFunction, Unresolved};
 use turso_pg_parser::prepared::{try_extract_execute, try_extract_prepare};
-use turso_pg_parser::translator::{frontend_stmt, FrontendStmt, PostgreSQLTranslator};
+use turso_pg_parser::translator::{
+    frontend_stmt, FrontendStmt, FunctionBody, PostgreSQLTranslator,
+};
 use turso_pg_parser::{parse, ParseError};
 
 fn translate(sql: &str) -> Result<ast::Stmt, ParseError> {
@@ -335,6 +337,14 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
             right,
         })
     };
+    let sublink = |operator: &str, all: bool, left: Expr, subquery: Expr| {
+        unresolved(Unresolved::QuantifiedSubLink {
+            name: OperatorName::unqualified(operator),
+            all,
+            left,
+            subquery,
+        })
+    };
     assert_eq!(
         expr("a = ANY (b)"),
         quantified("=", false, id("a"), id("b"))
@@ -363,11 +373,11 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
     );
     assert_eq!(
         expr("a > ANY (SELECT b FROM t)"),
-        quantified(">", false, id("a"), subquery("SELECT b FROM t"))
+        sublink(">", false, id("a"), subquery("SELECT b FROM t"))
     );
     assert_eq!(
         expr("a <= ALL (SELECT b FROM t)"),
-        quantified("<=", true, id("a"), subquery("SELECT b FROM t"))
+        sublink("<=", true, id("a"), subquery("SELECT b FROM t"))
     );
     // After parse analysis, `x = ANY (subquery)` and `x IN (subquery)` are the same sublink.
     assert_eq!(
@@ -389,14 +399,14 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
     // A schema on the operator name is kept.
     assert_eq!(
         expr("a OPERATOR(pg_catalog.=) ANY (SELECT b FROM t)"),
-        unresolved(Unresolved::Quantified {
+        unresolved(Unresolved::QuantifiedSubLink {
             name: OperatorName {
                 schema: Some("pg_catalog".to_string()),
                 name: "=".to_string(),
             },
             all: false,
             left: id("a"),
-            right: subquery("SELECT b FROM t"),
+            subquery: subquery("SELECT b FROM t"),
         })
     );
 }
@@ -637,7 +647,8 @@ fn a_type_of_another_database_setof_and_percent_type_are_not_supported() {
     let sql = "CREATE FUNCTION f(a t.c%TYPE) RETURNS int LANGUAGE sql AS 'SELECT 1'";
     assert!(matches!(
         frontend_stmt(sql, &parse(sql).unwrap()),
-        Err(ParseError::Sqlstate { sqlstate: "0A000", message, .. }) if message.contains("%TYPE")
+        Err(ParseError::Sqlstate { sqlstate, message, .. })
+            if sqlstate == "0A000" && message.contains("%TYPE")
     ));
 }
 
@@ -906,7 +917,14 @@ fn arrays_subscripts_and_slices_are_their_nodes() {
         expr("ARRAY(SELECT a FROM t)"),
         Expr::Unresolved(node) if matches!(*node, Unresolved::ArraySubLink(_))
     ));
-    assert_not_supported("SELECT (a).b FROM t", "field of a composite value");
+    assert_eq!(
+        expr("(a).b"),
+        unresolved(Unresolved::FieldSelect {
+            base: id("a"),
+            field: "b".to_string(),
+        })
+    );
+    assert_not_supported("SELECT (a).ctid FROM t", "field ctid of a row");
     assert_not_supported("SELECT (a).* FROM t", ".*");
 }
 
@@ -1331,8 +1349,11 @@ fn create_function_gives_the_types_next_to_the_statement() {
     );
     assert_eq!(definition.return_type, sys_with("varchar", &[num("5")]));
     // The body is as written: no cast to the return type, and `a` is a name.
+    let FunctionBody::Sql(body) = definition.body else {
+        panic!("a function in SQL has a body in SQL");
+    };
     assert_eq!(
-        definition.body,
+        body,
         op(
             "+",
             id("a"),

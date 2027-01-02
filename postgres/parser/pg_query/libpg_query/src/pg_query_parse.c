@@ -82,6 +82,8 @@ PgQueryInternalParsetreeAndError pg_query_raw_parse(const char* input, int parse
 		error->context   = NULL;
 		error->lineno    = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();
@@ -146,6 +148,8 @@ PgQueryParseResult pg_query_parse_opts(const char* input, int parser_options)
 		error->context   = NULL;
 		error->lineno    = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();
@@ -210,6 +214,8 @@ PgQueryProtobufParseResult pg_query_parse_protobuf_opts(const char* input, int p
 		error->context   = NULL;
 		error->lineno    = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();

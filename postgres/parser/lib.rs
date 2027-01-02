@@ -3,6 +3,9 @@
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
+// The generated file has one constant per line, which rustfmt would split.
+#[rustfmt::skip]
+pub mod errcodes;
 pub mod datetime_unit;
 mod identifier_list;
 mod names;
@@ -19,21 +22,26 @@ mod names;
 )]
 #[rustfmt::skip]
 pub mod pg_query;
+pub mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
+mod sqlstate;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
+pub mod extension_stmt;
 mod stored_index;
 mod stored_table;
 pub mod translator;
+pub mod triggers;
 mod type_name;
 pub mod type_stmt;
 
 pub use pg_query_error::PgQueryError;
+pub use sqlstate::SqlState;
 
 mod pg_query_error {
     use crate::pg_query;
@@ -65,7 +73,7 @@ pub enum ParseError {
     /// An error that PostgreSQL reports with this SQLSTATE.
     #[error("{message}")]
     Sqlstate {
-        sqlstate: &'static str,
+        sqlstate: SqlState,
         message: String,
         /// PostgreSQL's HINT field: how to get the same result in a way
         /// that is supported. The message does not repeat it.
@@ -75,7 +83,7 @@ pub enum ParseError {
 
 impl ParseError {
     /// An error that PostgreSQL reports with SQLSTATE `sqlstate`.
-    pub fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
+    fn sqlstate(sqlstate: SqlState, message: impl Into<String>) -> Self {
         Self::Sqlstate {
             sqlstate,
             message: message.into(),
@@ -92,7 +100,7 @@ impl ParseError {
     /// PostgreSQL's `feature_not_supported` error, reading "`what` is not supported".
     pub(crate) fn not_supported(what: impl std::fmt::Display) -> Self {
         Self::sqlstate(
-            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{what} is not supported"),
         )
     }
@@ -100,13 +108,13 @@ impl ParseError {
     /// PostgreSQL's `syntax_error`, for SQL that pg_query accepts but
     /// PostgreSQL refuses in a later step.
     pub(crate) fn syntax_error(message: impl Into<String>) -> Self {
-        Self::sqlstate(turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR, message)
+        Self::sqlstate(crate::errcodes::ERRCODE_SYNTAX_ERROR, message)
     }
 
     /// PostgreSQL's `internal_error`, which PostgreSQL reports for an error
     /// raised without a SQLSTATE.
     pub(crate) fn internal_error(message: impl Into<String>) -> Self {
-        Self::sqlstate(turso_pg_catalog::errcodes::ERRCODE_INTERNAL_ERROR, message)
+        Self::sqlstate(crate::errcodes::ERRCODE_INTERNAL_ERROR, message)
     }
 
     /// The error with the HINT `hint`.
@@ -183,95 +191,51 @@ fn restore_engine_name(
     Ok(())
 }
 
-/// The error for SQL that pg_query refuses. pg_query gives only the message
-/// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
+/// The error for SQL that pg_query refuses, with the SQLSTATE and the HINT of PostgreSQL.
 fn parse_error(error: pg_query::Error) -> ParseError {
     match error {
-        pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
-            let sqlstate = GRAMMAR_ERRORS
-                .iter()
-                .find(|(format, _)| matches_format(format, &message))
-                .map_or(
-                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
-                    |(_, sqlstate)| sqlstate,
-                );
-            ParseError::sqlstate(sqlstate, message)
+        pg_query::Error::Parse {
+            message,
+            sqlstate,
+            hint,
+        }
+        | pg_query::Error::Scan {
+            message,
+            sqlstate,
+            hint,
+        } => {
+            if nests_too_deeply(&message, sqlstate) {
+                return statement_too_deep();
+            }
+            ParseError::Sqlstate {
+                sqlstate,
+                message,
+                hint,
+            }
         }
         // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
         // A parse tree that skips protobuf would let tursopg parse such a statement.
-        pg_query::Error::Decode(_) => ParseError::sqlstate(
-            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "statement nests more deeply than the parser of tursopg accepts".to_string(),
-        ),
+        pg_query::Error::Decode(_) => statement_too_deep(),
         error => ParseError::PgQuery(error.into()),
     }
 }
 
-/// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
-/// `%s` and `%d` match any text.
-const GRAMMAR_ERRORS: &[(&str, &str)] = {
-    use turso_pg_catalog::errcodes::*;
-    &[
-        ("UNENCRYPTED PASSWORD is no longer supported", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("CREATE SCHEMA IF NOT EXISTS cannot include schema elements", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("current database cannot be changed", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("column number must be in range from 1 to %d", ERRCODE_INVALID_PARAMETER_VALUE),
-        ("constraints cannot be altered to be NOT VALID", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("modulus for hash partition provided more than once", ERRCODE_DUPLICATE_OBJECT),
-        ("remainder for hash partition provided more than once", ERRCODE_DUPLICATE_OBJECT),
-        ("MATCH PARTIAL not yet implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("a column list with %s is only supported for ON DELETE actions", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("CREATE EXTENSION ... FROM is no longer supported", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("CREATE OR REPLACE CONSTRAINT TRIGGER is not supported", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("CREATE ASSERTION is not yet implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("dropping an enum value is not implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("aggregates cannot have output arguments", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("WITH CHECK OPTION not supported on recursive views", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("only string constants are supported in JSON_TABLE path specification", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("precision for type float must be at least 1 bit", ERRCODE_INVALID_PARAMETER_VALUE),
-        ("precision for type float must be less than 54 bits", ERRCODE_INVALID_PARAMETER_VALUE),
-        ("UNIQUE predicate is not yet implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("frame start cannot be UNBOUNDED FOLLOWING", ERRCODE_WINDOWING_ERROR),
-        ("frame starting from following row cannot end with current row", ERRCODE_WINDOWING_ERROR),
-        ("frame end cannot be UNBOUNDED PRECEDING", ERRCODE_WINDOWING_ERROR),
-        ("frame starting from current row cannot have preceding rows", ERRCODE_WINDOWING_ERROR),
-        ("frame starting from following row cannot have preceding rows", ERRCODE_WINDOWING_ERROR),
-        ("unrecognized JSON encoding: %s", ERRCODE_INVALID_PARAMETER_VALUE),
-        ("role name \"%s\" is reserved", ERRCODE_RESERVED_NAME),
-        ("%s cannot be used as a role name here", ERRCODE_RESERVED_NAME),
-        ("an ordered-set aggregate with a VARIADIC direct argument must have one VARIADIC aggregated argument of the same data type", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("%s constraints cannot be marked DEFERRABLE", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("%s constraints cannot be marked NOT VALID", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("%s constraints cannot be marked NO INHERIT", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("%s constraints cannot be marked NOT ENFORCED", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("%s constraints cannot be marked ENFORCED", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("unrecognized partitioning strategy \"%s\"", ERRCODE_INVALID_PARAMETER_VALUE),
-        ("unsafe use of string constant with Unicode escapes", ERRCODE_FEATURE_NOT_SUPPORTED),
-        ("invalid Unicode escape", ERRCODE_INVALID_ESCAPE_SEQUENCE),
-        ("unsafe use of \\' in a string literal", ERRCODE_NONSTANDARD_USE_OF_ESCAPE_CHARACTER),
-    ]
-};
+/// Whether libpg_query refuses a statement with the error `message` and `sqlstate` because
+/// the parse tree of the statement nests too deeply. PostgreSQL can accept such a statement.
+// FIXME(pg-parse-tree): the protobuf output of libpg_query accepts at most 10000 levels, and
+// libpg_query can have a smaller stack than PostgreSQL (max_stack_depth). A parse tree that
+// skips protobuf, on a stack as large as the stack of PostgreSQL, would let tursopg parse such
+// a statement.
+fn nests_too_deeply(message: &str, sqlstate: SqlState) -> bool {
+    sqlstate == crate::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX
+        || message == "parse tree is nested too deeply to serialize to protobuf"
+}
 
-/// Whether `message` matches the printf `format`, where `%s` and `%d` match any text.
-fn matches_format(format: &str, message: &str) -> bool {
-    let mut parts = format.split("%s").flat_map(|part| part.split("%d"));
-    let Some(first) = parts.next() else {
-        return message.is_empty();
-    };
-    let Some(mut rest) = message.strip_prefix(first) else {
-        return false;
-    };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    rest.ends_with(last)
+fn statement_too_deep() -> ParseError {
+    ParseError::sqlstate(
+        crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+        "statement nests more deeply than the parser of tursopg accepts",
+    )
 }
 
 /// Whether the first statement in `parsed` sends rows to the client.
@@ -602,26 +566,41 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
     ))
 }
 
+/// The roles of the TO clause of CREATE POLICY.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PolicyRoles {
+    /// The roles in the order of the clause, up to the first PUBLIC.
+    pub roles: Vec<turso_ast::Grantee>,
+    /// Whether the clause names PUBLIC and other roles. PostgreSQL warns about the others.
+    pub ignores_roles: bool,
+}
+
 /// What a statement creates or alters. PostgreSQL checks that the current
 /// role may do that before it resolves the other names of the statement.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StatementTarget {
-    /// The schema, if the statement names one, that CREATE TABLE creates in.
+    /// The schema, if the statement names one, that CREATE TABLE or CREATE
+    /// SEQUENCE IF NOT EXISTS creates in.
     CreatedIn(Option<String>),
     /// The schema, if the statement names one, that CREATE FUNCTION creates
     /// in.
     FunctionCreatedIn(Option<String>),
     /// The schema, if the statement names one, and the name of the table of
-    /// ALTER TABLE, CREATE INDEX or CREATE POLICY.
+    /// ALTER TABLE or CREATE INDEX.
     Table(Option<String>, String),
+    /// The table of CREATE POLICY, and the roles of its TO clause, which PostgreSQL looks up
+    /// before the table.
+    Policy {
+        schema: Option<String>,
+        table: String,
+        roles: PolicyRoles,
+    },
 }
 
 /// What the statement creates or alters, when PostgreSQL checks the current
 /// role for it before it resolves the types, tables and functions that the
-/// statement names. None for other statements. None for CREATE TABLE IF NOT
-/// EXISTS, which core checks for
-/// [`translator::create_table_if_not_exists_name`], and for CREATE TEMPORARY
-/// TABLE, which the translation refuses.
+/// statement names. None for other statements, and for a temporary table or
+/// sequence, which the translation refuses.
 pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::{ObjectType, RangeVar};
@@ -647,12 +626,13 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     };
     let nodes = parse_result.protobuf.nodes();
     match &nodes.first()?.0 {
-        NodeRef::CreateStmt(create) => {
-            let relation = create.relation.as_ref()?;
-            if create.if_not_exists || relation.relpersistence == "t" {
-                return None;
-            }
-            Some(StatementTarget::CreatedIn(schema_of(relation)))
+        // Without IF NOT EXISTS, PostgreSQL checks the options of the sequence before the role.
+        NodeRef::CreateSeqStmt(create) if !create.if_not_exists => None,
+        NodeRef::CreateStmt(_) | NodeRef::CreateSeqStmt(_) => {
+            let relation = translator::created_relation(parse_result)?;
+            Some(StatementTarget::CreatedIn(
+                relation.schema.map(str::to_string),
+            ))
         }
         NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
             schema_of_name(&function.funcname),
@@ -664,7 +644,18 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
             table(&alter.relation)
         }
         NodeRef::IndexStmt(index) => table(&index.relation),
-        NodeRef::CreatePolicyStmt(policy) => table(&policy.table),
+        // PostgreSQL refuses the clauses before it looks for the table. The translation does it.
+        NodeRef::CreatePolicyStmt(policy)
+            if translator::refused_policy_clause(policy).is_none() =>
+        {
+            let relation = policy.table.as_ref()?;
+            Some(StatementTarget::Policy {
+                schema: schema_of(relation),
+                table: relation.relname.clone(),
+                // The translation reports a role list that it cannot read.
+                roles: translator::policy_roles(policy).ok()?,
+            })
+        }
         _ => None,
     }
 }
@@ -725,25 +716,6 @@ pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<Strin
     ) {
         return None;
     }
-    Some((
-        (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
-        relation.relname.clone(),
-    ))
-}
-
-/// Returns the (schema, table) of a positional VALUES INSERT (no explicit column list).
-/// Returns None for any other statement, for INSERT with a column list, or for DEFAULT VALUES.
-pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
-    use pg_query::NodeRef;
-
-    let nodes = parse_result.protobuf.nodes();
-    let (NodeRef::InsertStmt(insert), ..) = nodes.first()? else {
-        return None;
-    };
-    if !insert.cols.is_empty() || insert.select_stmt.is_none() {
-        return None;
-    }
-    let relation = insert.relation.as_ref()?;
     Some((
         (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
         relation.relname.clone(),
@@ -845,6 +817,27 @@ fn visit_foreign_key_tables<E>(
         visit_foreign_key_tables(child, visit)?;
     }
     Ok(())
+}
+
+/// Removes the foreign keys of a CREATE TABLE statement. The DEFERRABLE of a column's foreign key
+/// stays, because it is a constraint node of its own, which can also belong to a UNIQUE.
+pub fn remove_foreign_keys(parse_result: &mut ParseResult) {
+    fn remove(nodes: &mut Vec<pg_query::protobuf::Node>) {
+        nodes.retain_mut(|node| match &mut node.node {
+            Some(NodeEnum::Constraint(constraint)) => constraint.pktable.is_none(),
+            Some(NodeEnum::ColumnDef(column)) => {
+                remove(&mut column.constraints);
+                true
+            }
+            _ => true,
+        });
+    }
+    for stmt in &mut parse_result.protobuf.stmts {
+        let node = stmt.stmt.as_mut().and_then(|stmt| stmt.node.as_mut());
+        if let Some(NodeEnum::CreateStmt(create)) = node {
+            remove(&mut create.table_elts);
+        }
+    }
 }
 
 /// The reg type that a string constant is cast to.
@@ -1073,7 +1066,13 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         NodeEnum::CreateStmt(create) => nodes(&create.table_elts, stored),
         NodeEnum::AlterTableStmt(alter) => nodes(&alter.cmds, stored),
         NodeEnum::AlterTableCmd(cmd) => {
-            if let Some(def) = cmd.def.as_deref().and_then(|def| def.node.as_ref()) {
+            let Some(def) = cmd.def.as_deref().and_then(|def| def.node.as_ref()) else {
+                return;
+            };
+            // The definition of `ALTER COLUMN ... SET DEFAULT` is the default expression.
+            if cmd.subtype == pg_query::protobuf::AlterTableType::AtColumnDefault as i32 {
+                stored.expressions.push(def);
+            } else {
                 collect_stored_expressions(def, stored);
             }
         }
@@ -1437,13 +1436,27 @@ mod tests {
         );
         assert_eq!(target("CREATE INDEX i ON t (x)"), table(None, "t"));
         assert_eq!(
-            target("CREATE POLICY p ON app.t USING (true)"),
-            table(Some("app"), "t")
+            target("CREATE POLICY p ON app.t TO PUBLIC, r USING (true)"),
+            Some(StatementTarget::Policy {
+                schema: app(),
+                table: "t".to_string(),
+                roles: PolicyRoles {
+                    roles: vec![turso_ast::Grantee::Public],
+                    ignores_roles: true,
+                },
+            })
         );
-        // Core checks CREATE TABLE IF NOT EXISTS, and the translation refuses
-        // the other two.
-        assert_eq!(target("CREATE TABLE IF NOT EXISTS t (x int)"), None);
+        assert_eq!(
+            target("CREATE TABLE IF NOT EXISTS t (x int)"),
+            Some(StatementTarget::CreatedIn(None))
+        );
+        assert_eq!(
+            target("CREATE SEQUENCE IF NOT EXISTS app.s"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        // The translation refuses these three.
         assert_eq!(target("CREATE TEMPORARY TABLE t (x int)"), None);
+        assert_eq!(target("CREATE TEMP SEQUENCE IF NOT EXISTS s"), None);
         assert_eq!(target("ALTER TABLE IF EXISTS t ADD COLUMN y int"), None);
         // PostgreSQL resolves the names of these before it checks the role.
         assert_eq!(target("CREATE TABLE t AS SELECT 1 AS x"), None);
@@ -1683,6 +1696,21 @@ mod tests {
                 == 1
         );
         assert!(foreign_key_tables(&mut parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn remove_foreign_keys_keeps_the_other_constraints() {
+        let mut parse_result = parse(
+            "CREATE TABLE t (a int UNIQUE REFERENCES app.p NOT NULL, FOREIGN KEY (a) REFERENCES q, CHECK (a > 1))",
+        )
+        .unwrap();
+        remove_foreign_keys(&mut parse_result);
+        assert_eq!(
+            parse_result
+                .deparse(pg_query::DeparseOptions::default())
+                .unwrap(),
+            "CREATE TABLE t (a int UNIQUE NOT NULL, CHECK (a > 1))"
+        );
     }
 
     #[test]

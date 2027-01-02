@@ -111,6 +111,13 @@ impl CollationSeq {
             (Self::Text(collation), ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
                 collation.compare_strings(lhs.as_str(), rhs.as_str())
             }
+            // The rowid at the end of an index key is an integer. This arm keeps the compare
+            // inline: the general order of values is a function call.
+            (
+                Self::Text(_),
+                ValueRef::Numeric(Numeric::Integer(lhs)),
+                ValueRef::Numeric(Numeric::Integer(rhs)),
+            ) => lhs.cmp(&rhs),
             (Self::Text(_), _, _) => lhs.cmp(&rhs),
             (Self::Dialect(_), _, _) => {
                 unreachable!("a dialect comparison can fail: use CollationSeq::try_compare")
@@ -246,7 +253,7 @@ impl TextCollation {
     }
 
     #[inline(always)]
-    fn compare_strings(self, lhs: &str, rhs: &str) -> Ordering {
+    pub(crate) fn compare_strings(self, lhs: &str, rhs: &str) -> Ordering {
         match self {
             Self::Binary => binary_cmp(lhs, rhs),
             Self::NoCase => nocase_cmp(lhs, rhs),
@@ -848,10 +855,12 @@ pub(crate) fn no_native_comparison_error() -> LimboError {
 /// Calls [crate::dialect::DialectChecks::check_schema_expression_is_immutable].
 /// Example: PostgreSQL fails `CREATE INDEX ON t ((random()))` with 42P17.
 ///
-/// The binder of schema expressions calls this for a generated column, so
-/// each statement that binds one does the check. CREATE INDEX calls it for
-/// its expressions after it binds the names of all of them, because PostgreSQL
-/// reports an unknown name in one of them first.
+/// `expr` is the expression that core runs. CREATE INDEX calls this for its
+/// expressions after it binds the names of all of them, because PostgreSQL
+/// reports an unknown name in one of them first. The binder of schema
+/// expressions makes the check for a generated column itself, on a planned
+/// copy of the expression as written, so each statement that binds one does
+/// the check.
 pub(super) fn check_schema_expr_is_immutable(
     expr: &Expr,
     kind: crate::translate::expr::SelfReference,

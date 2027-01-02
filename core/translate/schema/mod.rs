@@ -1,18 +1,18 @@
 mod sqlite_schema_alter_rows;
+pub(crate) mod sqlite_schema_alter_text;
 mod sqlite_schema_rows;
 
 pub use sqlite_schema_rows::SqliteCatalog;
 pub(crate) use sqlite_schema_rows::{
-    alloc_sqlite_schema_cursor, emit_delete_sequence_backing_table_row,
-    emit_open_sqlite_schema_cursor, emit_schema_entry, open_sqlite_schema_for_write,
-    SchemaEntryType,
+    alloc_sqlite_schema_cursor, emit_create_sqlite_stat1_row,
+    emit_delete_sequence_backing_table_row, emit_open_sqlite_schema_cursor, emit_schema_entry,
+    open_sqlite_schema_for_write, SchemaEntryType,
 };
 
 use crate::dialect::{
-    AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateVirtualTable,
-    DropSchema, DropTable, DroppedRelation, ForeignKeyColumnCountCheck, TableText,
+    AutomaticIndex, CatalogCmd, CmdContext, ConstraintIndexName, CreateSchema, CreateTable,
+    CreateVirtualTable, DropSchema, DropTable, ForeignKeyColumnsCheck, Removal, TableText,
 };
-use std::collections::BTreeSet;
 
 use crate::sync::Arc;
 use crate::LimboError;
@@ -24,8 +24,8 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, BTreeCharacteristics, BTreeTable, ColDef,
-    Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem, RelationKind, Schema,
-    SchemaObjectType, Table, Type, SQLITE_SEQUENCE_TABLE_NAME,
+    Column, ConstraintPlacement, ForeignKey, SchemaObjectType, Table, Type,
+    SQLITE_SEQUENCE_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -42,9 +42,9 @@ use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::stored_names::{statement_with_call_schemas, StoredNames};
 use crate::translate::{roles, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{
-    check_expr_references_column, column_declared_type, dequote, escape_sql_string_literal,
-    is_builtin_strict_type, normalize_ident, quote_identifier, walk_schema_expressions,
-    SchemaExprOwner, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    column_declared_type, dequote, escape_sql_string_literal, is_builtin_strict_type,
+    normalize_ident, quote_identifier, walk_schema_expressions,
+    PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
@@ -680,7 +680,8 @@ fn validate(
             0,
             resolver.dialect.facts().schema.supports_namespaces,
             resolver.schema().ident_rules(),
-            resolver.dialect.facts().foreign_keys.column_count_check,
+            resolver.dialect.facts().foreign_keys.columns_check,
+            resolver.dialect.facts().schema.constraint_index_name,
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
@@ -750,7 +751,7 @@ fn validate(
             // where older Turso versions stored such tables still open.
             for constraint in constraints {
                 if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
-                    check_foreign_key_columns_exist(&table, columns)?;
+                    check_foreign_key_columns_exist(&table, columns, binder)?;
                 }
             }
             if !table.has_rowid {
@@ -807,128 +808,60 @@ fn validate(
                     )?;
                 }
             }
-            check_foreign_key_targets(&table, namespace, binder, connection)?;
+            for fk in &table.foreign_keys {
+                check_new_foreign_key(fk, &table, true, namespace, binder, connection)?;
+            }
         }
     }
     Ok(())
 }
 
-/// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key, or columns
-/// whose types cannot be compared with the types of its own columns, and
-/// checks that the role may reference the parent table.
-fn check_foreign_key_targets(
+/// Lets the dialect check the new foreign key `fk` of `table`
+/// ([crate::dialect::DialectChecks::check_new_foreign_key]). If `table_is_new` is true, CREATE
+/// TABLE makes `table`. If it is false, ALTER TABLE adds `fk` to it.
+pub(super) fn check_new_foreign_key(
+    fk: &ForeignKey,
     table: &BTreeTable,
+    table_is_new: bool,
     namespace: NamespaceRef,
-    binder: &Resolver,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    let checks = binder.catalog.dialect.checks();
-    let schema = binder.catalog.schema();
-    let typer = binder.catalog.typer_if_any();
-    for fk in &table.foreign_keys {
-        checks.check_foreign_key_target(&|| {
-            foreign_key_target_problem(fk, table, true, namespace, binder)
-        })?;
-        check_references_privilege(fk, namespace.database_id, binder, connection)?;
-        // PostgreSQL checks the privilege before the types.
-        if references_new_table(fk, table, namespace) {
-            check_foreign_key_column_types(typer, fk, table, table)?;
-        } else if let Some(parent) =
-            schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-        {
-            check_foreign_key_column_types(typer, fk, table, &parent)?;
-        }
-    }
-    Ok(())
-}
-
-/// Fails when a column of the foreign key `fk` cannot be compared with the parent column it
-/// references, as in PostgreSQL. Skips missing columns (a later check reports them) and pairs
-/// of untyped columns.
-pub(super) fn check_foreign_key_column_types(
-    typer: Option<&dyn crate::dialect::DialectTyper>,
-    fk: &ForeignKey,
-    child: &BTreeTable,
-    parent: &BTreeTable,
-) -> Result<()> {
-    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
-        parent
-            .primary_key_columns
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect()
-    } else {
-        fk.parent_columns.iter().map(String::as_str).collect()
-    };
-    for (child_column, parent_column) in fk.child_columns.iter().zip(parent_columns) {
-        let (Some((_, child_column)), Some((_, parent_column))) = (
-            child.get_column(child_column),
-            parent.get_column(parent_column),
-        ) else {
-            continue;
-        };
-        if (child_column.value_type(), parent_column.value_type()) == (None, None) {
-            continue;
-        }
-        crate::schema::typed_key_column_comparison(typer, fk, child, child_column, parent_column)?;
-    }
-    Ok(())
-}
-
-/// Fails when the role lacks the REFERENCES privilege on the parent table of
-/// `fk` and on a column that `fk` refers to, as in PostgreSQL: the checks of
-/// the foreign key read these columns of the parent table. A parent that the
-/// schema does not have yet is the new table itself.
-pub(super) fn check_references_privilege(
-    fk: &ForeignKey,
-    database_id: usize,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let parent = resolver.with_schema(database_id, |s| {
-        s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-    });
-    let Some(parent) = parent else {
-        return Ok(());
+    let parent = NamespaceRef {
+        database_id: namespace.database_id,
+        id: fk.parent_namespace,
     };
-    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
-        parent
-            .primary_key_columns
-            .iter()
-            .map(|(column, _)| column.as_str())
-            .collect()
-    } else {
-        fk.parent_columns.iter().map(String::as_str).collect()
-    };
-    // A key that names a column that the parent does not have is an error of
-    // its own. Only the privilege on the table lets the statement get there.
-    let referenced: Option<Vec<&str>> = parent_columns
-        .iter()
-        .map(|column| {
-            let (_, column) = parent.get_column(column)?;
-            Some(column.name.as_str())
-        })
-        .collect();
-    roles::check_privilege_on_columns(
-        resolver,
-        connection,
-        NamespaceRef {
-            database_id,
-            id: fk.parent_namespace,
+    let references_new_table =
+        table_is_new && parent.id == namespace.id && fk.parent_table.is(table.name.as_str());
+    resolver.catalog.dialect.checks().check_new_foreign_key(
+        resolver.schema(),
+        fk,
+        table,
+        references_new_table,
+        &|columns| {
+            roles::check_privilege_on_columns(
+                resolver,
+                connection,
+                parent,
+                fk.parent_table.as_str(),
+                ast::Privilege::References,
+                columns,
+            )
         },
-        parent.name.as_str(),
-        ast::Privilege::References,
-        &referenced.unwrap_or_default(),
     )
 }
 
 /// Fails when `columns`, the child columns of a FOREIGN KEY table
-/// constraint, name a column that `table` does not have.
+/// constraint, name a column that `table` does not have, unless the dialect checks it later.
 pub(super) fn check_foreign_key_columns_exist(
     table: &BTreeTable,
     columns: &[ast::IndexedColumn],
+    resolver: &Resolver,
 ) -> Result<()> {
+    match resolver.facts().foreign_keys.columns_check {
+        ForeignKeyColumnsCheck::WhenParsed => {}
+        ForeignKeyColumnsCheck::AfterTargetLookup => return Ok(()),
+    }
     if let Some(unknown) = columns
         .iter()
         .find(|c| table.get_column(c.col_name.as_str()).is_none())
@@ -939,202 +872,6 @@ pub(super) fn check_foreign_key_columns_exist(
         )));
     }
     Ok(())
-}
-
-/// What is wrong with the table or columns that `fk`, a foreign key of `table`,
-/// references. If `table_is_new` is true, CREATE TABLE makes `table`, and a
-/// foreign key can reference `table` before the schema has it. If
-/// `table_is_new` is false, the schema has `table` and its unique indexes, as
-/// for ALTER TABLE.
-pub(super) fn foreign_key_target_problem<'a>(
-    fk: &'a ForeignKey,
-    table: &BTreeTable,
-    table_is_new: bool,
-    namespace: NamespaceRef,
-    binder: &Resolver,
-) -> Option<ForeignKeyTargetProblem<'a>> {
-    use ForeignKeyTargetProblem::*;
-    let schema = binder.catalog.schema();
-    let parent_table = fk.parent_table.as_str();
-    let references_itself = table_is_new && references_new_table(fk, table, namespace);
-    let existing_parent;
-    let parent = if references_itself {
-        table
-    } else {
-        // relation_kind tells a materialized view from its B-tree table.
-        match schema.relation_kind(fk.parent_namespace, parent_table) {
-            Some(RelationKind::Table) => {
-                // User statements see a table with an overlay as a virtual
-                // table, not as its stored B-tree table.
-                let parent_namespace = NamespaceRef {
-                    database_id: namespace.database_id,
-                    id: fk.parent_namespace,
-                };
-                if binder
-                    .table_overlay(parent_namespace, parent_table)
-                    .is_some()
-                {
-                    return Some(VirtualTable {
-                        table: parent_table,
-                    });
-                }
-                let Some(found) = schema.get_btree_table(fk.parent_namespace, parent_table) else {
-                    return Some(VirtualTable {
-                        table: parent_table,
-                    });
-                };
-                existing_parent = found;
-                existing_parent.as_ref()
-            }
-            Some(RelationKind::Index) => {
-                return Some(Index {
-                    index: parent_table,
-                })
-            }
-            Some(RelationKind::View | RelationKind::MaterializedView | RelationKind::Sequence) => {
-                return Some(ViewOrSequence {
-                    relation: parent_table,
-                });
-            }
-            None => {
-                return Some(MissingRelation {
-                    relation: parent_table,
-                })
-            }
-        }
-    };
-    // The referenced columns as positions in the parent table, in the order
-    // of the foreign key. `get_column` matches names as the engine does.
-    let parent_columns: Vec<usize> = if fk.parent_columns.is_empty() {
-        if parent.primary_key_columns.is_empty() {
-            return Some(NoPrimaryKey {
-                table: parent_table,
-            });
-        }
-        // A new table can name a key column that it does not have, in the
-        // PostgreSQL frontend. A later check of the table reports that.
-        key_column_positions(
-            parent,
-            parent.primary_key_columns.iter().map(|(name, _)| name),
-        )?
-    } else {
-        let mut positions = Vec::with_capacity(fk.parent_columns.len());
-        for name in fk.parent_columns.iter() {
-            let Some((position, _)) = parent.get_column(name) else {
-                return Some(MissingColumn { column: name });
-            };
-            positions.push(position);
-        }
-        positions
-    };
-    let parent_column_set: BTreeSet<usize> = parent_columns.iter().copied().collect();
-    // Only a column list that the foreign key writes is checked for repeats.
-    if !fk.parent_columns.is_empty() && parent_column_set.len() < parent_columns.len() {
-        return Some(RepeatedColumn);
-    }
-    let candidates = parent_key_candidates(parent, references_itself, schema, fk.parent_namespace);
-    // A candidate matches when it has the same columns. The length check keeps
-    // a key that repeats a column, such as (a, a), from matching (a).
-    let mut candidates_with_the_same_columns = candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.columns.len() == parent_columns.len()
-                && candidate.column_set == parent_column_set
-        })
-        .peekable();
-    if candidates_with_the_same_columns.peek().is_none() {
-        return Some(NoMatchingUniqueKey {
-            table: parent_table,
-        });
-    }
-    // PostgreSQL looks for the unique key before it compares the column
-    // counts.
-    if parent_columns.len() != fk.child_columns.len() {
-        return Some(ColumnCountMismatch);
-    }
-    if !candidates_with_the_same_columns.any(|candidate| candidate.columns == parent_columns) {
-        return Some(ColumnsInOtherOrder {
-            table: parent_table,
-        });
-    }
-    None
-}
-
-/// Whether `fk`, a foreign key of the new table `table` in `namespace`,
-/// references `table` itself.
-fn references_new_table(fk: &ForeignKey, table: &BTreeTable, namespace: NamespaceRef) -> bool {
-    fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str())
-}
-
-/// A unique key of a parent table that can be the parent key of a foreign
-/// key: its primary key, a [crate::schema::UniqueSet], or a unique index. The
-/// foreign key check compares its columns by their positions in the table.
-struct ParentKeyCandidate {
-    /// The positions in the order of the key.
-    columns: Vec<usize>,
-    /// The same positions, as a set.
-    column_set: BTreeSet<usize>,
-}
-
-impl ParentKeyCandidate {
-    fn new(columns: Vec<usize>) -> Self {
-        let column_set = columns.iter().copied().collect();
-        Self {
-            columns,
-            column_set,
-        }
-    }
-}
-
-/// The parent key candidates of `table`: its primary key and its unique
-/// constraints, and for a table that exists already, its unique indexes. A
-/// partial index or an index on an expression is not one. A key that names a
-/// column the table does not have is left out; a later check of the table
-/// reports it.
-fn parent_key_candidates(
-    table: &BTreeTable,
-    is_new_table: bool,
-    schema: &Schema,
-    namespace: NamespaceId,
-) -> Vec<ParentKeyCandidate> {
-    let mut candidates = vec![];
-    if !table.primary_key_columns.is_empty() {
-        candidates.extend(
-            key_column_positions(
-                table,
-                table.primary_key_columns.iter().map(|(name, _)| name),
-            )
-            .map(ParentKeyCandidate::new),
-        );
-    }
-    if is_new_table {
-        candidates.extend(table.unique_sets.iter().filter_map(|set| {
-            key_column_positions(table, set.columns.iter().map(|column| &column.name))
-                .map(ParentKeyCandidate::new)
-        }));
-    } else {
-        candidates.extend(
-            schema
-                .get_indices(namespace, table.name.as_str())
-                .filter(|index| index.unique && index.where_clause.is_none())
-                .filter(|index| index.columns.iter().all(|c| c.expression().is_none()))
-                .map(|index| {
-                    ParentKeyCandidate::new(index.columns.iter().map(|c| c.pos_in_table).collect())
-                }),
-        );
-    }
-    candidates
-}
-
-/// The positions of the columns `names` of `table`, or None when `table` has
-/// no column of one of the names.
-fn key_column_positions<'a>(
-    table: &BTreeTable,
-    names: impl Iterator<Item = &'a String>,
-) -> Option<Vec<usize>> {
-    names
-        .map(|name| table.get_column(name).map(|(position, _)| position))
-        .collect()
 }
 
 /// SQLite's column type check: any name in a non-STRICT table, and in a STRICT table
@@ -1404,7 +1141,8 @@ fn emit_ctas_insert(
         resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
-        ForeignKeyColumnCountCheck::WhenParsed,
+        ForeignKeyColumnsCheck::WhenParsed,
+        resolver.facts().schema.constraint_index_name,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
@@ -1556,6 +1294,15 @@ pub(super) fn translate_create_table(
         return Ok(());
     }
 
+    // `roles::check_statement_privileges` skips CREATE TABLE AS, so that an error of the query
+    // comes before the missing privilege.
+    if ctas_info.is_some() && !temporary {
+        if matches!(program.get_query_mode(), crate::QueryMode::Normal) {
+            super::check_tx_read_only(connection)?;
+        }
+        super::roles::check_create_in_schema(resolver, &tbl_name)?;
+    }
+
     // Like SQLite, the body is only checked when the table is really created,
     // so IF NOT EXISTS on an existing table succeeds whatever the body says.
     validate(&body, &normalized_tbl_name, namespace, resolver, connection)?;
@@ -1705,7 +1452,8 @@ pub(super) fn translate_create_table(
         0,
         resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
-        resolver.facts().foreign_keys.column_count_check,
+        resolver.facts().foreign_keys.columns_check,
+        resolver.facts().schema.constraint_index_name,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
@@ -1715,7 +1463,7 @@ pub(super) fn translate_create_table(
     for column in table.columns_mut().iter_mut() {
         column.bind_default(resolver)?;
     }
-    let index_regs = collect_autoindexes(&table, program)?;
+    let indexed_sets = collect_autoindexes(&table, program)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
     // checks, and that fails on a RAISE outside a trigger. The SELECT reads STORED
@@ -1737,26 +1485,26 @@ pub(super) fn translate_create_table(
         }
     }
 
-    if let Some(index_regs) = index_regs.as_ref() {
-        for index_reg in index_regs.iter() {
-            program.emit_insn(Insn::CreateBtree {
-                db: database_id,
-                root: *index_reg,
-                flags: CreateBTreeFlags::new_index(),
-            });
-        }
+    for (_, index_reg) in &indexed_sets {
+        program.emit_insn(Insn::CreateBtree {
+            db: database_id,
+            root: *index_reg,
+            flags: CreateBTreeFlags::new_index(),
+        });
     }
 
-    let automatic_indexes: Vec<AutomaticIndex> = index_regs
+    let automatic_indexes: Vec<AutomaticIndex> = indexed_sets
         .into_iter()
-        .flatten()
         .enumerate()
-        .map(|(idx, root_reg)| AutomaticIndex {
-            name: format!(
-                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{}",
-                mangled_tbl_name,
-                idx + 1
-            ),
+        .map(|(idx, (set, root_reg))| AutomaticIndex {
+            name: match table.constraint_index_name {
+                ConstraintIndexName::TableAndNumber => format!(
+                    "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{}",
+                    mangled_tbl_name,
+                    idx + 1
+                ),
+                ConstraintIndexName::OfConstraint => set.index_name().to_owned(),
+            },
             root_reg,
         })
         .collect();
@@ -2022,20 +1770,18 @@ pub(super) fn translate_drop_schema(
 
 const SQLITE_TABLEID: &str = "sqlite_schema";
 
-/// Check if an automatic PRIMARY KEY index is required for the table.
-/// If so, create a register for the index root page and return it.
+/// The PRIMARY KEY and UNIQUE constraints of `table` that need an automatic
+/// index, each with a new register for the root page of its index. The
+/// constraints of one column come first, then the others.
 ///
-/// An automatic PRIMARY KEY index is not required if:
-/// - The table has no PRIMARY KEY
-/// - The table has a single-column PRIMARY KEY whose typename is _exactly_ "INTEGER" e.g. not "INT".
-///   In this case, the PRIMARY KEY column becomes an alias for the rowid.
-///
-/// Otherwise, an automatic PRIMARY KEY index is required.
-fn collect_autoindexes(
-    table: &BTreeTable,
+/// A PRIMARY KEY needs no index if the table has no rowid, or if the key is
+/// one column whose type name is exactly "INTEGER", not "INT". Such a column
+/// is an alias of the rowid.
+fn collect_autoindexes<'a>(
+    table: &'a BTreeTable,
     program: &mut ProgramBuilder,
-) -> Result<Option<Vec<usize>>> {
-    let mut regs: Vec<usize> = Vec::new();
+) -> Result<Vec<(&'a crate::schema::UniqueSet, usize)>> {
+    let mut sets = Vec::new();
 
     // include UNIQUE singles, include PK single only if not rowid alias
     for us in table.unique_sets.iter().filter(|us| us.columns.len() == 1) {
@@ -2059,34 +1805,22 @@ fn collect_autoindexes(
         };
 
         if needs_index {
-            regs.push(program.alloc_register());
+            sets.push((us, program.alloc_register()));
         }
     }
 
-    for _us in table.unique_sets.iter().filter(|us| us.columns.len() > 1) {
-        if !table.has_rowid && _us.is_primary_key {
+    for us in table.unique_sets.iter().filter(|us| us.columns.len() > 1) {
+        if !table.has_rowid && us.is_primary_key {
             continue;
         }
-        regs.push(program.alloc_register());
+        sets.push((us, program.alloc_register()));
     }
-    if regs.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(regs))
-    }
+    Ok(sets)
 }
 
-/// Checks the key columns of the PRIMARY KEY and UNIQUE table constraints
-/// `constraints` of the new table `table`. `checks` decides about a key that
-/// the table does not have, and about a key that its constraint names a
-/// second time. Then a key that the table does not have is an error. `name`
-/// is the name of the table as the statement wrote it.
-///
-/// The order is the order of PostgreSQL's transformIndexConstraint for
-/// CREATE TABLE: it takes the constraints in the order of the statement and
-/// the keys of a constraint in order. It looks for the key in the table, and
-/// then compares the key with the earlier keys.
-/// Example: `UNIQUE (a, b, a, b)` without a column `b` fails for `b`.
+/// Lets the dialect check each PRIMARY KEY and UNIQUE constraint of a new table, in the order of
+/// the statement. Then a key that the table does not have is an error. `name` is the name of the
+/// table as the statement wrote it.
 fn check_key_columns(
     table: &BTreeTable,
     name: &str,
@@ -2103,14 +1837,7 @@ fn check_key_columns(
             continue;
         }
         let set = crate::schema::UniqueSet::from_table_constraint(constraint)?;
-        for (position, key) in set.columns.iter().enumerate() {
-            if table.get_column(&key.name).is_none() {
-                checks.check_missing_key_column(&key.name)?;
-            }
-            if set.names_before(position, table.name.rules()) {
-                checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
-            }
-        }
+        checks.check_key_columns(Some(table), &set)?;
     }
     for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
         if table.get_column(&key.name).is_none() {
@@ -2344,28 +2071,6 @@ pub(super) fn translate_drop_table(
         );
     };
     validate_drop_table(&resolver.catalog, namespace, name, connection)?;
-    let dependents = crate::translate::view::dependents_blocking_drop(
-        resolver,
-        connection,
-        namespace,
-        &normalized_name,
-    );
-    if !dependents.is_empty() {
-        return Err(LimboError::dependent_objects(
-            format!(
-                "table {}",
-                resolver.with_schema(database_id, |schema| {
-                    connection.dialect().relation_name_in_messages(
-                        connection,
-                        schema,
-                        namespace.id,
-                        &normalized_name,
-                    )
-                })
-            ),
-            dependents,
-        ));
-    }
     let owned_sequences = if table.btree().is_some() && namespace.database_id == MAIN_DB_ID {
         resolver.catalog.dialect.owned_sequences(
             resolver.schema(),
@@ -2376,20 +2081,10 @@ pub(super) fn translate_drop_table(
     } else {
         Vec::new()
     };
-    let dropped = DroppedRelation::Table(&normalized_name);
-    connection.dialect().checks().check_drop_of_used_relation(
+    connection.dialect().checks().check_removal(
         connection,
         namespace,
-        dropped,
-        &|| {
-            refuse_drop_of_used_sequences(
-                resolver,
-                connection,
-                namespace,
-                &owned_sequences,
-                dropped,
-            )
-        },
+        Removal::Table(&normalized_name),
     )?;
     emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
@@ -2853,92 +2548,32 @@ pub(super) fn translate_drop_table(
     Ok(())
 }
 
-/// Fails with the error of the DROP of `dropped` when an object still calls
-/// a sequence function on one of `sequences` of `namespace` once `dropped`
-/// is gone: a column default, generated column, CHECK constraint, row
-/// security policy, index, view or trigger. Objects of `dropped`, and of a
-/// relation in the connection's removal scope, do not count, because the
-/// statement removes them too.
-pub(super) fn refuse_drop_of_used_sequences(
+/// Fails with the error of `DROP SEQUENCE` when an expression of the schema
+/// calls a sequence function on `sequence` of `namespace`: a column default,
+/// generated column, CHECK constraint, row security policy, index, view or
+/// trigger.
+pub(super) fn refuse_drop_of_called_sequence(
     resolver: &Resolver,
     connection: &Connection,
     namespace: NamespaceRef,
-    sequences: &[String],
-    dropped: DroppedRelation,
+    sequence: &str,
 ) -> Result<()> {
-    if sequences.is_empty() {
-        return Ok(());
-    }
-
-    let removal_scope = (namespace.database_id == MAIN_DB_ID)
-        .then(|| connection.removal_scope())
-        .flatten();
-    let is_dropped_table = |owner_namespace: NamespaceId, table_name: &str| {
-        owner_namespace == namespace.id
-            && matches!(dropped, DroppedRelation::Table(table) if table == table_name)
-    };
-    let is_dropped_column = |owner_namespace: NamespaceId, table_name: &str, column: &str| {
-        owner_namespace == namespace.id
-            && matches!(
-                dropped,
-                DroppedRelation::Column { table: dropped_table, column: dropped_column }
-                    if dropped_table == table_name && crate::schema::ident::same(resolver.schema().ident_rules(), dropped_column, column)
-            )
-    };
-    let is_dropped = |database_id: usize, owner_namespace: NamespaceId, owner: &SchemaExprOwner| {
-        if database_id != namespace.database_id {
-            return false;
-        }
-
-        if removal_scope
-            .as_ref()
-            .is_some_and(|scope| scope.removes(owner_namespace, owner.relation_name()))
-        {
-            return true;
-        }
-        match owner {
-            SchemaExprOwner::ColumnDefault { table, column } => {
-                is_dropped_table(owner_namespace, &table.legacy_name())
-                    || is_dropped_column(owner_namespace, &table.legacy_name(), &column.name)
-            }
-            SchemaExprOwner::CheckConstraint { table, constraint } => {
-                is_dropped_table(owner_namespace, &table.legacy_name())
-                    || constraint.column.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                            && check_expr_references_column(&constraint.expr, column)
-                    })
-            }
-            SchemaExprOwner::GeneratedColumn { table, .. }
-            | SchemaExprOwner::Policy { table, .. } => {
-                is_dropped_table(owner_namespace, &table.legacy_name())
-            }
-            SchemaExprOwner::Index(index) => is_dropped_table(owner_namespace, &index.table_name),
-            SchemaExprOwner::Trigger(trigger) => {
-                is_dropped_table(owner_namespace, &trigger.table_name)
-            }
-            SchemaExprOwner::View(_) | SchemaExprOwner::MaterializedView(_) => false,
-        }
-    };
-    let checked_sequence_called_by = |expr: &ast::Expr| {
-        crate::translate::sequence::sequence_called_by(expr, resolver)
-            .filter(|(sequence_namespace, sequence)| {
-                sequence_namespace.database_id == namespace.database_id
-                    && sequence_namespace.id == namespace.id
-                    && sequences.contains(sequence)
-            })
-            .map(|(_, sequence)| sequence)
+    let calls_sequence = |expr: &ast::Expr| {
+        crate::translate::sequence::sequence_called_by(expr, resolver).is_some_and(
+            |(called_namespace, called)| {
+                called_namespace.database_id == namespace.database_id
+                    && called_namespace.id == namespace.id
+                    && called == sequence
+            },
+        )
     };
     let dialect = resolver.catalog.dialect.as_ref();
     let mut usage = None;
     for (database_id, _, _) in connection.list_all_databases() {
         resolver.with_schema(database_id, |schema| {
-            walk_schema_expressions(schema, dialect, &mut |owner_namespace, owner, expr| {
-                // Most nodes call no sequence, so the owner test, which scans
-                // the removal scope and allocates, runs only on a call.
-                if usage.is_none() {
-                    usage = checked_sequence_called_by(expr)
-                        .filter(|_| !is_dropped(database_id, owner_namespace, &owner))
-                        .map(|sequence| (owner.to_string(), sequence));
+            walk_schema_expressions(schema, dialect, &mut |_, owner, expr| {
+                if usage.is_none() && calls_sequence(expr) {
+                    usage = Some(owner.to_string());
                 }
                 Ok(if usage.is_some() {
                     WalkControl::SkipChildren
@@ -2948,23 +2583,13 @@ pub(super) fn refuse_drop_of_used_sequences(
             })
         })?;
     }
-    let Some((owner, sequence)) = usage else {
-        return Ok(());
-    };
-    let name = |relation: &str| {
-        resolver.with_schema(namespace.database_id, |schema| {
-            dialect.relation_name_in_messages(connection, schema, namespace.id, relation)
-        })
-    };
-    let dropped = match dropped {
-        DroppedRelation::Sequence(sequence) => format!("sequence {}", name(sequence)),
-        DroppedRelation::Table(table) => format!("table {}", name(table)),
-        DroppedRelation::Column { table, column } => {
-            format!("column {column} of table {}", name(table))
-        }
-    };
-    let usage = format!("{owner} depends on sequence {}", name(&sequence));
-    Err(LimboError::dependent_objects(dropped, vec![usage]))
+    match usage {
+        Some(owner) => Err(LimboError::dependent_objects(
+            format!("sequence {sequence}"),
+            vec![format!("{owner} depends on sequence {sequence}")],
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Marks the transaction as having changed the schema, so that a rollback restores the connection

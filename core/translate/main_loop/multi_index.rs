@@ -22,25 +22,13 @@ fn emit_multi_index_or_residual_filters(
         }
     }
 
-    for residual_expr in residual_exprs {
-        let jump_target_when_true = program.allocate_label();
-        let condition_metadata = ConditionMetadata {
-            jump_if_condition_is_true: false,
-            jump_target_when_true,
-            jump_target_when_false: jump_target,
-            jump_target_when_null: jump_target,
-        };
-        translate_condition_expr(
-            program,
-            table_references,
-            residual_expr,
-            condition_metadata,
-            &t_ctx.resolver,
-        )?;
-        program.preassign_label_to_next_insn(jump_target_when_true);
-    }
-
-    Ok(())
+    translate_jump_if_not_all_true(
+        program,
+        table_references,
+        residual_exprs,
+        jump_target,
+        &t_ctx.resolver,
+    )
 }
 
 fn emit_seek_multi_index_branch(

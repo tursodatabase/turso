@@ -2,11 +2,13 @@
 # IF, CASE, variables, SELECT INTO, PERFORM, the TG_ variables, and SQL
 # statements that change other rows.
 #
-# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
-# default `expect` block is the answer of PostgreSQL 18, and its
-# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
-# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
-# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+# tursopg runs only trigger functions whose body assigns to columns of NEW,
+# runs RAISE EXCEPTION, and returns NEW, OLD or NULL.
+# Each gap test has a `@compat-gap` label: its default `expect` block is the
+# answer of PostgreSQL 18, and its `expect @tursopg` block is the current
+# answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
+# fails with "gap fixed". Then delete only `@compat-gap` and the
+# `expect @tursopg` block, and keep the test.
 #
 # The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
 # the message. A change that adds part of PL/pgSQL must refuse the other parts
@@ -16,7 +18,6 @@
 
 # Assignments to NEW
 
-@compat-gap "syntax:plpgsql-assignment"
 test assign-new-column-in-insert-trigger {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -30,11 +31,7 @@ expect {
     3|30
     5|50
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assign-new-column-in-update-trigger {
     CREATE TABLE t (a int, changes int);
     INSERT INTO t VALUES (1, 0);
@@ -47,11 +44,7 @@ test assign-new-column-in-update-trigger {
 expect {
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test returning-shows-row-of-trigger {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -62,11 +55,7 @@ expect {
     1|10
     2|20
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-converts-value-to-column-type {
     CREATE TABLE t (a int, b text);
     CREATE FUNCTION set_values() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := '12'; NEW.b := 3.5; RETURN NEW; END $$;
@@ -77,11 +66,7 @@ test assignment-converts-value-to-column-type {
 expect {
     12|3.5
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-of-invalid-value {
     CREATE TABLE t (a int);
     CREATE FUNCTION set_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 'abc'; RETURN NEW; END $$;
@@ -92,12 +77,8 @@ test assignment-of-invalid-value {
 expect error {
     invalid input syntax for type integer: "abc"
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PostgreSQL finds the missing column when the function runs.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-to-missing-column {
     CREATE TABLE t (a int);
     CREATE FUNCTION set_nosuch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.nosuch := 1; RETURN NEW; END $$;
@@ -108,12 +89,33 @@ test assignment-to-missing-column {
 expect error {
     record "new" has no field "nosuch"
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+test assignment-reads-missing-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION add_nosuch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.nosuch + 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_add BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_nosuch();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    record "new" has no field "nosuch"
 }
 
-# A statement that changes no row does not run the function.
-@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-missing-column-of-old {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION read_nosuch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := OLD.nosuch; RETURN NEW; END $$;
+    CREATE TRIGGER t_read BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION read_nosuch();
+    UPDATE t SET a = 2;
+}
+@sqlstate 42703
+expect error {
+    record "old" has no field "nosuch"
+}
+
+# A statement that changes no row does not run the function. tursopg finds
+# the missing column when it prepares the statement that fires the trigger.
+@compat-gap "syntax:plpgsql-errors-at-run-time"
 test assignment-to-missing-column-and-no-rows {
     CREATE TABLE t (a int);
     CREATE FUNCTION set_nosuch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.nosuch := 1; RETURN NEW; END $$;
@@ -124,12 +126,11 @@ test assignment-to-missing-column-and-no-rows {
 expect {
     0
 }
-@sqlstate 0A000
+@sqlstate 42703
 expect @tursopg error {
 }
 
 # The constraints apply to the row that the trigger returns.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-of-null-to-not-null-column {
     CREATE TABLE t (a int NOT NULL);
     CREATE FUNCTION clear_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NULL; RETURN NEW; END $$;
@@ -140,12 +141,8 @@ test assignment-of-null-to-not-null-column {
 expect error {
     null value in column "a" of relation "t" violates not-null constraint
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # PostgreSQL runs the triggers of an event in the byte order of their names.
-@compat-gap "syntax:plpgsql-assignment"
 test triggers-run-in-byte-order-of-names {
     CREATE TABLE t (a int, log text DEFAULT '');
     CREATE FUNCTION add_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'a'; RETURN NEW; END $$;
@@ -162,12 +159,8 @@ test triggers-run-in-byte-order-of-names {
 expect {
     qabc
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # A rename does not change the text of a function.
-@compat-gap "syntax:plpgsql-assignment"
 test renamed-column-is-not-renamed-in-function {
     CREATE TABLE t (a int, b int);
     CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
@@ -179,11 +172,8 @@ test renamed-column-is-not-renamed-in-function {
 expect error {
     record "new" has no field "a"
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-assignment"
+@compat-gap "syntax:plpgsql-whole-row"
 test old-is-null-in-insert-trigger {
     CREATE TABLE t (a int, b text);
     CREATE FUNCTION read_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (OLD IS NULL)::text; RETURN NEW; END $$;
@@ -196,6 +186,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    a read of the whole row OLD in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -212,11 +203,535 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    an assignment to NEW in BEFORE DELETE trigger "t_set_new" is not supported
+}
+
+# In an INSERT trigger, OLD is NULL, and each of its fields is NULL.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-old-in-insert-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION read_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := OLD.a; RETURN NEW; END $$;
+    CREATE TRIGGER t_read_old BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION read_old();
+    INSERT INTO t VALUES (1, 2);
+    SELECT a, coalesce(b, 0) FROM t;
+}
+expect {
+    1|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a read of OLD in BEFORE INSERT trigger "t_read_old" is not supported
+}
+
+# PostgreSQL writes the old row with the value that the function assigns to
+# OLD.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-old {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION set_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN OLD.a := 50; RETURN OLD; END $$;
+    CREATE TRIGGER t_set_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_old();
+    UPDATE t SET a = 7;
+    SELECT a FROM t;
+}
+expect {
+    50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to a field of OLD in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-whole-row {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x');
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW := OLD; RETURN NEW; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET b = 'y';
+    SELECT a, b FROM t;
+}
+expect {
+    1|x
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to the whole row NEW in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-array-element {
+    CREATE TABLE t (a int, v text[]);
+    CREATE FUNCTION set_element() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v[2] := 'x'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_element BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_element();
+    INSERT INTO t VALUES (1, '{a,b,c}');
+    SELECT a, v FROM t;
+}
+expect {
+    1|{a,x,c}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to an element of an array in a PL/pgSQL function is not supported
+}
+
+# The function comes first, because CREATE FUNCTION refuses the assignment in
+# tursopg.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-field-of-field {
+    CREATE FUNCTION set_x() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.p.x := 5; RETURN NEW; END $$;
+    CREATE TYPE pair AS (x int, y int);
+    CREATE TABLE t (a int, p pair);
+    CREATE TRIGGER t_set_x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_x();
+    INSERT INTO t VALUES (1, ROW(1, 2));
+    SELECT a, p FROM t;
+}
+expect {
+    1|(5,2)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to a field of a field in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-trigger-variables"
+test assignment-to-trigger-variable {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_tg_op() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN tg_op := 'x'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_tg_op BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_tg_op();
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to a variable in a PL/pgSQL function is not supported
+}
+
+# The value of an assignment is a query: NULL when it gives no row.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-query {
+    CREATE TABLE names (k int, v text);
+    INSERT INTO names VALUES (1, 'one');
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := v FROM names WHERE k = NEW.a; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t (a) VALUES (1), (2);
+    SELECT a, coalesce(b, 'none') FROM t ORDER BY a;
+}
+expect {
+    1|one
+    2|none
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment whose value is a query with FROM or another clause in a PL/pgSQL function is not supported
+}
+
+# new.a can be the column of the table named new or the field of NEW.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-column-of-table-named-new {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT new.a FROM t AS new LIMIT 1); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (2, 2);
+}
+@sqlstate 42702
+expect error {
+    column reference "new.a" is ambiguous
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a query that names a table or an alias new or old in a PL/pgSQL function is not supported
+}
+
+# PostgreSQL reads only new and old as the rows NEW and OLD, so "Old" is the
+# name of a table and "NEW" is an alias.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-column-of-table-named-old-in-capitals {
+    CREATE TABLE "Old" (a int);
+    INSERT INTO "Old" VALUES (50);
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 0);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT "Old".a FROM "Old"); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    UPDATE t SET a = 2;
+    SELECT a, b FROM t;
+}
+expect {
+    2|50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a query that names a table or an alias new or old in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-column-of-alias-named-new-in-capitals {
+    CREATE TABLE u (a int);
+    INSERT INTO u VALUES (50);
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT "NEW".a FROM u AS "NEW"); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 0);
+    SELECT a, b FROM t;
+}
+expect {
+    1|50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a query that names a table or an alias new or old in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-qualifier-new-in-capitals {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := "NEW".a; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 0);
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "NEW"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the qualifier "NEW", which differs from new or old only in case, in a PL/pgSQL function is not supported
+}
+
+# A trigger function has no parameters.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-reads-parameter {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := $1; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 42P02
+expect error {
+    there is no parameter \$1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a parameter in a PL/pgSQL function is not supported
+}
+
+# The compiler of PL/pgSQL reads a field whose name is a keyword, such as by,
+# in another way than other fields.
+test assignment-to-column-whose-name-is-a-keyword {
+    CREATE TABLE t (a int, by text, begin int);
+    CREATE FUNCTION set_by() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.by := 'x' || NEW.a; NEW.begin := NEW.a + 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_by BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_by();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, by, begin FROM t;
+}
+expect {
+    1|x1|2
+}
+
+# The compiler of PL/pgSQL makes no field for a reserved word, such as to,
+# without quotes. So PostgreSQL does not find NEW.to when the assignment
+# runs.
+test assignment-reads-field-whose-name-is-a-reserved-word {
+    CREATE TABLE t (a int, "to" int);
+    CREATE FUNCTION copy_to() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.to; RETURN NEW; END $$;
+    CREATE TRIGGER t_copy_to BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_to();
+    INSERT INTO t VALUES (1, 5);
+}
+@sqlstate 42703
+expect error {
+    record "new" has no field "to"
+}
+
+# NEW."to" makes the field, and then NEW.to finds it too.
+test assignment-reads-field-whose-name-is-a-reserved-word-in-quotes {
+    CREATE TABLE t (a int, "to" int, c int);
+    CREATE FUNCTION copy_to() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW."to"; NEW.c := NEW.to + 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_copy_to BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_to();
+    INSERT INTO t VALUES (1, 5, 0);
+    SELECT a, c FROM t;
+}
+expect {
+    5|6
+}
+
+# The value of an assignment is one value. PostgreSQL gives NULL when a
+# set-returning function in the value returns no row, and fails when it
+# returns more than one row.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-set-returning-function-without-rows {
+    CREATE TABLE t (a int, r int);
+    CREATE FUNCTION set_r() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.r := generate_series(1, 0); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_r BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_r();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, coalesce(r, -1) FROM t;
+}
+expect {
+    1|-1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a set-returning function in a value that a trigger assigns to NEW is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-set-returning-function-with-one-row {
+    CREATE TABLE t (a int, r int);
+    CREATE FUNCTION set_r() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.r := generate_series(5, 5); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_r BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_r();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, r FROM t;
+}
+expect {
+    1|5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a set-returning function in a value that a trigger assigns to NEW is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-set-returning-function-with-rows {
+    CREATE TABLE t (a int, r int);
+    CREATE FUNCTION set_r() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.r := generate_series(1, 3); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_r BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_r();
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 21000
+expect error {
+    query returned more than one row
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a set-returning function in a value that a trigger assigns to NEW is not supported
+}
+
+# A table without a schema in the value is found by the search path, not in
+# the schema of the table of the trigger.
+test assignment-reads-table-by-search-path {
+    CREATE TABLE u (v int);
+    INSERT INTO u VALUES (1);
+    CREATE SCHEMA s;
+    CREATE TABLE s.u (v int);
+    INSERT INTO s.u VALUES (2);
+    CREATE TABLE s.t (a int);
+    CREATE FUNCTION set_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := (SELECT v FROM u); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_a BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION set_a();
+    INSERT INTO s.t VALUES (0);
+    SELECT a FROM s.t;
+}
+expect {
+    1
+}
+
+# The search path of the session decides.
+test assignment-reads-table-by-search-path-of-session {
+    CREATE TABLE u (v int);
+    INSERT INTO u VALUES (1);
+    CREATE SCHEMA s;
+    CREATE TABLE s.u (v int);
+    INSERT INTO s.u VALUES (2);
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := (SELECT v FROM u); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_a();
+    SET search_path = s, public;
+    INSERT INTO public.t VALUES (0);
+    SELECT a FROM public.t;
+}
+expect {
+    2
+}
+
+# pg_catalog comes first when the search path does not name it.
+test assignment-reads-catalog-table-without-schema {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_classes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT count(*) FROM pg_class WHERE relname = 't'); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_classes();
+    INSERT INTO t VALUES (1, 0);
+    SELECT a, b FROM t;
+}
+expect {
+    1|1
+}
+
+# A search path that names pg_catalog after public finds a table pg_policy of
+# public first.
+test assignment-reads-table-of-public-with-name-of-catalog-table {
+    CREATE TABLE public.pg_policy (x int);
+    INSERT INTO public.pg_policy VALUES (1), (2), (3);
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_policies() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT count(*) FROM pg_policy); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_policies();
+    INSERT INTO t VALUES (1, 0);
+    SET search_path = public, pg_catalog;
+    INSERT INTO t VALUES (2, 0);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|3
+}
+
+# A trigger function runs with the privileges of the role that fires the
+# trigger, so a value that reads a table needs USAGE on its schema.
+test assignment-reads-table-of-schema-without-usage {
+    CREATE ROLE st_usage_1;
+    CREATE SCHEMA p;
+    CREATE TABLE p.sec (v int);
+    INSERT INTO p.sec VALUES (42);
+    GRANT SELECT ON p.sec TO st_usage_1;
+    CREATE TABLE t (a int, b int);
+    GRANT INSERT ON t TO st_usage_1;
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT v FROM p.sec); RETURN NEW; END $$;
+    CREATE TRIGGER t_read_sec BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION read_sec();
+    SET ROLE st_usage_1;
+    INSERT INTO t VALUES (1, 0);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema p
+}
+
+test assignment-reads-table-of-schema-with-usage {
+    CREATE ROLE st_usage_2;
+    CREATE SCHEMA p;
+    CREATE TABLE p.sec (v int);
+    INSERT INTO p.sec VALUES (42);
+    GRANT SELECT ON p.sec TO st_usage_2;
+    GRANT USAGE ON SCHEMA p TO st_usage_2;
+    CREATE TABLE t (a int, b int);
+    GRANT INSERT ON t TO st_usage_2;
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT v FROM p.sec); RETURN NEW; END $$;
+    CREATE TRIGGER t_read_sec BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION read_sec();
+    SET ROLE st_usage_2;
+    INSERT INTO t VALUES (1, 0);
+    RESET ROLE;
+    SELECT a, b FROM t;
+}
+expect {
+    1|42
+}
+
+# ORDER BY a reads the result column NEW.a, which has the name a, and not the
+# column a of u.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-query-ordered-by-name-of-field-of-new {
+    CREATE TABLE u (a int, v int);
+    INSERT INTO u VALUES (50, 1), (60, 2);
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT v FROM (SELECT NEW.a, v FROM u ORDER BY a DESC, v LIMIT 1) s); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 0);
+    SELECT b FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY, GROUP BY or DISTINCT ON in a query whose result has a field of NEW or OLD without an alias in a PL/pgSQL function is not supported
+}
+
+# A plain DISTINCT reads no name of a result column.
+test assignment-of-distinct-query-that-reads-new {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT DISTINCT NEW.a); RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (3, 0);
+    SELECT a, b FROM t;
+}
+expect {
+    3|3
+}
+
+# A function that is not VOLATILE reads the tables as the statement found
+# them, so the subquery of the second row does not count the first row.
+# tursopg refuses a subquery in such a function.
+@compat-gap "syntax:plpgsql-volatility"
+test assignment-in-stable-function-reads-tables-before-statement {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_rows() RETURNS trigger LANGUAGE plpgsql STABLE AS $$ BEGIN NEW.b := (SELECT count(*) FROM t); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_rows();
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_count", whose function is STABLE, is not supported
+}
+
+# CREATE OR REPLACE FUNCTION changes the volatility of a function that a
+# trigger executes.
+@compat-gap "syntax:plpgsql-volatility"
+test assignment-in-function-replaced-as-immutable-reads-tables-before-statement {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT count(*) FROM t); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_rows();
+    CREATE OR REPLACE FUNCTION count_rows() RETURNS trigger LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN NEW.b := (SELECT count(*) FROM t); RETURN NEW; END $$;
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_count", whose function is IMMUTABLE, is not supported
+}
+
+# A VOLATILE function, the default, sees the rows that the statement wrote.
+test assignment-in-volatile-function-reads-rows-of-statement {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION count_rows() RETURNS trigger LANGUAGE plpgsql VOLATILE AS $$ BEGIN NEW.b := (SELECT count(*) FROM t); RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_rows();
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|1
+}
+
+test assignment-in-stable-function-without-subquery {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql STABLE AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|10
+    2|20
+}
+
+# PostgreSQL refuses the assignment when it runs, and tursopg refuses the
+# function.
+test assignment-to-system-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_ctid() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.ctid := '(0,1)'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_ctid BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_ctid();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 0A000
+expect error {
+    cannot assign to system column "ctid"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an assignment to the system column ctid in a PL/pgSQL function is not supported
 }
 
 # RAISE
 
-@compat-gap "syntax:plpgsql-raise"
 test raise-exception-with-parameters {
     CREATE TABLE t (a int);
     CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'bad value % and %', NEW.a, NEW.a * 2; END $$;
@@ -227,11 +742,7 @@ test raise-exception-with-parameters {
 expect error {
     bad value 5 and 10
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-raise"
 test raise-exception-with-null-parameter {
     CREATE TABLE t (a int);
     CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'value %, 100%% sure', NEW.a; END $$;
@@ -242,10 +753,9 @@ test raise-exception-with-null-parameter {
 expect error {
     value <NULL>, 100% sure
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
+# ERRCODE also takes the name of a condition. tursopg does not have the
+# names of the conditions, and refuses the RAISE when it runs.
 @compat-gap "syntax:plpgsql-raise"
 test raise-exception-using-errcode {
     CREATE TABLE t (a int);
@@ -259,9 +769,9 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    the option ERRCODE of RAISE with the name of a condition in a PL/pgSQL function is not supported
 }
 
-@compat-gap "syntax:plpgsql-raise"
 test raise-exception-using-message-and-sqlstate {
     CREATE TABLE t (a int);
     CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'custom', ERRCODE = 'P1234'; END $$;
@@ -272,10 +782,51 @@ test raise-exception-using-message-and-sqlstate {
 expect error {
     custom
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The function computes the value of ERRCODE when the RAISE runs.
+test raise-exception-using-computed-errcode {
+    CREATE TABLE t (a int, code text);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused %', NEW.a USING ERRCODE = NEW.code; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (7, 'U0007');
+}
+@sqlstate U0007
+expect error {
+    refused 7
 }
 
+# Without a message, PostgreSQL writes the text of ERRCODE as the message.
+test raise-exception-using-errcode-without-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '22012'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate 22012
+expect error {
+    22012
+}
+
+# A text that is not a SQLSTATE is the name of a condition, and PostgreSQL
+# refuses a name that it does not know when the RAISE runs. tursopg does not
+# have the names of the conditions.
+@compat-gap "syntax:plpgsql-raise"
+test raise-exception-using-lowercase-errcode {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = 'p1234'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate 42704
+expect error {
+    unrecognized exception condition "p1234"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the option ERRCODE of RAISE with the name of a condition in a PL/pgSQL function is not supported
+}
+
+# tursopg does not have the names of the conditions.
 @compat-gap "syntax:plpgsql-raise"
 test raise-condition {
     CREATE TABLE t (a int);
@@ -289,6 +840,289 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    RAISE of the name of a condition in a PL/pgSQL function is not supported
+}
+
+# A parameter is written with the output function of its type, and the
+# format does not read the text of a parameter again.
+test raise-exception-writes-parameters-as-text {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '[%] [%] [%] [%] [%]', NEW.b, true, 1.50::numeric, ARRAY[1, 2], NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (NULL, '100% sure %%');
+}
+@sqlstate P0001
+expect error {
+    \[100% sure %%\] \[t\] \[1\.50\] \[\\{1,2\\}\] \[<NULL>\]
+}
+
+test raise-exception-using-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'only message ' || NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (3);
+}
+@sqlstate P0001
+expect error {
+    only message 3
+}
+
+test raise-option-is-null {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING DETAIL = NEW.b; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1, NULL);
+}
+@sqlstate 22004
+expect error {
+    RAISE statement option cannot be null
+}
+
+# RAISE computes the parameters before the options.
+test raise-computes-parameters-before-options {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'v %', 10 / NEW.a USING HINT = NULL; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# PostgreSQL checks each option before it computes the next one. tursopg
+# computes all the options first, so the option that fails gives the error.
+@compat-gap "syntax:plpgsql-raise"
+test raise-checks-an-option-before-the-next-one {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'v' USING HINT = NULL, DETAIL = (10 / NEW.a)::text; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 22004
+expect error {
+    RAISE statement option cannot be null
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+# A function that is not VOLATILE reads the tables as the statement found
+# them. tursopg refuses a subquery in such a function, also in a parameter or
+# an option of RAISE.
+@compat-gap "syntax:plpgsql-volatility"
+test raise-parameter-in-stable-function-with-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE EXCEPTION '% rows', (SELECT count(*) FROM t); END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (2);
+}
+@sqlstate P0001
+expect error {
+    1 rows
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_refuse", whose function is STABLE, is not supported
+}
+
+@compat-gap "syntax:plpgsql-volatility"
+test raise-option-in-immutable-function-with-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'refused' USING HINT = (SELECT count(*) FROM t)::text; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (2);
+}
+@sqlstate P0001
+expect error {
+    refused
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_refuse", whose function is IMMUTABLE, is not supported
+}
+
+# A VOLATILE function, the default, can have a subquery.
+test raise-parameter-in-volatile-function-with-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '% rows', (SELECT count(*) FROM t); END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (2);
+}
+@sqlstate P0001
+expect error {
+    1 rows
+}
+
+test raise-sqlstate {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '22012' USING MESSAGE = 'custom'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 22012
+expect error {
+    custom
+}
+
+# Without a message, PostgreSQL writes the SQLSTATE as the message.
+test raise-sqlstate-without-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE 'U0001'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate U0001
+expect error {
+    U0001
+}
+
+# The code 00000, successful completion, is no code, so the error gets
+# P0001. The message is the code as the RAISE gives it.
+test raise-sqlstate-successful-completion {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '00000'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+    00000
+}
+
+test raise-errcode-successful-completion {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '0000' || NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate P0001
+expect error {
+    refused
+}
+
+# PostgreSQL refuses ERRCODE after a condition when the RAISE runs. tursopg
+# refuses the function.
+@compat-gap "syntax:plpgsql-raise"
+test raise-sqlstate-and-errcode {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '22012' USING ERRCODE = '22013'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    RAISE option already specified: ERRCODE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE that gives ERRCODE two times in a PL/pgSQL function is not supported
+}
+
+# The options COLUMN, CONSTRAINT, DATATYPE, TABLE and SCHEMA give fields of
+# the error, which the errors of tursopg do not have.
+@compat-gap "syntax:plpgsql-raise"
+test raise-option-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING COLUMN = 'a'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+    refused
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RAISE with the option COLUMN in a PL/pgSQL function is not supported
+}
+
+# PostgreSQL refuses an option that is given two times when the RAISE runs.
+# tursopg refuses the function.
+@compat-gap "syntax:plpgsql-raise"
+test raise-option-given-two-times {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING MESSAGE = 'again'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    RAISE option already specified: MESSAGE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE that gives MESSAGE two times in a PL/pgSQL function is not supported
+}
+
+# An empty format is a message too, so PostgreSQL refuses MESSAGE after it
+# when the RAISE runs. tursopg refuses the function.
+@compat-gap "syntax:plpgsql-raise"
+test raise-empty-format-and-option-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '' USING MESSAGE = 'again'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    RAISE option already specified: MESSAGE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE with an empty format and USING is not supported
+}
+
+# Without a message, PostgreSQL writes the SQLSTATE as the message.
+test raise-without-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING HINT = 'no message'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+    P0001
+}
+
+# The tree of the function in tursopg does not show the format '' without
+# USING apart from a bare RAISE, so tursopg refuses both.
+@compat-gap "syntax:plpgsql-raise"
+test raise-empty-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE without a message or with an empty message in a PL/pgSQL function is not supported
+}
+
+# PostgreSQL computes the parameters of a RAISE DEBUG, and sends the message
+# only to a client that asks for DEBUG messages. tursopg refuses the levels
+# below EXCEPTION (see also unsupported.sqltest).
+@compat-gap "syntax:plpgsql-raise"
+test raise-debug {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE DEBUG 'inserting %', NEW.a; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (5);
+    SELECT a FROM t;
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RAISE DEBUG in a PL/pgSQL function is not supported
 }
 
 # IF

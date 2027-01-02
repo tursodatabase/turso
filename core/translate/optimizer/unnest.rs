@@ -402,6 +402,8 @@ fn search_key_is_unique_in_outer_table(
             .prefix
             .iter()
             .enumerate()
+            // The values of an IN list do not come from the outer table.
+            .filter(|(position, _)| !seek_def.is_in_key_component(*position))
             .filter_map(|(position, constraint)| match &constraint.eq {
                 Some((ast::Operator::Equals, expr, _)) => {
                     let collation = index
@@ -554,6 +556,8 @@ fn try_rewrite_in(
     }
 
     let extra_term = WhereTerm {
+        // `find_in_term` skips an IN in a typed statement.
+        // ast-grep-ignore: no-untyped-node-after-typing
         expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
         origin: WhereTermOrigin::Where,
         consumed: false,
@@ -805,6 +809,13 @@ fn rewrite_as_semi_or_anti_join(
 
     // The terms now run in the outer plan, so prior access choices do not apply.
     for mut term in inner_plan.where_clause {
+        if join_type == JoinType::Anti {
+            let origin = JoinOrigin::Anti(inner_table_ids[0]);
+            term.origin = match term.origin {
+                WhereTermOrigin::TableFunction(_) => WhereTermOrigin::TableFunction(origin),
+                WhereTermOrigin::Where | WhereTermOrigin::Join(_) => WhereTermOrigin::Join(origin),
+            };
+        }
         term.consumed = false;
         plan.where_clause.push(term);
     }
@@ -813,7 +824,8 @@ fn rewrite_as_semi_or_anti_join(
         plan.non_from_clause_subqueries.push(inner_subquery);
     }
 
-    replace_subquery_term_with_true(&mut plan.where_clause, where_term_index);
+    // The semi-join or anti-join added above runs the predicate of this term.
+    plan.where_clause.remove(where_term_index);
 
     plan.non_from_clause_subqueries.remove(subquery_index);
 
@@ -1046,6 +1058,8 @@ fn try_rewrite_single_value_aggregate(
             (pair.outer, grouped_column)
         };
         plan.where_clause.push(WhereTerm {
+            // `result_on_empty_input` skips the aggregates of a typed statement.
+            // ast-grep-ignore: no-untyped-node-after-typing
             expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
             origin: WhereTermOrigin::Join(JoinOrigin::Outer(subquery_id)),
             consumed: false,
@@ -1256,10 +1270,14 @@ fn find_direct_aggregate_comparison(
         let expr = if is_one_value_subquery_result(left, subquery_id)
             && !expr_references_any_subquery(right)
         {
+            // A typed statement has no untyped comparison to rewrite.
+            // ast-grep-ignore: no-untyped-node-after-typing
             Expr::Binary(Box::new(replacement.clone()), *operator, right.clone())
         } else if is_one_value_subquery_result(right, subquery_id)
             && !expr_references_any_subquery(left)
         {
+            // A typed statement has no untyped comparison to rewrite.
+            // ast-grep-ignore: no-untyped-node-after-typing
             Expr::Binary(left.clone(), *operator, Box::new(replacement.clone()))
         } else {
             return Ok(None);
@@ -1562,6 +1580,8 @@ fn uses_outer_tables_outside_where(plan: &SelectPlan, outer_table_ids: &[TableIn
 
 /// Keep the zero that `count` and `total` return for an empty input.
 fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
+    // `result_on_empty_input` skips the aggregates of a typed statement.
+    // ast-grep-ignore: no-untyped-node-after-typing
     Expr::FunctionCall {
         name: Name::exact("coalesce".to_string()),
         distinctness: None,
@@ -1908,9 +1928,4 @@ fn collect_table_refs(expr: &Expr) -> SmallVec<[TableInternalId; 2]> {
     })
     .expect("walking an expression cannot fail");
     tables
-}
-
-/// Replace a WHERE term after its join now performs the same test.
-fn replace_subquery_term_with_true(where_clause: &mut [WhereTerm], index: usize) {
-    where_clause[index].expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
 }

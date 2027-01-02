@@ -4,7 +4,7 @@
 //! PostgreSQL shares is in `create-function.sqltest`.
 
 use crate::common::TempDatabase;
-use turso_core::Value;
+use turso_core::{Numeric, Value};
 use turso_pg::PgConnection;
 
 fn query(conn: &PgConnection, sql: &str) -> Vec<Vec<Value>> {
@@ -82,6 +82,119 @@ fn a_rollback_undoes_the_change_of_a_function(db: TempDatabase) {
     assert_eq!(query(&conn, functions), [[Value::from_i64(0)]]);
 }
 
+/// A statement that changes no object of the catalog takes no write lock and does not change the
+/// schema cookie, so it completes next to an open transaction of another connection, and this
+/// transaction can commit.
+#[test]
+fn a_statement_that_changes_no_object_lets_another_connection_commit() {
+    let db = TempDatabase::builder().build();
+    let writer = db.connect_postgres();
+    let other = db.connect_postgres();
+    writer.execute("CREATE TABLE t (a int)").unwrap();
+    writer.execute("CREATE TYPE mood AS ENUM ('ok')").unwrap();
+
+    for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
+        writer.execute("BEGIN").unwrap();
+        writer.execute(change).unwrap();
+        for sql in [
+            "DROP FUNCTION IF EXISTS missing()",
+            "DROP TYPE IF EXISTS missing",
+            "DROP DOMAIN IF EXISTS missing",
+            "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'",
+            "DROP EXTENSION IF EXISTS missing",
+            "CREATE EXTENSION IF NOT EXISTS plpgsql",
+            "DROP TRIGGER IF EXISTS missing ON t",
+        ] {
+            other
+                .execute(sql)
+                .unwrap_or_else(|error| panic!("{sql} next to {change}: {error}"));
+        }
+        writer.execute("COMMIT").unwrap();
+    }
+
+    assert_eq!(query(&other, "SELECT a FROM t"), [[Value::from_i64(1)]]);
+    assert_eq!(
+        query(&other, "SELECT count(*) FROM u"),
+        [[Value::from_i64(0)]]
+    );
+}
+
+/// The first statement of the block that changes or reads something starts the snapshot. So the
+/// block sees what another connection committed before that statement.
+#[test]
+fn a_statement_that_changes_no_object_starts_no_snapshot_in_a_block() {
+    for no_change in [
+        "DROP FUNCTION IF EXISTS missing()",
+        "DROP TYPE IF EXISTS missing",
+        "DROP DOMAIN IF EXISTS missing",
+        "DROP EXTENSION IF EXISTS missing",
+        "CREATE EXTENSION IF NOT EXISTS plpgsql",
+        "DROP TRIGGER IF EXISTS missing ON t",
+    ] {
+        for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
+            let db = TempDatabase::builder().build();
+            let conn = db.connect_postgres();
+            let other = db.connect_postgres();
+            other.execute("CREATE TABLE t (a int)").unwrap();
+
+            conn.execute("BEGIN").unwrap();
+            conn.execute(no_change).unwrap();
+            other.execute(change).unwrap();
+            for sql in [
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "INSERT INTO t VALUES (2)",
+                "COMMIT",
+            ] {
+                conn.execute(sql).unwrap_or_else(|error| {
+                    panic!("{sql} after {no_change} and {change}: {error}")
+                });
+            }
+
+            assert_eq!(
+                query(&conn, "SELECT count(*) FROM pg_type WHERE typname = 'mood'"),
+                [[Value::from_i64(1)]]
+            );
+        }
+    }
+}
+
+#[test]
+fn the_columns_of_a_function_in_pg_proc_survive_a_reopen() {
+    let columns = "SELECT proname, proowner = 10, prolang, procost, proleakproof, proisstrict, \
+                   provolatile, proparallel, pronargs, prorettype, proargtypes::text, \
+                   proargnames::text, prosrc FROM pg_proc WHERE proname IN ('named', 'plain') \
+                   ORDER BY proname";
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE FUNCTION named(\"a b\" int, \"c,d\" int, e int, int) RETURNS int LANGUAGE sql \
+         STABLE PARALLEL SAFE COST 7 AS 'SELECT \"a b\" + \"c,d\" + e + $4'",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE FUNCTION plain(int, text) RETURNS text LANGUAGE sql IMMUTABLE LEAKPROOF AS \
+         $$ SELECT $2 || $1::text $$",
+    )
+    .unwrap();
+    let before = query(&conn, columns);
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        before[0][12],
+        Value::build_text("SELECT \"a b\" + \"c,d\" + e + $4")
+    );
+    assert_eq!(before[0][11], Value::build_text("{\"a b\",\"c,d\",e,\"\"}"));
+    assert_eq!(before[1][11], Value::Null);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(query(&conn, columns), before);
+    assert_eq!(
+        query(&conn, "SELECT named(1, 2, 3, 4), plain(5, 'x')"),
+        [[Value::from_i64(10), Value::build_text("x5")]]
+    );
+}
+
 #[test]
 fn functions_are_stored_in_the_database_file() {
     let db = TempDatabase::builder().build();
@@ -145,13 +258,13 @@ fn a_function_keeps_the_type_of_a_user_of_its_parameter_after_a_reopen() {
 }
 
 #[test]
-fn a_database_made_before_functions_gets_the_functions_table_when_opened() {
+fn a_database_without_the_stored_pg_proc_table_gets_it_when_opened() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
     drop(conn);
     db.connect_limbo()
-        .prepare_engine_schema_statement("DROP TABLE __turso_internal_functions")
+        .prepare_engine_schema_statement("DROP TABLE pg_proc")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
@@ -167,11 +280,18 @@ fn a_database_made_before_functions_gets_the_functions_table_when_opened() {
 }
 
 /// A call finds a function by the name and the number of parameters of
-/// its row, and the engine inlines the body of the stored statement. A row
-/// that disagrees with its statement is corrupt: opening the database fails with XX001.
+/// its row, and the engine inlines the body in `prosrc`. A row with a
+/// wrong number of parameters or a body that does not read is corrupt:
+/// opening the database fails with XX001.
 #[test]
-fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
-    for damage in ["SET pronargs = 1", "SET proname = 'plus'"] {
+fn a_function_row_that_cannot_be_read_is_corrupt() {
+    for (damage, message) in [
+        ("SET pronargs = 1", "pg_proc has an invalid row"),
+        (
+            "SET prosrc = 'SELECT FROM'",
+            "the stored body of a function cannot be read",
+        ),
+    ] {
         let db = TempDatabase::builder().build();
         let conn = db.connect_postgres();
         conn.execute(
@@ -180,26 +300,150 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
         .unwrap();
         drop(conn);
         db.connect_limbo()
-            .prepare_engine_schema_statement(&format!("UPDATE __turso_internal_functions {damage}"))
+            .prepare_engine_schema_statement(&format!(
+                "UPDATE pg_proc {damage} WHERE proname = 'add'"
+            ))
             .unwrap()
             .run_ignore_rows()
             .unwrap();
 
-        let TempDatabase { path, io, db } = db;
-        drop(db);
-        let error = turso_pg::open_database_with_io(
-            io,
-            path.to_str().unwrap(),
-            turso_core::OpenFlags::default(),
-            turso_core::DatabaseOpts::new().with_encryption(true),
-        )
-        .expect_err("the open of a database with a damaged function row fails");
+        let error = reopen_error(db);
         assert_eq!(error.sqlstate, "XX001", "{damage}: {error}");
-        assert!(
-            error
-                .to_string()
-                .contains("has the definition of function add with 2 parameters"),
-            "{damage}: {error}"
+        assert!(error.to_string().contains(message), "{damage}: {error}");
+    }
+}
+
+/// CREATE FUNCTION refuses a PL/pgSQL function that is not a trigger
+/// function. Thus, only a damaged database can contain this type of
+/// function. The test makes a damaged database. First, the test creates an
+/// SQL function that returns int. Then the test gives its row in `pg_proc`
+/// the language plpgsql. Opening the database again fails with XX001.
+#[test]
+fn a_function_row_in_plpgsql_that_is_not_a_trigger_function_is_corrupt() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    let language = query(
+        &conn,
+        "SELECT oid FROM pg_language WHERE lanname = 'plpgsql'",
+    );
+    let Value::Numeric(Numeric::Integer(language)) = language[0][0] else {
+        panic!("the oid of a language is an integer");
+    };
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement(&format!(
+            "UPDATE pg_proc SET prolang = {language} WHERE proname = 'answer'"
+        ))
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let error = reopen_error(db);
+    assert_eq!(error.sqlstate, "XX001", "{error}");
+    assert!(error.to_string().contains("is in PL/pgSQL"), "{error}");
+}
+
+/// CREATE FUNCTION refuses a trigger function whose body tursopg cannot
+/// run, so only a damaged database contains one. The test makes a damaged
+/// database: it replaces the body of a trigger function in `pg_proc` with a
+/// body that has PERFORM.
+/// Opening the database again fails with XX001.
+#[test]
+fn a_trigger_function_row_with_a_body_that_tursopg_cannot_run_is_corrupt() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .unwrap();
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement(
+            "UPDATE pg_proc SET prosrc = 'BEGIN PERFORM 1; RETURN NEW; END'",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let error = reopen_error(db);
+    assert_eq!(error.sqlstate, "XX001", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("the stored body of a function cannot be read"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_trigger_function_in_plpgsql_keeps_its_language_after_a_reopen() {
+    let row = "SELECT p.proname, l.lanname, p.prorettype::regtype::text, p.pronargs, p.prosrc \
+               FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang \
+               WHERE p.proname = 'keep_row'";
+    let call = "SELECT keep_row()";
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN RETURN NEW; END'",
+    )
+    .unwrap();
+    let before = query(&conn, row);
+    assert_eq!(
+        before,
+        [[
+            Value::build_text("keep_row"),
+            Value::build_text("plpgsql"),
+            Value::build_text("trigger"),
+            Value::from_i64(0),
+            Value::build_text("BEGIN RETURN NEW; END"),
+        ]]
+    );
+    let refusal = sqlstate_of(&conn, call);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(query(&conn, row), before);
+    assert_eq!(sqlstate_of(&conn, call), refusal);
+}
+
+/// PL/pgSQL gives the outermost block of a function the name of the function, so the body can name
+/// NEW with it. The function must compile under the same name when the schema loads it.
+#[test]
+fn a_trigger_function_whose_body_uses_its_name_loads_again_after_a_reopen() {
+    // The body names the function without its schema.
+    for (name, name_in_body) in [
+        ("keep_row", "keep_row"),
+        (r#""keep ""row""#, r#""keep ""row""#),
+        ("public.keep_row", "keep_row"),
+    ] {
+        let db = TempDatabase::builder().build();
+        let conn = db.connect_postgres();
+        for sql in [
+            "CREATE TABLE t (a int)",
+            &format!(
+                "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN RETURN {name_in_body}.new; END $$"
+            ),
+            &format!(
+                "CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION {name}()"
+            ),
+            "INSERT INTO t VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        conn.execute("INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(
+            query(&conn, "SELECT a FROM t ORDER BY a"),
+            [[Value::from_i64(1)], [Value::from_i64(2)]],
+            "{name}"
         );
     }
 }
@@ -570,6 +814,13 @@ fn functions_cannot_change_in_a_read_only_transaction() {
     conn.execute("BEGIN READ ONLY").unwrap();
     assert_eq!(sqlstate_of(&conn, "DROP FUNCTION answer()"), "25006");
     conn.execute("ROLLBACK").unwrap();
+    // PostgreSQL also refuses a statement that changes nothing.
+    conn.execute("BEGIN READ ONLY").unwrap();
+    assert_eq!(
+        sqlstate_of(&conn, "DROP FUNCTION IF EXISTS missing()"),
+        "25006"
+    );
+    conn.execute("ROLLBACK").unwrap();
     assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
 }
 
@@ -621,15 +872,44 @@ fn the_hint_to_drop_a_function_names_a_schema_that_is_not_on_the_search_path() {
     );
 }
 
-/// A read-only open creates no table. In a database without the functions
-/// table, CREATE FUNCTION fails as a statement that writes in a read-only
-/// database, as the statements of the other catalog tables do.
+/// The hint names the type of a parameter with the oid that the function keeps, so a type that is
+/// not on the search path does not make the statement fail. A .sqltest file cannot read a HINT.
 #[test]
-fn a_read_only_database_without_the_functions_table_refuses_create_function() {
+fn the_hint_to_drop_a_function_names_a_parameter_type_that_is_not_on_the_search_path() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TYPE app.mood AS ENUM ('a', 'b')")
+        .unwrap();
+    conn.execute("SET search_path = app, public").unwrap();
+    conn.execute("CREATE FUNCTION app.f(mood) RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .unwrap();
+    conn.execute("SET search_path = public").unwrap();
+
+    let error = conn
+        .execute(
+            "CREATE OR REPLACE FUNCTION app.f(app.mood) RETURNS text LANGUAGE sql AS 'SELECT 1'",
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "cannot change return type of existing function"
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Use DROP FUNCTION app.f(app.mood) first.")
+    );
+}
+
+/// A read-only open creates no table. In a database without the stored
+/// `pg_proc` table, CREATE FUNCTION fails as a statement that writes in a
+/// read-only database, as the statements of the other catalog tables do.
+#[test]
+fn a_read_only_database_without_the_pg_proc_table_refuses_create_function() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.inner()
-        .prepare_engine_schema_statement("DROP TABLE __turso_internal_functions")
+        .prepare_engine_schema_statement("DROP TABLE pg_proc")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
@@ -722,4 +1002,18 @@ fn a_stored_call_keeps_the_built_in_function_after_a_reopen() {
         query(&conn, "SELECT b, num_nulls(1, 2, 3) FROM z"),
         [[Value::from_i64(0), Value::from_i64(99)]]
     );
+}
+
+/// The error of the open of the file of `db` again. A test damaged a row of
+/// the database, so the open fails.
+fn reopen_error(db: TempDatabase) -> turso_pg::Error {
+    let TempDatabase { path, io, db } = db;
+    drop(db);
+    turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_encryption(true),
+    )
+    .expect_err("the open of a database with a damaged function row fails")
 }

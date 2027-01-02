@@ -1,0 +1,85 @@
+@database :memory:
+
+test comment-on-extension-sets-the-comment {
+    CREATE EXTENSION pgcrypto;
+    COMMENT ON EXTENSION pgcrypto IS 'my comment';
+    SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'pgcrypto';
+}
+expect {
+    my comment
+}
+
+test comment-on-extension-replaces-the-comment {
+    CREATE EXTENSION pgcrypto;
+    COMMENT ON EXTENSION pgcrypto IS 'first';
+    COMMENT ON EXTENSION pgcrypto IS 'second';
+    SELECT obj_description(oid, 'pg_extension'),
+           (SELECT count(*) FROM pg_description
+            WHERE classoid = 'pg_extension'::regclass AND objoid = pg_extension.oid)
+    FROM pg_extension WHERE extname = 'pgcrypto';
+}
+expect {
+    second|1
+}
+
+test comment-on-extension-is-null-removes-the-comment {
+    CREATE EXTENSION pgcrypto;
+    COMMENT ON EXTENSION pgcrypto IS NULL;
+    SELECT count(*) FROM pg_description
+    WHERE classoid = 'pg_extension'::regclass AND objoid >= 16384;
+}
+expect {
+    0
+}
+
+test comment-on-extension-with-a-quoted-name {
+    CREATE EXTENSION "uuid-ossp";
+    COMMENT ON EXTENSION "uuid-ossp" IS 'quoted';
+    SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'uuid-ossp';
+}
+expect {
+    quoted
+}
+
+test comment-on-extension-rolled-back {
+    CREATE EXTENSION pgcrypto;
+    BEGIN;
+    COMMENT ON EXTENSION pgcrypto IS 'not kept';
+    ROLLBACK;
+    SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'pgcrypto';
+}
+expect {
+    cryptographic functions
+}
+
+test comment-on-extension-that-is-not-installed {
+    COMMENT ON EXTENSION pgcrypto IS 'x';
+}
+@sqlstate 42704
+expect error {
+    extension "pgcrypto" does not exist
+}
+
+test comment-on-extension-by-a-role-that-does-not-own-it {
+    CREATE EXTENSION pgcrypto;
+    CREATE ROLE ext_commenter_denied;
+    SET ROLE ext_commenter_denied;
+    COMMENT ON EXTENSION pgcrypto IS 'x';
+}
+@sqlstate 42501
+expect error {
+    must be owner of extension pgcrypto
+}
+
+@compat-gap "syntax:comment-on-extension"
+test comment-on-the-built-in-extension {
+    COMMENT ON EXTENSION plpgsql IS 'x';
+    SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'plpgsql';
+}
+expect {
+    x
+}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMENT ON a built-in object is not supported
+}

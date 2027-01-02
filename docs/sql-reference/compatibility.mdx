@@ -87,14 +87,15 @@ persisted OIDs when created, and column `attrelid` values identify those relatio
 which come from the running binary and are not stored in the database file,
 and the comments that statements wrote, which are stored in the file. `COMMENT ON`
 stores the comment of a table, view, materialized view, index, sequence, table
-column, schema or function, in the transaction of the statement, and `COMMENT ON
+column, schema, function or installed extension, in the transaction of the statement, and `COMMENT ON
 ... IS NULL` removes it. `COMMENT ON SCHEMA public` replaces or removes the
 built-in comment of `public`. `COMMENT ON` any other built-in object, such as the
-schema `pg_catalog` or the schema `information_schema`, fails with SQLSTATE
+schema `pg_catalog`, the schema `information_schema` or the extension `plpgsql`, fails with SQLSTATE
 0A000, so its built-in comment stays. PostgreSQL stores the comment. Dropping the relation, the column,
-the function or the schema
+the function, the extension or the schema
 deletes its comments. `obj_description(oid, 'pg_class')`,
-`obj_description(oid, 'pg_namespace')`, `obj_description(oid, 'pg_proc')` and
+`obj_description(oid, 'pg_namespace')`, `obj_description(oid, 'pg_proc')`,
+`obj_description(oid, 'pg_extension')` and
 `col_description(table_oid, column_number)` read them. `COMMENT ON` any other kind of object, such as a
 type or a constraint, on a column of a view, and on a catalog
 relation such as `pg_class`, fails with SQLSTATE 0A000. So does `COMMENT ON
@@ -199,17 +200,38 @@ changes last until its end. An implicit-transaction `set_config(..., true)`
 returns the validated value without changing the next statement's settings.
 
 `application_name` stores text per connection (default: empty).
-`check_function_bodies` stores a boolean per connection (default: `on`). A
-function in SQL gets the errors of its body also when the setting is off, where
-PostgreSQL accepts the function. `search_path` and dotted custom parameter names
+`check_function_bodies` stores a boolean per connection (default: `on`). When it
+is on, `CREATE FUNCTION` of a PL/pgSQL trigger function gets the error of the
+compiler for a body that does not compile, with the SQLSTATE of PostgreSQL, or
+`0A000` if the body has the word `DECLARE`. When it
+is off, `CREATE FUNCTION` of a PL/pgSQL function fails with `0A000` for a body
+that does not compile, where PostgreSQL accepts the function: tursopg needs the
+compiled body to define it. A function in SQL gets the errors of its body also
+when the setting is off, where PostgreSQL accepts the function. `search_path` and dotted custom parameter names
 retain their existing transaction behavior.
 
 `search_path` can name `pg_catalog` at any place. As in PostgreSQL, tables, types,
 functions and casts are then looked up in `pg_catalog` at that place, and before the
 other schemas when the path does not name it. With `SET search_path = s, pg_catalog`,
 a table `s.pg_class` or a type `s.xml` is found before the one of `pg_catalog`.
-The body of a built-in SQL function looks up names only in
-`pg_catalog`, whatever `search_path` is.
+When `pg_catalog` is the first schema, `CREATE TABLE x (a int)` fails with SQLSTATE 42501, as
+`CREATE TABLE pg_catalog.x (a int)` always does. `CREATE TABLE AS`, `SELECT INTO` and
+`CREATE SEQUENCE` fail in the same way.
+
+Turso refuses these statements with SQLSTATE 0A000, where PostgreSQL lets a superuser run them:
+
+- a new type, domain or function in `pg_catalog`, such as `CREATE TYPE x AS ENUM ('a')` with
+  `pg_catalog` as the first schema
+- a new type, domain or function in `information_schema`, such as
+  `CREATE TYPE information_schema.x AS ENUM ('a')`
+
+A superuser can create a table or a sequence in `information_schema`, as in PostgreSQL. When
+`search_path` lists `information_schema`, its views are found without the schema name: with
+`SET search_path = information_schema, public`, `SELECT * FROM tables` reads
+`information_schema.tables`, also when `public` has a table `tables`.
+
+The body of a built-in SQL function looks up names only in `pg_catalog`, whatever `search_path`
+is.
 
 `current_setting(name, true)` returns NULL for unknown parameters.
 

@@ -28,45 +28,44 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode       p1  p2  p3  p4                                     p5  comment
-   0  Init          0  36   0                                          0  Start at 36
+   0  Init          0  34   0                                          0  Start at 34
    1  Null          0   2   3                                          0  r[2..3]=NULL
    2  OpenRead      0  10   0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)   0  table=lineitem, root=10, iDb=0
    3  OpenRead      1   4   0  k(9,B,B,B,B,B,B,B,B,B)                  0  table=part, root=4, iDb=0
-   4  Rewind        0  30   0                                          0  Rewind table lineitem
+   4  Rewind        0  28   0                                          0  Rewind table lineitem
    5    Column      0  10   5                                          0  r[5]=lineitem.L_SHIPDATE
-   6    Lt          5   6  29  Binary                                  0  if r[5]<r[6] goto 29
-   7    Column      0  10   8                                          0  r[8]=lineitem.L_SHIPDATE
-   8    Ge          8   9  29  Binary                                  0  if r[8]>=r[9] goto 29
-   9    Column      0   1  10                                          0  r[10]=lineitem.L_PARTKEY
-  10    SeekRowid   1  10  29                                          0  if (r[10]!=cursor 1 for table part.rowid) goto 29
-  11    Column      1   4  14                                          0  r[14]=part.P_TYPE
-  12    String8     0  13   0  PROMO%                                  0  r[13]='PROMO%'
-  13    Function    1  13  12  like(2)                                 0  r[12]=func(r[13..14])
-  14    IfNot      12  21   1                                          0  if !r[12] goto 21
-  15    Column      0   5  15                                          0  r[15]=lineitem.L_EXTENDEDPRICE
-  16    Integer     1  17   0                                          0  r[17]=1
-  17    Column      0   6  18                                          0  r[18]=lineitem.L_DISCOUNT
-  18    Subtract   17  18  16                                          0  r[16]=r[17]-r[18]
-  19    Multiply   15  16  11                                          0  r[11]=r[15]*r[16]
-  20    Goto        0  22   0                                          0
-  21    Integer     0  11   0                                          0  r[11]=0
-  22    Cast       11   0   0                                          0  affinity(r[11]=Numeric)
-  23    AggStep     0  11   2  sum                                     0  accum=r[2] step(r[11])
-  24    Column      0   5  20                                          0  r[20]=lineitem.L_EXTENDEDPRICE
-  25    Column      0   6  23                                          0  r[23]=lineitem.L_DISCOUNT
-  26    Subtract   22  23  21                                          0  r[21]=r[22]-r[23]
-  27    Multiply   20  21  19                                          0  r[19]=r[20]*r[21]
-  28    AggStep     0  19   3  sum                                     0  accum=r[3] step(r[19])
-  29  Next          0   5   0                                          1
-  30  AggFinal      0   2   0  sum                                     0  accum=r[2]
-  31  AggFinal      0   3   0  sum                                     0  accum=r[3]
-  32  Multiply     25   2  24                                          0  r[24]=r[25]*r[2]
-  33  Divide       24   3   1                                          0  r[1]=r[24]/r[3]
-  34  ResultRow     1   1   0                                          0  output=r[1]
-  35  Halt          0   0   0                                          0
-  36  Transaction   0   1   8                                          0  iDb=0 tx_mode=Read
-  37  String8       0   6   0  1994-03-01                              0  r[6]='1994-03-01'
-  38  String8       0   9   0  1994-04-01                              0  r[9]='1994-04-01'
-  39  Integer       1  22   0                                          0  r[22]=1
-  40  Real          0  25   0  100.0                                   0  r[25]=100
-  41  Goto          0   1   0                                          0
+   6    Lt          5   6  27  Binary                                  0  if r[5]<r[6] goto 27
+   7    Ge          5   8  27  Binary                                  0  if r[5]>=r[8] goto 27
+   8    Column      0   1   9                                          0  r[9]=lineitem.L_PARTKEY
+   9    SeekRowid   1   9  27                                          0  if (r[9]!=cursor 1 for table part.rowid) goto 27
+  10    Column      1   4  13                                          0  r[13]=part.P_TYPE
+  11    Function    1  12  11  like(2)                                 0  r[11]=func(r[12..13])
+  12    IfNot      11  19   1                                          0  if !r[11] goto 19
+  13    Column      0   5  14                                          0  r[14]=lineitem.L_EXTENDEDPRICE
+  14    Integer     1  16   0                                          0  r[16]=1
+  15    Column      0   6  17                                          0  r[17]=lineitem.L_DISCOUNT
+  16    Subtract   16  17  15                                          0  r[15]=r[16]-r[17]
+  17    Multiply   14  15  10                                          0  r[10]=r[14]*r[15]
+  18    Goto        0  20   0                                          0
+  19    Integer     0  10   0                                          0  r[10]=0
+  20    Cast       10   0   0                                          0  affinity(r[10]=Numeric)
+  21    AggStep     0  10   2  sum                                     0  accum=r[2] step(r[10])
+  22    Column      0   5  19                                          0  r[19]=lineitem.L_EXTENDEDPRICE
+  23    Column      0   6  22                                          0  r[22]=lineitem.L_DISCOUNT
+  24    Subtract   21  22  20                                          0  r[20]=r[21]-r[22]
+  25    Multiply   19  20  18                                          0  r[18]=r[19]*r[20]
+  26    AggStep     0  18   3  sum                                     0  accum=r[3] step(r[18])
+  27  Next          0   5   0                                          1
+  28  AggFinal      0   2   0  sum                                     0  accum=r[2]
+  29  AggFinal      0   3   0  sum                                     0  accum=r[3]
+  30  Multiply     24   2  23                                          0  r[23]=r[24]*r[2]
+  31  Divide       23   3   1                                          0  r[1]=r[23]/r[3]
+  32  ResultRow     1   1   0                                          0  output=r[1]
+  33  Halt          0   0   0                                          0
+  34  Transaction   0   1   8                                          0  iDb=0 tx_mode=Read
+  35  String8       0   6   0  1994-03-01                              0  r[6]='1994-03-01'
+  36  String8       0   8   0  1994-04-01                              0  r[8]='1994-04-01'
+  37  String8       0  12   0  PROMO%                                  0  r[12]='PROMO%'
+  38  Integer       1  21   0                                          0  r[21]=1
+  39  Real          0  24   0  100.0                                   0  r[24]=100
+  40  Goto          0   1   0                                          0

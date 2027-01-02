@@ -706,6 +706,8 @@ pub(super) fn add_implied_column_equalities(
             continue;
         }
         inferred.push(WhereTerm {
+            // A typed statement cannot get here: see `assert_no_typer` above.
+            // ast-grep-ignore: no-untyped-node-after-typing
             expr: ast::Expr::Binary(
                 Box::new(columns[representative].expr.clone()),
                 ast::Operator::Equals,
@@ -1873,7 +1875,7 @@ fn query_term_implies_predicate(query: &ast::Expr, predicate: &ast::Expr) -> boo
 
 /// Returns `(x, true)` for `x IS NULL` and `x ISNULL`, and `(x, false)` for
 /// `x IS NOT NULL`, `x NOTNULL` and `x NOT NULL`.
-fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+pub(super) fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
     let is_null_literal = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
     match unwrap_parens(expr).unwrap_or(expr) {
         ast::Expr::IsNull(operand) => Some((operand.as_ref(), true)),

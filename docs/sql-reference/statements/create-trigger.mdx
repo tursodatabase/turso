@@ -149,6 +149,38 @@ BEGIN
 END;
 ```
 
+## PostgreSQL frontend
+
+In the PostgreSQL frontend, `CREATE TRIGGER name BEFORE { INSERT | UPDATE
+[ OF column [, ...] ] | DELETE } ON table FOR EACH ROW [ WHEN ( condition ) ]
+EXECUTE FUNCTION f(arguments)` stores a trigger that executes a PL/pgSQL trigger function in
+`pg_catalog.pg_trigger`. A statement that fires the trigger runs the function
+for each row. The function can assign to columns of `NEW`, as in
+`NEW.updated_at := now()`, fail the statement with `RAISE EXCEPTION`, and
+return `NEW`, `OLD` or `NULL`. Its first `RETURN` decides what the statement
+does with the row, as in PostgreSQL: `NULL` skips the row, and `OLD` makes an
+`UPDATE` write the old row. The
+statement computes stored generated columns only after the triggers. So they
+read the values that the triggers set, and the statement does not compute them
+for a row that a trigger skips. The statement checks `NOT NULL` after the
+triggers, also for an integer primary key, so a trigger reads a `NULL` key in
+`NEW` and can skip its row. `TRUNCATE` fires no trigger.
+
+A trigger of `UPDATE OF` fires when the `SET` list names a column of its list,
+as in PostgreSQL. A generated column in the list makes it fire for each
+`UPDATE`. `RENAME COLUMN` keeps the trigger on its column, and `DROP COLUMN`
+of a column of the list fails with SQLSTATE `2BP01`.
+
+A trigger with a `WHEN` condition runs only for a row where the condition is
+true, as in PostgreSQL. The condition reads the columns of the row as
+`NEW.column` and `OLD.column`, and it reads the row that the earlier triggers
+of the row return. `DROP COLUMN` of a column that it reads, and `DROP FUNCTION`
+of a function that it calls, fail with `2BP01`. A condition can compare whole
+rows, as in `OLD.* IS DISTINCT FROM NEW.*`, which also reads a column that is
+added later. A condition that reads a system column of `OLD` fails with
+`0A000`. Other forms of the statement, such as `AFTER` and
+`FOR EACH STATEMENT`, fail with `0A000`.
+
 ## Examples
 
 ### Audit Logging Trigger

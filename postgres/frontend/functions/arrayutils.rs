@@ -123,13 +123,11 @@ pub(super) mod tests {
     use crate::functions::arrayfuncs::{construct_empty_array, construct_md_array};
     use crate::functions::datum;
     use crate::functions::lsyscache::INT4OID;
-    use turso_core::{LimboError, Value};
+    use crate::functions::tests::Raised;
+    use turso_core::Value;
 
-    fn error<T: std::fmt::Debug>(result: Result<T>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn error<T: std::fmt::Debug>(result: Result<T>) -> Raised {
+        result.unwrap_err().into()
     }
 
     /// `'{text}'::cstring[]`, for a text that has only numbers and commas:

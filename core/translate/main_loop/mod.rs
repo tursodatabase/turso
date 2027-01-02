@@ -7,9 +7,9 @@ use super::{
         TranslateCtx, UpdateRowSource,
     },
     expr::{
-        emit_stored_column, expr_references_subquery_id, translate_condition_expr, translate_expr,
-        translate_expr_no_constant_opt, walk_expr, walk_expr_mut, ConditionMetadata,
-        NoConstantOptReason, WalkControl,
+        emit_stored_column, expr_references_subquery_id, translate_expr,
+        translate_expr_no_constant_opt, translate_jump_if_not_all_true, translate_jump_if_not_true,
+        walk_expr, walk_expr_mut, ConditionKind, NoConstantOptReason, WalkControl,
     },
     group_by::{group_by_agg_phase, GroupByMetadata, GroupByRowSource},
     optimizer::Optimizable,
@@ -56,6 +56,7 @@ mod seek;
 
 use body::emit_unmatched_row_conditions_and_loop;
 pub(crate) use body::LoopBodyEmitter;
+pub(super) use close::emit_null_rows;
 pub(crate) use close::CloseLoop;
 use close::{emit_autoindex, AutoIndexResult};
 use in_seek::{
@@ -122,6 +123,8 @@ impl LoopLabels {
     }
 }
 
+/// The table whose next row a semi-join or an anti-join continues with. The nested
+/// semi-joins and anti-joins before it have no rows of their own.
 fn find_non_semi_anti_ancestor(
     join_order: &[JoinOrderMember],
     tables: &[JoinedTable],
@@ -131,11 +134,7 @@ fn find_non_semi_anti_ancestor(
     let mut idx = join_idx - 1;
     while idx > 0 {
         let prev = &tables[join_order[idx].original_idx];
-        if !prev
-            .join_info
-            .as_ref()
-            .is_some_and(|ji| ji.is_semi_or_anti())
-        {
+        if !prev.is_nested_semi_or_anti_join() {
             break;
         }
         idx -= 1;

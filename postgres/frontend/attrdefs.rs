@@ -14,20 +14,31 @@
 //! `adnum` is the number of the column. It never changes, see
 //! [`crate::attributes`].
 //!
-//! `adbin` is of the type `pg_node_tree` in PostgreSQL: a form that only the
-//! server reads, and that `pg_get_expr` prints. The engine keeps the default
-//! of a column in the SQL of its table, and changes that SQL when a column
-//! that a generation expression uses gets a new name. So the stored form
-//! here only names the default: `{"adbin":<oid>}`. `pg_get_expr` reads the
-//! form with [`default_reference`] and prints the default that the column
-//! has now.
+//! `adbin` holds the default itself. In PostgreSQL its type is
+//! `pg_node_tree`: a text that only the server reads, and that `pg_get_expr`
+//! prints as SQL. Here it holds the typed tree of the default
+//! ([`NodeTree`]). The typed tree is the default after tursopg worked out
+//! what each name and each operator in it means.
+//!
+//! The tree does not hold the name of a column. It holds the number of the
+//! column. So when a column gets a new name, or when the table loses another
+//! column, the tree stays the same and is still right.
+//!
+//! When the engine needs the default, it takes this tree
+//! (`Catalog::stored_analysis`). The SQL text of the table has a second copy
+//! of the default.
+// FIXME(pg-stored-text): the SQL text of the table keeps its copy of the
+// default for two reasons. First, the engine builds the columns of a table
+// from that text. Second, while a statement adds or drops a column, the
+// catalog has no tree that fits the table, and the engine then reads the
+// default from the text. When the engine builds the columns from the catalog
+// rows, remove the default from the SQL text.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use turso_core::ast;
-use turso_core::schema::{BTreeTable, Column, GeneratedType, RelationKind, Schema};
+use turso_core::schema::{BTreeTable, Column, GeneratedType, Schema};
 use turso_core::{
     CatalogApply, CmdContext, Insn, LimboError, NamespaceId, Numeric, ProgramBuilder, Result, Value,
 };
@@ -35,9 +46,11 @@ use turso_pg_catalog::{CatalogTable, PgAttrdef};
 
 use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{emit_oid_reference, CatalogWriter, RowRegs};
+use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::classes::ClassCatalog;
+use crate::classes::ClassKind;
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid};
+use crate::node_tree::NodeTree;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 
@@ -45,17 +58,10 @@ const ADRELID_COLUMN: usize = 1;
 const ADNUM_COLUMN: usize = 2;
 const ADBIN_COLUMN: usize = 3;
 
-/// The stored form of `adbin`: the oid of the default.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredDefault {
-    adbin: i64,
-}
-
 /// A row of `pg_attrdef`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ColumnDefault {
-    oid: i64,
+    pub(crate) oid: i64,
     pub(crate) table_oid: i64,
     /// The number of the column.
     pub(crate) column_number: AttrNumber,
@@ -68,6 +74,9 @@ pub(crate) struct ColumnDefaults {
     by_oid: BTreeMap<i64, (i64, AttrNumber)>,
     /// The oid of each default, by its table and its column number.
     by_column: BTreeMap<(i64, AttrNumber), i64>,
+    /// The tree of each default. The key is the oid of the default. The tree
+    /// comes from `adbin`.
+    trees: BTreeMap<i64, Arc<NodeTree>>,
 }
 
 impl ColumnDefaults {
@@ -84,19 +93,17 @@ impl ColumnDefaults {
             else {
                 return Err(corrupt());
             };
-            if *oid < FIRST_NORMAL_OBJECT_ID
-                || *table_oid < FIRST_NORMAL_OBJECT_ID
-                || default_reference(adbin.as_str()) != Some(*oid)
-            {
+            if *oid < FIRST_NORMAL_OBJECT_ID || *table_oid < FIRST_NORMAL_OBJECT_ID {
                 return Err(corrupt());
             }
+            let tree = NodeTree::decode(adbin.as_str()).ok_or_else(corrupt)?;
             let column_number = AttrNumber::from_stored(*column_number).ok_or_else(corrupt)?;
             let default = ColumnDefault {
                 oid: *oid,
                 table_oid: *table_oid,
                 column_number,
             };
-            if !defaults.add(default) {
+            if !defaults.add(default, Arc::new(tree)) {
                 return Err(corrupt());
             }
         }
@@ -167,6 +174,21 @@ impl ColumnDefaults {
         })
     }
 
+    /// The tree of the default that has the oid `oid`.
+    pub(crate) fn tree(&self, oid: i64) -> Option<Arc<NodeTree>> {
+        self.trees.get(&oid).cloned()
+    }
+
+    /// The tree of the default of one column. `table_oid` says which table,
+    /// and `column_number` says which column.
+    pub(crate) fn tree_of_column(
+        &self,
+        table_oid: i64,
+        column_number: AttrNumber,
+    ) -> Option<Arc<NodeTree>> {
+        self.tree(*self.by_column.get(&(table_oid, column_number))?)
+    }
+
     /// The defaults of the table with the oid `table_oid`, in the order of
     /// their columns.
     fn of_table(&self, table_oid: i64) -> impl Iterator<Item = ColumnDefault> + '_ {
@@ -179,29 +201,25 @@ impl ColumnDefaults {
             })
     }
 
-    /// Adds `default`. False when its oid or its column already has one.
-    fn add(&mut self, default: ColumnDefault) -> bool {
+    /// Adds `default` and its tree. It adds nothing and returns false when
+    /// there is already a default with the same oid or for the same column.
+    fn add(&mut self, default: ColumnDefault, tree: Arc<NodeTree>) -> bool {
         let column = (default.table_oid, default.column_number);
         if self.by_oid.contains_key(&default.oid) || self.by_column.contains_key(&column) {
             return false;
         }
         self.by_oid.insert(default.oid, column);
         self.by_column.insert(column, default.oid);
+        self.trees.insert(default.oid, tree);
         true
     }
 
     fn remove(&mut self, oid: i64) {
         if let Some(column) = self.by_oid.remove(&oid) {
             self.by_column.remove(&column);
+            self.trees.remove(&oid);
         }
     }
-}
-
-/// The oid of the default that `stored`, a value of `adbin`, names. None
-/// when `stored` is not the stored form of a default.
-pub(crate) fn default_reference(stored: &str) -> Option<i64> {
-    let stored: StoredDefault = serde_json::from_str(stored).ok()?;
-    Some(stored.adbin)
 }
 
 /// The query that reads the rows of the stored table of `pg_attrdef`, or
@@ -247,20 +265,18 @@ pub(crate) fn emit_new_table_defaults(
     Ok(())
 }
 
-/// Emits the insert of the row of the default of the last column of
-/// `table`, the column that the statement adds, when it has one.
-/// `table_oid` is the oid of a table of `namespace`.
-pub(crate) fn emit_added_column_default(
+/// Emits the insert of the row of the default that the statement gives to the column
+/// `column_number` of `table`, when it has one. `table_oid` is the oid of a table of
+/// `namespace`.
+pub(crate) fn emit_new_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
     namespace: NamespaceId,
     table: &BTreeTable,
     columns: &ColumnNumbers,
+    column_number: AttrNumber,
 ) -> Result<()> {
-    let column_number = columns
-        .last_number()
-        .expect("the table has the column that the statement adds");
     if default_expression(table, columns, column_number).is_none() {
         return Ok(());
     }
@@ -331,8 +347,8 @@ pub(crate) fn emit_dropped_column_default(
 /// that has a row in `pg_attrdef`, and that the new definition does not
 /// give the column one. The command does not write the rows of
 /// `pg_attrdef`. No statement of the PostgreSQL frontend gets here with
-/// such a change: the translator refuses `ALTER COLUMN ... SET DEFAULT`,
-/// `DROP DEFAULT` and `TYPE`, and builds no other `ALTER COLUMN`.
+/// such a change: the translator refuses `ALTER COLUMN ... TYPE`, and
+/// `SET/DROP DEFAULT` is a [`turso_core::ChangeColumn`].
 pub(crate) fn assert_default_is_not_altered(
     schema: &Schema,
     namespace: NamespaceId,
@@ -367,7 +383,7 @@ pub(crate) fn default_table(
     table_oid: i64,
 ) -> Option<Arc<BTreeTable>> {
     let class = classes.get_by_oid(table_oid)?;
-    if class.relkind != RelationKind::Table || class.oid < FIRST_NORMAL_OBJECT_ID {
+    if class.relkind != ClassKind::Table || class.oid < FIRST_NORMAL_OBJECT_ID {
         return None;
     }
     schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)
@@ -442,8 +458,17 @@ fn emit_new_default(
         extra_amount: 0,
     });
     program.emit_int(column_number.stored(), row.column(ADNUM_COLUMN));
-    // The text is the JSON of a `StoredDefault`.
-    emit_oid_reference(program, "adbin", row.rowid, row.column(ADBIN_COLUMN));
+    let tree = Arc::new(crate::catalog::default_tree(
+        ctx,
+        namespace,
+        table,
+        columns,
+        column_number,
+    )?);
+    program.emit_insn(Insn::String8 {
+        value: tree.encode()?,
+        dest: row.column(ADBIN_COLUMN),
+    });
     writer.insert(program, &row);
     let address = ObjectAddress::column_default(Oid::Register(row.rowid));
     let table_oid = Oid::Register(table_oid_reg);
@@ -461,12 +486,15 @@ fn emit_new_default(
             DependencyKind::Auto
         },
     };
-    let uses = crate::catalog::default_uses(ctx, namespace, table, columns, column_number)?
-        .dependencies(address, table_oid, DependencyKind::Normal);
+    let uses =
+        depends::ExpressionUses::of(&tree).dependencies(address, table_oid, DependencyKind::Normal);
     depends::emit_dependencies(program, ctx.schema, std::iter::once(of_column).chain(uses))?;
     emit_catalog_apply(
         program,
-        DefaultsChange::Created { column_number },
+        DefaultsChange::Created {
+            column_number,
+            tree,
+        },
         vec![table_oid_reg, row.rowid],
     );
     Ok(())
@@ -488,19 +516,26 @@ fn seek_default(program: &mut ProgramBuilder, writer: &CatalogWriter, oid: i64) 
 /// schema state follows.
 #[derive(Debug)]
 enum DefaultsChange {
-    /// A new row for column `column_number`. The values are the oid of the
-    /// table and the oid of the default.
-    Created { column_number: AttrNumber },
+    /// A statement wrote a new row: the column `column_number` has the
+    /// default `tree`. The two values of the change are the oid of the table
+    /// and the oid of the default.
+    Created {
+        column_number: AttrNumber,
+        tree: Arc<NodeTree>,
+    },
     /// The rows of the defaults of a dropped table are gone.
     TableDropped { table_oid: i64 },
-    /// The row of the default `oid` of a dropped column is gone.
+    /// The row of the default `oid` is gone.
     Dropped { oid: i64 },
 }
 
 impl DefaultsChange {
     fn apply_to(&self, defaults: &mut ColumnDefaults, values: &[Value]) -> Result<()> {
-        match *self {
-            Self::Created { column_number } => {
+        match self {
+            Self::Created {
+                column_number,
+                tree,
+            } => {
                 let [Value::Numeric(Numeric::Integer(table_oid)), Value::Numeric(Numeric::Integer(oid))] =
                     values
                 else {
@@ -508,23 +543,24 @@ impl DefaultsChange {
                         "a new default carries the oids of its table and itself, not {values:?}"
                     )));
                 };
-                let added = defaults.add(ColumnDefault {
+                let default = ColumnDefault {
                     oid: *oid,
                     table_oid: *table_oid,
-                    column_number,
-                });
+                    column_number: *column_number,
+                };
+                let added = defaults.add(default, tree.clone());
                 assert!(added, "the default {oid} is new");
             }
             Self::TableDropped { table_oid } => {
                 let oids: Vec<i64> = defaults
-                    .of_table(table_oid)
+                    .of_table(*table_oid)
                     .map(|default| default.oid)
                     .collect();
                 for oid in oids {
                     defaults.remove(oid);
                 }
             }
-            Self::Dropped { oid } => defaults.remove(oid),
+            Self::Dropped { oid } => defaults.remove(*oid),
         }
         Ok(())
     }
@@ -546,6 +582,17 @@ mod tests {
         AttrNumber::from_stored(stored).unwrap()
     }
 
+    /// A small tree for the tests. It reads no column.
+    fn tree() -> Arc<NodeTree> {
+        let analyzed = ast::Expr::Parenthesized(vec![]);
+        Arc::new(NodeTree::of_analyzed(analyzed, &[], &ColumnNumbers::default()).unwrap())
+    }
+
+    /// The text that `adbin` holds for [tree].
+    fn adbin() -> String {
+        tree().encode().unwrap()
+    }
+
     fn row(oid: i64, table_oid: i64, column_number: i64, adbin: &str) -> Vec<Value> {
         vec![
             Value::from_i64(oid),
@@ -556,26 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_default_names_its_oid() {
-        assert_eq!(default_reference(r#"{"adbin":16390}"#), Some(16390));
-        for other in [
-            "7",
-            "{}",
-            r#"{"adbin":"x"}"#,
-            r#"{"adbin":1,"sql":"x"}"#,
-            r#"{"indexprs":16390}"#,
-            r#"{"indpred":16390}"#,
-            r#"{"expr":"1","sql":"1"}"#,
-        ] {
-            assert_eq!(default_reference(other), None, "{other}");
-        }
-    }
-
-    #[test]
     fn rows_read_back_as_the_defaults_of_their_columns() {
         let defaults = ColumnDefaults::from_rows(&[
-            row(16392, 16384, 3, r#"{"adbin":16392}"#),
-            row(16390, 16384, 1, r#"{"adbin":16390}"#),
+            row(16392, 16384, 3, &adbin()),
+            row(16390, 16384, 1, &adbin()),
         ])
         .unwrap();
         assert_eq!(
@@ -595,16 +626,17 @@ mod tests {
     #[test]
     fn an_invalid_row_is_corruption() {
         for invalid in [
-            vec![row(16390, 16384, 1, r#"{"adbin":16391}"#)],
-            vec![row(16390, 16384, 0, r#"{"adbin":16390}"#)],
-            vec![row(0, 16384, 1, r#"{"adbin":0}"#)],
+            // An old `adbin` held only the oid of the default. That is not a tree.
+            vec![row(16390, 16384, 1, r#"{"adbin":16390}"#)],
+            vec![row(16390, 16384, 0, &adbin())],
+            vec![row(0, 16384, 1, &adbin())],
             // An oid below the first oid of a user object.
-            vec![row(100, 16384, 1, r#"{"adbin":100}"#)],
-            vec![row(16390, 2604, 1, r#"{"adbin":16390}"#)],
+            vec![row(100, 16384, 1, &adbin())],
+            vec![row(16390, 2604, 1, &adbin())],
             vec![row(16390, 16384, 1, "7")],
             vec![
-                row(16390, 16384, 1, r#"{"adbin":16390}"#),
-                row(16391, 16384, 1, r#"{"adbin":16391}"#),
+                row(16390, 16384, 1, &adbin()),
+                row(16391, 16384, 1, &adbin()),
             ],
             vec![vec![Value::from_i64(16390)]],
         ] {
@@ -623,6 +655,7 @@ mod tests {
         let mut defaults = ColumnDefaults::default();
         let created = DefaultsChange::Created {
             column_number: number(2),
+            tree: tree(),
         };
         created
             .apply_to(
@@ -648,17 +681,19 @@ mod tests {
     fn a_dropped_column_keeps_the_numbers_of_the_later_defaults() {
         let mut defaults = ColumnDefaults::default();
         for (oid, column_number) in [(16390, 1), (16391, 2), (16392, 4)] {
-            assert!(defaults.add(ColumnDefault {
+            let default = ColumnDefault {
                 oid,
                 table_oid: 16384,
                 column_number: number(column_number),
-            }));
+            };
+            assert!(defaults.add(default, tree()));
         }
-        assert!(defaults.add(ColumnDefault {
+        let default = ColumnDefault {
             oid: 16400,
             table_oid: 16395,
             column_number: number(3),
-        }));
+        };
+        assert!(defaults.add(default, tree()));
         DefaultsChange::Dropped { oid: 16391 }
             .apply_to(&mut defaults, &[])
             .unwrap();

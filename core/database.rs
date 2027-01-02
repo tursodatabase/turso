@@ -3967,9 +3967,13 @@ impl Database {
         self.dialect.as_ref()
     }
 
-    pub(crate) fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
+    pub(crate) fn register_virtual_table(
+        &self,
+        namespace: NamespaceId,
+        table: Arc<VirtualTable>,
+    ) -> Result<String> {
         let name = table.name.clone();
-        self.with_schema_mut(|schema| schema.add_virtual_table(NamespaceId::ROOT, table))?;
+        self.with_schema_mut(|schema| schema.add_virtual_table(namespace, table))?;
         Ok(name)
     }
 

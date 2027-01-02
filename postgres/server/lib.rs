@@ -14,11 +14,11 @@ use turso_pg::{
     split_statements, sql_parse_error, sqlstate_error, PgConnection, StatementResultKind,
     TransactionState,
 };
-use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
-};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
+use turso_pg_parser::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
+};
 use turso_pg_parser::ParseResult;
 
 use pgwire::api::auth::{
@@ -188,13 +188,17 @@ impl PgWireServerHandlers for TursoPgFactory {
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
-        Arc::new(UtcOnlyStartupHandler)
+        Arc::new(UtcOnlyStartupHandler {
+            backend_pid: self.handler.conn.backend_pid(),
+        })
     }
 }
 
 /// Accepts a connection like `NoopHandler`, except when the startup packet
 /// asks for a session time zone that the session cannot have.
-struct UtcOnlyStartupHandler;
+struct UtcOnlyStartupHandler {
+    backend_pid: i32,
+}
 
 #[async_trait]
 impl StartupHandler for UtcOnlyStartupHandler {
@@ -227,7 +231,7 @@ impl StartupHandler for UtcOnlyStartupHandler {
             if let Some(error) = refused {
                 let mut info = ErrorInfo::new(
                     "FATAL".to_owned(),
-                    error.sqlstate.to_owned(),
+                    error.sqlstate.to_string(),
                     error_field_value(&error.message),
                 );
                 if error.sqlstate == ERRCODE_FEATURE_NOT_SUPPORTED {
@@ -244,6 +248,10 @@ impl StartupHandler for UtcOnlyStartupHandler {
             save_startup_parameters_to_metadata(client, startup);
             let mut parameters = DefaultServerParameterProvider::default();
             turso_pg::SERVER_VERSION.clone_into(&mut parameters.server_version);
+            // The secret key of BackendKeyData authenticates a CancelRequest. tursopg does not
+            // support CancelRequest, so the key stays pgwire's default, 0.
+            let (_, secret_key) = client.pid_and_secret_key();
+            client.set_pid_and_secret_key(self.backend_pid, secret_key);
             finish_authentication(client, &parameters).await?;
         }
         Ok(())
@@ -318,7 +326,10 @@ impl TursoPgHandler {
             match parse_copy_to_stdout(&sql).map_err(parse_error)? {
                 Some(copy) => copy_to_stdout(client, conn, &copy).await?,
                 None => {
-                    for response in run_simple_statements(conn, &sql)? {
+                    let responses = run_simple_statements(conn, &sql);
+                    // A statement can send a warning and then fail.
+                    send_warnings(client, conn).await?;
+                    for response in responses? {
                         match response {
                             SimpleResponse::Rows(description, mut rows) => {
                                 client
@@ -327,7 +338,6 @@ impl TursoPgHandler {
                                 send_query_response(client, &mut rows, false).await?
                             }
                             SimpleResponse::Command(tag) => {
-                                send_warnings(client, conn).await?;
                                 send_execution_response(client, tag).await?
                             }
                         }
@@ -386,12 +396,16 @@ where
     for warning in conn.take_warnings() {
         client
             .feed(PgWireBackendMessage::NoticeResponse(NoticeResponse::new(
-                vec![
-                    (b'S', "WARNING".to_string()),
-                    (b'V', "WARNING".to_string()),
-                    (b'C', warning.sqlstate.to_string()),
-                    (b'M', warning.message.to_string()),
-                ],
+                [
+                    (b'S', "WARNING"),
+                    (b'V', "WARNING"),
+                    (b'C', warning.sqlstate.as_str()),
+                    (b'M', warning.message),
+                ]
+                .into_iter()
+                .chain(warning.hint.map(|hint| (b'H', hint)))
+                .map(|(field, value)| (field, value.to_string()))
+                .collect(),
             )))
             .await?;
     }
@@ -507,6 +521,14 @@ impl ExtendedQueryHandler for TursoPgHandler {
     {
         let _times = self.message_times.extended_message_received();
         let result = describe(client, &self.conn, message).await;
+        // A statement can add a warning and then fail when Describe prepares it. When Describe
+        // succeeds, Execute prepares the statement again and sends the warning. So drop it here:
+        // a later message that fails must not send it.
+        if result.is_err() {
+            send_warnings(client, &self.conn).await?;
+        } else {
+            self.conn.take_warnings();
+        }
         finish_query(client, result, true, &self.conn).await
     }
 
@@ -869,7 +891,7 @@ fn binary_formats(format: &Format, count: usize, kind: &str) -> PgWireResult<Vec
         .collect()
 }
 
-fn wire_error(sqlstate: &'static str, message: String) -> PgWireError {
+fn wire_error(sqlstate: turso_pg_parser::SqlState, message: String) -> PgWireError {
     pg_error(sqlstate_error(sqlstate, message, None).into())
 }
 
@@ -1048,7 +1070,7 @@ fn bind_portal_parameters<S: Clone>(
             Some(bytes) => {
                 let text = std::str::from_utf8(bytes).map_err(|_| {
                     wire_error(
-                        turso_pg_catalog::errcodes::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
+                        turso_pg_parser::errcodes::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
                         "invalid byte sequence for encoding \"UTF8\"".to_string(),
                     )
                 })?;
@@ -1190,7 +1212,7 @@ fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_pg_catalog::errcodes::{
+    use turso_pg_parser::errcodes::{
         ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
     };
 
@@ -1956,6 +1978,99 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_for_public_and_a_role_sends_a_warning_with_a_hint() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE d (i int)").unwrap();
+        let events = client
+            .simple_query("CREATE POLICY p ON d TO PUBLIC, nobody USING (true)")
+            .unwrap();
+        let BackendEvent::NoticeResponse(fields) = &events[0] else {
+            panic!("{events:?}");
+        };
+        let field = |name: u8| fields.get(&name).map(String::as_str);
+        assert_eq!(field(b'C'), Some("22023"));
+        assert_eq!(
+            field(b'M'),
+            Some("ignoring specified roles other than PUBLIC")
+        );
+        assert_eq!(
+            field(b'H'),
+            Some("All roles are members of the PUBLIC role.")
+        );
+        assert!(
+            matches!(&events[1], BackendEvent::CommandComplete(tag) if tag == "CREATE POLICY"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_statement_that_fails_sends_its_warnings_before_the_error() {
+        let (mut client, _conn) = copy_test_client();
+        let sql = "CREATE POLICY p ON missing TO PUBLIC, nobody USING (true)";
+        let simple = vec![(b'Q', format!("{sql}\0").into_bytes())];
+        let parse = (b'P', format!("\0{sql}\0\0\0").into_bytes());
+        let bind = (b'B', vec![0; 8]);
+        let describe_statement = (b'D', b"S\0".to_vec());
+        let describe_portal = (b'D', b"P\0".to_vec());
+        let execute = (b'E', vec![0; 5]);
+        let sync = (b'S', Vec::new());
+        for messages in [
+            simple,
+            vec![parse.clone(), describe_statement, sync.clone()],
+            vec![
+                parse.clone(),
+                bind.clone(),
+                describe_portal,
+                execute.clone(),
+                sync.clone(),
+            ],
+            vec![parse, bind, execute, sync],
+        ] {
+            for (kind, body) in &messages {
+                client.write_message(*kind, body).unwrap();
+            }
+            let mut sent = Vec::new();
+            loop {
+                match client.read_event().unwrap() {
+                    BackendEvent::NoticeResponse(fields) | BackendEvent::ErrorResponse(fields) => {
+                        sent.push(fields[&b'C'].clone());
+                    }
+                    BackendEvent::ReadyForQuery(_) => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(sent, ["22023", "42P01"], "{messages:?}");
+        }
+    }
+
+    #[test]
+    fn a_describe_that_fails_does_not_send_the_warning_of_an_earlier_statement() {
+        let (mut client, _conn) = copy_test_client();
+        let sql = "CREATE POLICY p ON t TO PUBLIC, nobody USING (true)";
+        for (kind, body) in [
+            (b'Q', b"CREATE TABLE t(a int)\0".to_vec()),
+            (b'P', format!("\0{sql}\0\0\0").into_bytes()),
+            (b'D', b"S\0".to_vec()),
+            (b'D', b"Smissing\0".to_vec()),
+            (b'S', Vec::new()),
+        ] {
+            client.write_message(kind, &body).unwrap();
+        }
+        let mut sent = Vec::new();
+        let mut ready = 0;
+        while ready < 2 {
+            match client.read_event().unwrap() {
+                BackendEvent::NoticeResponse(fields) | BackendEvent::ErrorResponse(fields) => {
+                    sent.push(fields[&b'C'].clone());
+                }
+                BackendEvent::ReadyForQuery(_) => ready += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(sent, ["26000"]);
+    }
+
+    #[test]
     fn an_empty_extended_query_keeps_the_transaction_block() {
         let (mut client, _conn) = copy_test_client();
         client.simple_query("CREATE TABLE q (i int)").unwrap();
@@ -2190,7 +2305,7 @@ mod tests {
         let events = execute_with_text_parameter(&mut client, "SELECT $1::int", "2.5");
         assert_eq!(
             error_sqlstate(&events),
-            Some(ERRCODE_INVALID_TEXT_REPRESENTATION),
+            Some(ERRCODE_INVALID_TEXT_REPRESENTATION.as_str()),
             "{events:?}"
         );
     }
@@ -2205,7 +2320,7 @@ mod tests {
             execute_with_text_parameter(&mut client, "INSERT INTO fraction VALUES ($1)", "2.5");
         assert_eq!(
             error_sqlstate(&events),
-            Some(ERRCODE_INVALID_TEXT_REPRESENTATION),
+            Some(ERRCODE_INVALID_TEXT_REPRESENTATION.as_str()),
             "{events:?}"
         );
         assert_row_count(&mut client, "fraction", "0");
@@ -2270,7 +2385,7 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
-    fn sqlstate(error: PgWireError) -> &'static str {
+    fn sqlstate(error: PgWireError) -> turso_pg_parser::SqlState {
         let PgWireError::ApiError(error) = error else {
             panic!("not an SQL error: {error:?}");
         };

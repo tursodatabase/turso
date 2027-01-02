@@ -1,0 +1,302 @@
+@database :memory:
+
+# Conditions that compare the same expression with several values read this expression one
+# time for each row. Each comparison keeps its own affinity and collation.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, x TEXT, n TEXT COLLATE NOCASE, r REAL);
+    INSERT INTO t VALUES
+        (1, 1, '1', 'a', 1.0),
+        (2, 20, '20', 'B', 2.5),
+        (3, NULL, NULL, NULL, NULL),
+        (4, 5, '5', 'c', 30.0),
+        (5, 'abc', 'abc', 'ABC', -1.5);
+    CREATE TABLE u(k INTEGER, v INTEGER);
+    INSERT INTO u VALUES (1, 10), (5, 50), (20, NULL);
+}
+
+@setup rows
+test same-operand-between {
+    SELECT id FROM t WHERE i BETWEEN 1 AND 5 ORDER BY id;
+}
+expect {
+    1
+    4
+}
+
+@setup rows
+test same-operand-other-condition-between {
+    SELECT id FROM t WHERE i >= 1 AND r < 10 AND i <= 20 AND i <> 1 ORDER BY id;
+}
+expect {
+    2
+}
+
+@setup rows
+test same-operand-text-and-integer-bounds {
+    SELECT id FROM t WHERE x > 10 AND x < '6' ORDER BY id;
+}
+expect {
+    2
+    4
+}
+
+@setup rows
+test same-operand-other-collation {
+    SELECT id FROM t WHERE n >= 'B' AND n < 'c' COLLATE BINARY ORDER BY id;
+}
+expect {
+    2
+}
+
+@setup rows
+test same-operand-expression {
+    SELECT id FROM t WHERE length(x) + i BETWEEN 2 AND 6 ORDER BY id;
+}
+expect {
+    1
+    4
+    5
+}
+
+@setup rows
+test same-operand-reads-the-inner-row {
+    SELECT t.id, u.v FROM t JOIN u ON u.k BETWEEN t.i AND t.i + 4 AND u.k > 1 ORDER BY 1, 2;
+}
+expect {
+    1|50
+    2|
+    4|50
+}
+
+@setup rows
+test same-operand-left-join {
+    SELECT t.id, u.v FROM t LEFT JOIN u ON u.v >= t.i AND u.v < 40 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|
+    3|
+    4|10
+    5|
+}
+
+@setup rows
+test same-operand-correlated-subquery {
+    SELECT id, (SELECT count(*) FROM u WHERE u.k >= t.i AND u.k < 20) FROM t ORDER BY id;
+}
+expect {
+    1|2
+    2|0
+    3|0
+    4|1
+    5|0
+}
+
+@setup rows
+test same-operand-delete {
+    DELETE FROM t WHERE r BETWEEN 1 AND 2.5;
+    SELECT id FROM t ORDER BY id;
+}
+expect {
+    3
+    4
+    5
+}
+
+# A volatile function has a new value for each comparison.
+test same-operand-volatile-function {
+    CREATE TABLE s(x);
+    INSERT INTO s SELECT value FROM generate_series(1, 400);
+    SELECT count(*) > 0 FROM s WHERE random() % 2 = 0 AND random() % 2 <> 0;
+}
+expect {
+    1
+}
+
+@setup rows
+test same-operand-or-of-between {
+    SELECT id FROM t WHERE (i BETWEEN 0 AND 2) OR (i BETWEEN 10 AND 30) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup rows
+test same-operand-not-between {
+    SELECT id FROM t WHERE NOT (r BETWEEN 0 AND 10) ORDER BY id;
+}
+expect {
+    4
+    5
+}
+
+@setup rows
+test same-operand-between-in-case {
+    SELECT id, CASE WHEN i BETWEEN 1 AND 5 THEN 'in' WHEN i NOT BETWEEN 1 AND 5 THEN 'out' ELSE 'null' END,
+        iif(length(x) BETWEEN 1 AND 2, 'short', 'long') FROM t ORDER BY id;
+}
+expect {
+    1|in|short
+    2|out|short
+    3|null|long
+    4|in|short
+    5|out|long
+}
+
+@setup rows
+test same-operand-between-in-filter {
+    SELECT count(*) FILTER (WHERE r BETWEEN 1 AND 3), count(*) FILTER (WHERE r > 1 AND r < 3 OR r < 0) FROM t;
+}
+expect {
+    2|2
+}
+
+@setup rows
+test same-operand-between-in-having {
+    SELECT i, count(*) FROM t JOIN u ON u.k > 0 GROUP BY i HAVING count(*) BETWEEN 1 AND 3 AND i BETWEEN 1 AND 5 ORDER BY i;
+}
+expect {
+    1|3
+    5|3
+}
+
+# As in SQLite, an operand next to a constant TRUE or FALSE does not run if the constant decides the
+# result. Here abs(b) gives an error for the first row.
+setup rows-with-an-error {
+    CREATE TABLE e(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    INSERT INTO e VALUES (1, 0, -9223372036854775808), (2, 3, 5);
+}
+
+@setup rows-with-an-error
+test same-operand-that-a-constant-makes-useless {
+    SELECT id, CASE WHEN (abs(b) > 1 AND 0) AND abs(b) < 3 THEN 1 ELSE 0 END, CASE WHEN ((abs(b) > 1 AND 0) AND a = 3) AND abs(b) < 3 THEN 1 ELSE 0 END, CASE WHEN (abs(b) > 1 OR 1) OR abs(b) < 3 THEN 1 ELSE 0 END FROM e;
+    SELECT id FROM e WHERE (abs(b) > 1 AND 0) OR (abs(b) < 9 AND 0) OR a = 0;
+}
+expect {
+    1|0|0|1
+    2|0|0|1
+    1
+}
+
+# A truth test jumps on the parts of its operand, so it does not compute the operand.
+@setup rows-with-an-error
+test same-operand-of-truth-tests {
+    SELECT id, CASE WHEN (a > 0 AND abs(b) > 1) IS TRUE OR (a > 0 AND abs(b) > 1) IS NOT FALSE THEN 1 ELSE 0 END FROM e;
+}
+expect {
+    1|0
+    2|1
+}
+
+test same-operand-is-and-is-not {
+    CREATE TABLE n(id INTEGER PRIMARY KEY, a, b TEXT);
+    INSERT INTO n VALUES (1, NULL, NULL), (2, 3, 'x'), (3, 7, 'abc'), (4, 9, 'abcdef');
+    SELECT id FROM n WHERE a IS NULL OR a > 5;
+    SELECT id FROM n WHERE a IS NOT NULL AND a < 9;
+    SELECT id FROM n WHERE length(b) IS NOT 1 AND length(b) < 5;
+    SELECT id FROM n WHERE length(b) IS NULL OR length(b) IS 6;
+}
+expect {
+    1
+    3
+    4
+    2
+    3
+    3
+    1
+    4
+}
+
+# The index has the values of the comparisons, but it does not have the column a.
+test same-operand-of-comparisons-in-an-expression-index {
+    CREATE TABLE x(a, b);
+    INSERT INTO x VALUES (1, 'x'), (4, 'y'), (9, 'z'), (NULL, 'n');
+    CREATE INDEX x_b ON x(b, a >= 1, a <= 5);
+    SELECT b FROM x WHERE a >= 1 AND a <= 5 ORDER BY b;
+    SELECT b FROM x WHERE a BETWEEN 1 AND 5 ORDER BY b;
+    SELECT b, CASE WHEN a >= 1 AND a <= 5 THEN 1 ELSE 0 END FROM x ORDER BY b;
+}
+expect {
+    x
+    y
+    x
+    y
+    n|0
+    x|1
+    y|1
+    z|0
+}
+
+# GROUP BY already computed both comparisons. After the grouping, the cursor of v is on a row that
+# is not in the group, so the condition must not compute abs(b) again.
+@setup rows
+test same-operand-of-comparisons-in-group-by {
+    CREATE TABLE v(id INTEGER PRIMARY KEY, b, keep);
+    INSERT INTO v VALUES (1, 3, 1), (2, 4, 1), (3, -9223372036854775807 - 1, 0);
+    SELECT CASE WHEN abs(b) > 1 AND abs(b) < 6 THEN 'y' ELSE 'n' END, count(*)
+    FROM u JOIN v ON v.id = u.rowid WHERE v.keep GROUP BY abs(b) > 1, abs(b) < 6;
+}
+expect {
+    y|2
+}
+
+@setup rows
+test same-operand-inside-an-expression-of-the-next-condition {
+    SELECT id FROM t WHERE length(x) > 1 AND substr(x, length(x), 1) = 'c';
+    SELECT id FROM t WHERE length(x) > 2 OR (i > 4 AND length(x) = 1) ORDER BY id;
+}
+expect {
+    5
+    4
+    5
+}
+
+# After ANALYZE, this is a hash join. The filter of one table runs before its rows go into the hash
+# table.
+test same-operand-in-the-filters-of-a-hash-join {
+    CREATE TABLE a(x, y);
+    CREATE TABLE b(x, y);
+    INSERT INTO a SELECT value, value * 7 % 1000 FROM generate_series(1, 1000);
+    INSERT INTO b SELECT value * 3 % 1000, value FROM generate_series(1, 1000);
+    ANALYZE;
+    SELECT count(*), sum(a.y), sum(b.y) FROM a JOIN b ON a.x = b.x WHERE a.y >= 100 AND a.y < 900 AND b.y > 50 AND b.y <= 700;
+}
+expect {
+    525|259488|196928
+}
+
+@setup rows
+test same-operand-in-having {
+    SELECT i, count(*) FROM t JOIN u ON u.k > 0 GROUP BY i HAVING length(max(x)) >= 1 AND length(max(x)) < 3 ORDER BY i;
+    SELECT max(id) FROM t HAVING max(id) + 1 > 1 AND max(id) + 1 < 100;
+}
+expect {
+    1|3
+    5|3
+    20|3
+    5
+}
+
+@setup rows
+test same-operand-in-a-right-join {
+    SELECT t.id, u.v FROM u RIGHT JOIN t ON u.k = t.i WHERE t.r + 0 > -5 AND t.r + 0 < 3 ORDER BY 1;
+}
+expect {
+    1|10
+    2|
+    5|
+}
+
+# Each index search of an OR has its own remaining terms.
+@setup rows
+test same-operand-in-an-or-of-index-searches {
+    CREATE INDEX t_i ON t(i);
+    CREATE INDEX t_n ON t(n);
+    SELECT id FROM t WHERE (i = 1 AND r > 0 AND r < 5) OR (n = 'b' AND r > 1 AND r < 2) OR (n = 'c' AND r > 1 AND r < 50) ORDER BY id;
+}
+expect {
+    1
+    4
+}

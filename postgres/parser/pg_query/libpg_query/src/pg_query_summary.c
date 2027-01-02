@@ -28,6 +28,8 @@ static PgQueryError * make_pg_query_error(const char *message)
 	PgQueryError *error = malloc(sizeof(PgQueryError));
 
 	error->message = strdup(message);
+	error->sqlerrcode = ERRCODE_INTERNAL_ERROR;
+	error->hint = NULL;
 	return error;
 }
 
@@ -1079,6 +1081,8 @@ pg_query_summary(const char *input, int parser_options, int truncate_limit)
 		error->context = NULL;
 		error->lineno = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();

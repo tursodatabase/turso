@@ -14,6 +14,7 @@ use std::io::Write;
 use std::panic::RefUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use turso_core::ConnectOpts;
 use turso_sqlite::SqliteDialect;
 
@@ -25,6 +26,9 @@ use rand_chacha::ChaCha8Rng;
 use sql_gen::{AvoidedGaps, KnownGap};
 use turso_core::Database;
 
+use crate::divergence::{Divergence, Failure, error_class};
+use crate::engine_pair::{Checks, FOREIGN_KEYS_OFF, StateChecks, check_state};
+use crate::findings::{Findings, KnownFailures, Origin};
 use crate::fk_coverage::{FkCoverage, check_required_shapes};
 use crate::generate::{
     GeneratedStatement, GeneratorKind, PropTestBackend, SqlGenBackend, SqlGenOptions, SqlGenerator,
@@ -33,14 +37,19 @@ use crate::generate::{
 use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
-    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue, check_differential,
-    foreign_key_violations_differ, transaction_ended,
+    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, check_differential,
+    integrity_check_failure, table_snapshot_failure, transaction_ended,
 };
-use crate::schema::{Keys, SchemaIntrospector, TextRows, foreign_key_mismatch};
+use crate::schema::{Keys, SchemaIntrospector, TextRows, verify_schemas};
+use crate::shrinker::Repro;
+use crate::sqlite_lab::SqliteLab;
 pub use sql_gen::TreeMode;
 use turso_core::SessionRole;
 
 const MAX_GENERATED_SQL_BYTES: usize = 64 * 1024;
+
+/// The directory of the files that a run writes.
+const OUT_DIR: &str = "simulator-output";
 
 pub(crate) fn generated_sql_is_too_large(sql: &str) -> bool {
     sql.len() > MAX_GENERATED_SQL_BYTES
@@ -169,8 +178,9 @@ pub struct SimConfig {
     /// Probability that each expression-list SELECT column is generated
     /// as a window function. 0.0 disables window-function generation
     /// entirely; values up to 1.0 weight the SELECT list heavily toward
-    /// `func(...) OVER (...)` projections.
-    pub window_function_probability: f64,
+    /// `func(...) OVER (...)` projections. With `None`, the profile
+    /// decides.
+    pub window_function_probability: Option<f64>,
     /// Generate SELECT-only workloads whose CTE definitions are all recursive.
     pub recursive_cte_focus: bool,
     /// Named statement-weight mix to generate with.
@@ -194,6 +204,14 @@ pub struct SimConfig {
     pub require_fk_shapes: bool,
     /// The known gaps that generation steers around.
     pub avoided_gaps: AvoidedGaps,
+    /// The time to shrink one failure.
+    pub shrink_time_per_failure: Duration,
+    /// The time to shrink all failures of the run. When it is
+    /// used up, the run records the next failures without shrinking.
+    pub shrink_time_for_run: Duration,
+    /// The directory of the known failures. The run marks them in the
+    /// findings that it writes after each failure.
+    pub known_failures: PathBuf,
 }
 
 impl Default for SimConfig {
@@ -209,7 +227,7 @@ impl Default for SimConfig {
             coverage: false,
             tree_mode: TreeMode::default(),
             mvcc: false,
-            window_function_probability: 0.0,
+            window_function_probability: None,
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
@@ -218,6 +236,9 @@ impl Default for SimConfig {
             foreign_keys: false,
             require_fk_shapes: false,
             avoided_gaps: AvoidedGaps::all(),
+            shrink_time_per_failure: Duration::from_secs(60),
+            shrink_time_for_run: Duration::from_secs(300),
+            known_failures: PathBuf::new(),
         }
     }
 }
@@ -233,6 +254,11 @@ pub struct SimStats {
     pub warnings: usize,
     /// Number of oracle failures.
     pub oracle_failures: usize,
+    /// The distinct failures of the run.
+    pub findings: Findings,
+    /// How often the run started again with empty databases, after a
+    /// failure that left the engines with different states.
+    pub(crate) restarts: usize,
     /// Number of errors encountered.
     pub(crate) errors: usize,
     /// Correlated SELECTs checked with unnesting forced and disabled.
@@ -249,6 +275,15 @@ pub struct SimStats {
 }
 
 impl SimStats {
+    /// The statistics of a run that has not started, with the time that
+    /// `findings` allows for shrinking.
+    pub(crate) fn with_findings(findings: Findings) -> Self {
+        Self {
+            findings,
+            ..Self::default()
+        }
+    }
+
     /// Returns true if the simulation completed successfully (no failures).
     fn is_success(&self) -> bool {
         self.oracle_failures == 0
@@ -316,6 +351,15 @@ impl SimStats {
             failures_cell,
         ]);
 
+        table.add_row(vec![
+            Cell::new("Distinct Failures").fg(Color::Red),
+            Cell::new(self.findings.len()),
+        ]);
+        table.add_row(vec![
+            Cell::new("Restarts after a failure").fg(Color::Blue),
+            Cell::new(self.restarts),
+        ]);
+
         // Errors - red if any
         let errors_cell = if self.errors > 0 {
             Cell::new(self.errors).fg(Color::Red)
@@ -366,17 +410,92 @@ pub struct Fuzzer {
     pub out_dir: PathBuf,
     /// Captures panic hook info (location + backtrace) for the last panic.
     panic_context: Arc<Mutex<Option<String>>>,
+    /// The index in the run of the first statement that these databases
+    /// run. It is not 0 after a restart.
+    first_statement: usize,
+    /// The index of the statement that the run is at.
+    current_statement: std::cell::Cell<usize>,
 }
 
 impl RefUnwindSafe for Fuzzer {}
+
+/// The error that ends the work on one pair of databases: a failure, which
+/// is in the findings already, left the engines with different states, so
+/// no later comparison on them means anything. The run goes on with empty
+/// databases.
+#[derive(Debug)]
+struct EnginesDiverged;
+
+impl std::fmt::Display for EnginesDiverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a failure left the engines with different states")
+    }
+}
+
+impl std::error::Error for EnginesDiverged {}
+
+/// Run `config.num_statements` statements and return the statistics with
+/// the findings.
+///
+/// The run does not stop at a failure. After a failure of a query, and
+/// after a statement that only one engine refuses to prepare, the run goes
+/// on with the same databases, because the statement changed nothing. After
+/// any other failure the engines can hold different data, so the run starts
+/// again with empty databases, a new generator seed, and the statements
+/// that are left.
+///
+/// An `Err` is an error of the fuzzer itself, not a difference between the
+/// engines.
+pub fn run(config: SimConfig) -> Result<SimStats> {
+    let findings = Findings::new(config.shrink_time_per_failure, config.shrink_time_for_run)
+        .saved_to(OUT_DIR.into(), KnownFailures::load(&config.known_failures)?);
+    let mut stats = SimStats::with_findings(findings);
+    let mut first_statement = 0;
+    let result = loop {
+        let fuzzer = Fuzzer::new_at(config.clone(), first_statement, stats.restarts)?;
+        let end = fuzzer.run(&mut stats);
+        let next_statement = fuzzer.current_statement.get() + 1;
+        let restart = matches!(&end, Err(e) if e.is::<EnginesDiverged>())
+            && next_statement < config.num_statements;
+        if !restart {
+            fuzzer.write_final_files();
+            break match end {
+                Err(e) if e.is::<EnginesDiverged>() => Ok(()),
+                other => other,
+            };
+        }
+        first_statement = next_statement;
+        stats.restarts += 1;
+    };
+    // A run with a new failure reports the failure, not missing coverage.
+    let result = result.and_then(|()| {
+        if stats.findings.has_new() {
+            return Ok(());
+        }
+        check_required_shapes(stats.fk_coverage.as_ref(), config.require_fk_shapes)
+    });
+    stats.print_table(&config);
+    result.map(|()| stats)
+}
 
 impl Fuzzer {
     /// Create a new simulator with in-memory databases.
     ///
     /// Uses `MemorySimIO` for deterministic in-memory storage.
     pub fn new(config: SimConfig) -> Result<Self> {
-        let out_dir: PathBuf = "simulator-output".into();
-        let rng = ChaCha8Rng::seed_from_u64(config.seed);
+        Self::new_at(config, 0, 0)
+    }
+
+    /// A simulator for the statements from `first_statement` on, after
+    /// `restarts` restarts of the run. Each restart has its own generator
+    /// seed, so it does not repeat the statements that led to the failure.
+    fn new_at(config: SimConfig, first_statement: usize, restarts: usize) -> Result<Self> {
+        let out_dir: PathBuf = OUT_DIR.into();
+        let rng = ChaCha8Rng::seed_from_u64(
+            config
+                .seed
+                .wrapping_add((restarts as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        );
 
         if !out_dir.exists() {
             std::fs::create_dir_all(&out_dir)?;
@@ -434,6 +553,12 @@ impl Fuzzer {
 
         if config.foreign_keys {
             Self::enable_foreign_keys(&turso_conn, &sqlite_conn)?;
+        } else {
+            // The SQLite of rusqlite has foreign keys on from the start and
+            // Turso has them off. Both engines of a run start alike.
+            sqlite_conn
+                .execute(FOREIGN_KEYS_OFF, [])
+                .context("Failed to turn foreign keys off on SQLite")?;
         }
 
         Ok(Self {
@@ -445,6 +570,8 @@ impl Fuzzer {
             io,
             out_dir,
             panic_context: Arc::new(Mutex::new(None)),
+            first_statement,
+            current_statement: std::cell::Cell::new(first_statement),
         })
     }
 
@@ -505,21 +632,16 @@ impl Fuzzer {
             .context("Failed to introspect Turso schema (with attached)")
     }
 
-    /// Run the simulation.
-    pub fn run(&self) -> Result<SimStats> {
-        let mut stats = SimStats::default();
+    /// Run the statements from `first_statement` on, until the last
+    /// statement of the run or until a failure leaves the engines with
+    /// different states ([`EnginesDiverged`]).
+    fn run(&self, stats: &mut SimStats) -> Result<()> {
         let mut executed_sql = Vec::new();
         let mut coverage = None;
 
-        // A run that stopped on a failure reports the failure, not missing
-        // coverage.
-        let result = self
-            .run_inner(&mut stats, &mut executed_sql, &mut coverage)
-            .and_then(|()| {
-                check_required_shapes(stats.fk_coverage.as_ref(), self.config.require_fk_shapes)
-            });
+        let result = self.run_inner(stats, &mut executed_sql, &mut coverage);
 
-        // Always write SQL file and print stats, even on error
+        // Always write the SQL file, even on error.
         if let Err(e) = self.write_sql_file(&executed_sql) {
             tracing::warn!("Failed to write test.sql: {e}");
         }
@@ -530,9 +652,27 @@ impl Fuzzer {
                 }
             }
         }
-        stats.print_table(&self.config);
+        result
+    }
 
-        result.map(|()| stats)
+    /// Write the files that describe the databases at the end of the run:
+    /// the database files with `keep_files`, and the schema.
+    fn write_final_files(&self) {
+        if self.config.keep_files {
+            tracing::info!("Persisting database files to disk...");
+            if let Err(e) = self.persist_files() {
+                tracing::warn!("Failed to persist the database files: {e}");
+            }
+        }
+        let written = self.get_schema().and_then(|schema| {
+            let path = self.out_dir.join("schema.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&schema)?)?;
+            tracing::info!("Wrote schema to {}", path.display());
+            Ok(())
+        });
+        if let Err(e) = written {
+            tracing::warn!("Failed to write the schema as JSON: {e}");
+        }
     }
 
     /// Write the coverage report to simulator-output/coverage.txt
@@ -546,7 +686,14 @@ impl Fuzzer {
 
     /// Write all executed SQL statements to test.sql
     fn write_sql_file(&self, statements: &[String]) -> Result<()> {
-        let full_path = self.out_dir.join("test.sql");
+        // The statements of the first databases are in test.sql. After a
+        // restart, the statements of the new databases are in a file with
+        // the index of their first statement.
+        let name = match self.first_statement {
+            0 => "test.sql".to_string(),
+            first => format!("test-from-statement-{first}.sql"),
+        };
+        let full_path = self.out_dir.join(name);
         let mut file = std::fs::File::create(full_path.clone())?;
         for sql in statements {
             writeln!(file, "{sql};")?;
@@ -592,56 +739,89 @@ impl Fuzzer {
         sqlite_dump
     }
 
-    /// Minimize the failing statement against the dumped state — or against
-    /// the run's executed statements when the divergence needs the history —
-    /// and write the result (state script + minimized statement) to
-    /// minimized.sql.
-    fn shrink_and_write(&self, state_dump: &str, executed_sql: &[String], failing_sql: &str) {
-        let history = replay_history(executed_sql);
-        match crate::shrink::shrink_statement(state_dump, &history, failing_sql) {
-            Ok(Some(minimized)) => {
-                let path = self.out_dir.join("minimized.sql");
-                let body = format!(
-                    "{}\n-- MINIMIZED STATEMENT:\n{};\n",
-                    minimized.state_sql, minimized.statement
-                );
-                if let Err(e) = std::fs::write(&path, body) {
-                    tracing::warn!("Failed to write {}: {e}", path.display());
-                } else {
-                    tracing::info!(
-                        "Wrote minimized reproduction ({} state lines, {} byte statement) to {}",
-                        minimized.state_sql.lines().count(),
-                        minimized.statement.len(),
-                        path.display()
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("Shrinking failed: {e}"),
-        }
+    /// The engine mode of the run, as findings name it.
+    fn mode(&self) -> &'static str {
+        if self.config.mvcc { "mvcc" } else { "" }
     }
 
-    /// Record a failure that a check after the statement `sql` found, once
-    /// the statement itself passed the oracle: mark the statement as failed
-    /// in the history, dump both states, and shrink. Returns the error that
-    /// ends the run.
-    fn fail_after_statement(
+    /// Put a failure of the statement `sql` with the findings of the run:
+    /// mark the statement as failed in the history, dump both states, shrink
+    /// the failure and give it its signature. `shrinkable` is false for a
+    /// failure that a replay of the history on two engines cannot show: a
+    /// materialized view, which only Turso has.
+    fn record_failure(
         &self,
         stats: &mut SimStats,
         executed_sql: &mut Vec<String>,
         schema: &sql_gen::Schema,
-        sql: &str,
-        reason: String,
-    ) -> anyhow::Error {
+        stmt: &GeneratedStatement,
+        failure: &Failure,
+        shrinkable: bool,
+    ) {
+        let sql = stmt.sql.as_str();
+        let statement = self.current_statement.get();
         stats.oracle_failures += 1;
         if executed_sql.last().is_some_and(|last| last == sql) {
             executed_sql.pop();
         }
-        executed_sql.push(format!("-- FAILED: {sql}"));
-        tracing::error!("{reason}");
+        tracing::error!("Oracle failure at statement {statement}: {failure}");
+        if !self.config.verbose {
+            tracing::error!("Failing SQL: {sql}");
+        }
         let state_dump = self.dump_failure_state(schema, sql);
-        self.shrink_and_write(&state_dump, executed_sql, sql);
-        anyhow::anyhow!("Oracle failure: {reason}")
+
+        let mut starts = Vec::new();
+        if shrinkable {
+            let with_statement = |script: &str| Repro::from_script(&format!("{script}\n{sql};\n"));
+            // The dump is the state after the statement, which is the state
+            // before it only for a statement that changed nothing. The dump
+            // is shorter than the history, so it comes first. It does not
+            // show a failure that needs what a dump does not hold, for
+            // example the order in which the rows were written.
+            if stmt.is_read_only() || failure.divergence.is_refusal() {
+                starts.extend(with_statement(&state_dump));
+            }
+            starts.extend(with_statement(&replay_history(executed_sql)));
+        }
+        executed_sql.push(format!("-- FAILED: {sql}"));
+
+        let checks = Checks {
+            rowids: self.hidden_rowids(),
+            reexecution: self.config.reexecution_check,
+            integrity: self.checks_integrity(),
+        };
+        let mut lab = SqliteLab::new(checks, self.config.mvcc, stmt.check_unnesting_invariant);
+        let finding = stats.findings.record(
+            &mut lab,
+            &starts,
+            failure,
+            self.mode(),
+            Origin {
+                seed: self.config.seed,
+                statement,
+                sql: sql.to_string(),
+            },
+        );
+        tracing::error!(
+            "Finding {} ({} time(s) in this run): {}\n{}",
+            finding.id,
+            finding.occurrences,
+            finding.signature,
+            finding.repro.script()
+        );
+    }
+
+    /// Whether the engines have the same transaction state and the same
+    /// rows in every table of `schema`.
+    fn states_agree(&self, schema: &sql_gen::Schema) -> bool {
+        self.turso_conn.get_auto_commit() == self.sqlite_conn.is_autocommit()
+            && table_snapshot_failure(
+                &self.turso_conn,
+                &self.sqlite_conn,
+                schema,
+                self.hidden_rowids(),
+            )
+            .is_none()
     }
 
     /// Run one statement the IVM mode adds on its own (not drawn from the
@@ -673,10 +853,10 @@ impl Fuzzer {
             self.config.reexecution_check,
             self.hidden_rowids(),
         ) {
-            OracleResult::Fail(reason) => {
-                stats.oracle_failures += 1;
-                executed_sql.push(format!("-- {label} FAILED: {sql}"));
-                return Err(anyhow::anyhow!("{label} failed: {sql}\n{reason}"));
+            OracleResult::Fail(failure) => {
+                tracing::error!("{label} failed");
+                self.record_failure(stats, executed_sql, schema, &stmt, &failure, true);
+                return Err(EnginesDiverged.into());
             }
             OracleResult::Skipped(reason) => {
                 executed_sql.push(format!("-- {label} SKIPPED ({reason}): {sql}"));
@@ -693,12 +873,10 @@ impl Fuzzer {
         }
         executed_sql.push(format!("-- {label}"));
         executed_sql.push(sql.to_string());
-        if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn, &self.sqlite_conn) {
-            stats.oracle_failures += 1;
-            executed_sql.push(format!("-- IVM FAILED after {label}: {sql}"));
-            return Err(anyhow::anyhow!(
-                "IVM invariant failed after {label}: {sql}\n{reason}"
-            ));
+        if let OracleResult::Fail(failure) = ivm.check_views(&self.turso_conn, &self.sqlite_conn) {
+            tracing::error!("IVM invariant failed after {label}");
+            self.record_failure(stats, executed_sql, schema, &stmt, &failure, false);
+            return Err(EnginesDiverged.into());
         }
         Ok(())
     }
@@ -751,7 +929,10 @@ impl Fuzzer {
             // The history is also a replay script, so it starts with the
             // foreign key setting of the run.
             executed_sql.push(FOREIGN_KEYS_ON.to_string());
-            stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
+            // A run that starts again with empty databases keeps its counts.
+            stats
+                .fk_coverage
+                .get_or_insert_with(|| FkCoverage::new(sql_gen::Dialect::Sqlite));
         }
         let mut schema = self.introspect_and_verify_schemas()?;
         let mut ivm_state = self.config.ivm.then(IvmState::new);
@@ -790,7 +971,8 @@ impl Fuzzer {
         // committed state and never runs inside a generated transaction.
         let mut unchecked_write = ivm_state.is_some();
 
-        for i in 0..self.config.num_statements {
+        for i in self.first_statement..self.config.num_statements {
+            self.current_statement.set(i);
             // In IVM mode, periodically create a materialized view over the
             // current schema. Turso-only: SQLite has no materialized views.
             // Only in autocommit, so a generated ROLLBACK can never undo a
@@ -816,16 +998,19 @@ impl Fuzzer {
                             executed_sql.push(sql.clone());
                             // Check immediately so an initial-population bug is
                             // attributed to the creation, not to the next statement.
-                            if let OracleResult::Fail(reason) =
+                            if let OracleResult::Fail(failure) =
                                 ivm.check_views(&self.turso_conn, &self.sqlite_conn)
                             {
-                                stats.oracle_failures += 1;
-                                executed_sql
-                                    .push(format!("-- IVM FAILED (initial population): {sql}"));
-                                tracing::error!("IVM initial population failure: {reason}");
-                                return Err(anyhow::anyhow!(
-                                    "IVM initial population failure after: {sql}\n{reason}"
-                                ));
+                                tracing::error!("IVM initial population failure");
+                                self.record_failure(
+                                    stats,
+                                    executed_sql,
+                                    &schema,
+                                    &GeneratedStatement::replayed(&sql),
+                                    &failure,
+                                    false,
+                                );
+                                return Err(EnginesDiverged.into());
                             }
                             // Drive every possible base-table leaf through the
                             // maintenance graph at least once. A no-op UPDATE
@@ -852,10 +1037,21 @@ impl Fuzzer {
                             tracing::warn!("IVM: view creation rejected: {sql}: {error}");
                             executed_sql.push(format!("-- IVM view rejected ({error}): {sql}"));
                             if must_create {
-                                stats.oracle_failures += 1;
-                                return Err(anyhow::anyhow!(
-                                    "IVM composition unexpectedly rejected: {sql}\n{error}"
-                                ));
+                                let failure = Failure::new(
+                                    Divergence::TursoError(error_class(&error)),
+                                    format!(
+                                        "IVM composition unexpectedly rejected: {sql}\n{error}"
+                                    ),
+                                );
+                                self.record_failure(
+                                    stats,
+                                    executed_sql,
+                                    &schema,
+                                    &GeneratedStatement::replayed(&sql),
+                                    &failure,
+                                    false,
+                                );
+                                return Err(EnginesDiverged.into());
                             }
                         }
                         None => {}
@@ -973,15 +1169,18 @@ impl Fuzzer {
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "Unknown panic".to_string());
                     let context = self.panic_context.lock().take().unwrap_or_default();
-                    executed_sql.push(format!("-- PANIC: {}", stmt.sql));
-                    stats.oracle_failures += 1;
                     tracing::error!("Panic at statement {i}: {msg}");
-                    tracing::error!("Panicking SQL: {}", stmt.sql);
                     tracing::error!("Backtrace:\n{context}");
-                    return Err(anyhow::anyhow!(
-                        "Panic during statement {i}: {msg}\n  SQL: {}\n{context}",
-                        stmt.sql
-                    ));
+                    let failure = Failure::new(
+                        Divergence::Panic(error_class(&msg)),
+                        format!(
+                            "Panic during statement {i}: {msg}\n  SQL: {}\n{context}",
+                            stmt.sql
+                        ),
+                    );
+                    self.record_failure(stats, executed_sql, &schema, &stmt, &failure, true);
+                    // A panic can leave Turso in any state.
+                    return Err(EnginesDiverged.into());
                 }
             };
 
@@ -1018,16 +1217,19 @@ impl Fuzzer {
                     executed_sql.push(stmt.sql.clone());
                     tracing::warn!("Oracle warning at statement {i}: {reason}");
                 }
-                OracleResult::Fail(reason) => {
-                    stats.oracle_failures += 1;
-                    executed_sql.push(format!("-- FAILED: {}", stmt.sql));
-                    tracing::error!("Oracle failure at statement {i}: {reason}");
-                    if !self.config.verbose {
-                        tracing::error!("Failing SQL: {}", stmt.sql);
+                OracleResult::Fail(failure) => {
+                    let shrinkable = failure.divergence != Divergence::MaterializedView;
+                    self.record_failure(stats, executed_sql, &schema, &stmt, &failure, shrinkable);
+                    // A query changed nothing, and neither did a statement
+                    // that one engine refused to prepare, so the databases
+                    // are still good for the next statement. The comparison
+                    // of the tables makes sure of it.
+                    if (stmt.is_read_only() || failure.divergence.is_refusal())
+                        && self.states_agree(&schema)
+                    {
+                        continue;
                     }
-                    let state_dump = self.dump_failure_state(&schema, &stmt.sql);
-                    self.shrink_and_write(&state_dump, executed_sql, &stmt.sql);
-                    return Err(anyhow::anyhow!("Oracle failure: {reason}"));
+                    return Err(EnginesDiverged.into());
                 }
             }
 
@@ -1035,266 +1237,82 @@ impl Fuzzer {
                 fk_coverage.record(&schema, stmt.written_table.as_deref());
             }
 
-            if self.config.foreign_keys {
-                if let Some(diff) = foreign_key_violations_differ(
-                    &self.turso_conn,
-                    &self.sqlite_conn,
-                    self.hidden_rowids(),
-                ) {
-                    let reason = format!(
-                        "PRAGMA foreign_key_check differs after statement {i}:\n  SQL: {}\n{diff}",
-                        stmt.sql
-                    );
-                    return Err(self.fail_after_statement(
-                        stats,
-                        executed_sql,
-                        &schema,
-                        &stmt.sql,
-                        reason,
-                    ));
-                }
-            }
-
             let rollback_ended_transaction = transaction_ended(&self.turso_conn, in_transaction);
             unchecked_write |= stmt.is_ddl || stmt.mutates_data || rollback_ended_transaction;
-            if unchecked_write && self.turso_conn.get_auto_commit() {
-                unchecked_write = false;
-                self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
-            }
-            if stmt.is_ddl || rollback_ended_transaction {
-                schema = match self.introspect_and_verify_schemas() {
-                    Ok(schema) => schema,
-                    Err(e) => {
-                        let reason = format!(
-                            "Schema mismatch after DDL statement {i} ({}): {e:#}",
-                            stmt.sql
+            // The integrity check of a write waits for the end of its
+            // transaction.
+            let integrity = unchecked_write && self.turso_conn.get_auto_commit();
+            let state = StateChecks {
+                foreign_keys: self.config.foreign_keys.then(|| self.hidden_rowids()),
+                integrity: integrity && self.checks_integrity(),
+                schemas: (stmt.is_ddl || rollback_ended_transaction).then(|| self.schema_keys()),
+            };
+            match check_state(&self.turso_conn, &self.sqlite_conn, state) {
+                Ok(checked_schema) => {
+                    unchecked_write &= !integrity;
+                    if let Some(checked_schema) = checked_schema {
+                        schema = checked_schema;
+                        tracing::debug!(
+                            "Schema updated after DDL: {} tables, {} indexes",
+                            schema.tables.len(),
+                            schema.indexes.len()
                         );
-                        return Err(self.fail_after_statement(
-                            stats,
-                            executed_sql,
-                            &schema,
-                            &stmt.sql,
-                            reason,
-                        ));
                     }
-                };
-                tracing::debug!(
-                    "Schema updated after DDL: {} tables, {} indexes",
-                    schema.tables.len(),
-                    schema.indexes.len()
-                );
+                }
+                Err(mut failure) => {
+                    failure.reason = format!(
+                        "The state of the engines differs after statement {i}:\n  SQL: {}\n{}",
+                        stmt.sql, failure.reason
+                    );
+                    self.record_failure(stats, executed_sql, &schema, &stmt, &failure, true);
+                    return Err(EnginesDiverged.into());
+                }
             }
         }
 
-        self.run_integrity_check(stats, executed_sql, "the last statement")?;
+        if let Some(failure) = self.integrity_failure("the last statement") {
+            // The statement that broke a database is one of the history, so
+            // the last of them stands for the failure.
+            let last = executed_sql
+                .iter()
+                .rposition(|sql| !sql.trim_start().starts_with("--"))
+                .map(|at| executed_sql.remove(at))
+                .unwrap_or_else(|| "SELECT 1".to_string());
+            let stmt = GeneratedStatement::replayed(&last);
+            self.record_failure(stats, executed_sql, &schema, &stmt, &failure, true);
+            return Err(EnginesDiverged.into());
+        }
 
         *coverage_out = generator.take_coverage();
 
         Ok(())
     }
 
-    /// Run `PRAGMA integrity_check` on both databases and fail if either
-    /// reports corruption. `after` names the statement the check follows, for
-    /// the failure message.
-    fn run_integrity_check(
-        &self,
-        stats: &mut SimStats,
-        executed_sql: &mut Vec<String>,
-        after: &str,
-    ) -> Result<()> {
-        if !self.config.integrity_check || self.config.mvcc {
-            return Ok(());
+    /// Run `PRAGMA integrity_check` on both databases. Returns the failure
+    /// when either reports corruption. `after` names the statement the check
+    /// follows, for the failure message.
+    fn integrity_failure(&self, after: &str) -> Option<Failure> {
+        if !self.checks_integrity() {
+            return None;
         }
         tracing::debug!("Running integrity check after {after}");
+        integrity_check_failure(&self.turso_conn, &self.sqlite_conn).map(|reason| {
+            Failure::new(
+                Divergence::Integrity,
+                format!("integrity check after {after}: {reason}"),
+            )
+        })
+    }
 
-        let sql = "PRAGMA integrity_check";
-
-        let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, sql);
-        let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, sql);
-
-        let check_ok = |result: &QueryResult, db_name: &str| -> Result<()> {
-            match result {
-                QueryResult::Rows(rows) if rows.len() == 1 && rows.rows()[0].0.len() == 1 => {
-                    if let QueryValue::Text(ref text) = rows.rows()[0].0[0] {
-                        if text == "ok" {
-                            return Ok(());
-                        }
-                    }
-                    bail!("{db_name} integrity check failed: {:?}", rows);
-                }
-                QueryResult::Rows(rows) => {
-                    // Multiple rows means multiple integrity errors
-                    bail!("{db_name} integrity check failed: {:?}", rows);
-                }
-                QueryResult::Error(e) => {
-                    bail!("{db_name} integrity check errored: {e}");
-                }
-                QueryResult::Ok => {
-                    bail!("{db_name} integrity check returned no results");
-                }
-            }
-        };
-
-        for (result, db_name) in [(&turso_result, "Turso"), (&sqlite_result, "SQLite")] {
-            if let Err(e) = check_ok(result, db_name) {
-                let e = e.context(format!("integrity check after {after}"));
-                stats.oracle_failures += 1;
-                executed_sql.push(format!("-- FAILED: {sql} after {after} ({e:#})"));
-                executed_sql.push(sql.to_string());
-                tracing::error!("{e:#}");
-                return Err(e);
-            }
-        }
-        Ok(())
+    /// Whether the run checks the integrity of the databases. Turso has no
+    /// integrity check in MVCC mode.
+    fn checks_integrity(&self) -> bool {
+        self.config.integrity_check && !self.config.mvcc
     }
 
     /// Introspect schemas from both databases and verify they match.
     fn introspect_and_verify_schemas(&self) -> Result<sql_gen::Schema> {
-        let (turso_schema, sqlite_schema) = (
-            SchemaIntrospector::from_turso_with_attached(&self.turso_conn, self.schema_keys())
-                .context("Failed to introspect Turso schema (with attached)")?,
-            SchemaIntrospector::from_sqlite_with_attached(&self.sqlite_conn, self.schema_keys())
-                .context("Failed to introspect SQLite schema (with attached)")?,
-        );
-
-        // Verify table names match (using qualified names to distinguish databases)
-        let turso_tables: std::collections::HashSet<_> = turso_schema
-            .tables
-            .iter()
-            .map(|t| t.qualified_name())
-            .collect();
-        let sqlite_tables: std::collections::HashSet<_> = sqlite_schema
-            .tables
-            .iter()
-            .map(|t| t.qualified_name())
-            .collect();
-
-        if turso_tables != sqlite_tables {
-            bail!(
-                "Table mismatch: Turso has {:?}, SQLite has {:?}",
-                turso_tables,
-                sqlite_tables
-            );
-        }
-
-        let turso_indexes: std::collections::HashSet<_> = turso_schema
-            .indexes
-            .iter()
-            .map(|i| i.qualified_name())
-            .collect();
-        let sqlite_indexes: std::collections::HashSet<_> = sqlite_schema
-            .indexes
-            .iter()
-            .map(|i| i.qualified_name())
-            .collect();
-
-        if turso_indexes != sqlite_indexes {
-            bail!(
-                "Index mismatch: Turso has {:?}, SQLite has {:?}",
-                turso_indexes,
-                sqlite_indexes
-            );
-        }
-
-        let turso_triggers: std::collections::HashSet<_> = turso_schema
-            .triggers
-            .iter()
-            .map(|trigger| {
-                (
-                    trigger.qualified_name(),
-                    trigger.table_name.as_str().to_string(),
-                )
-            })
-            .collect();
-        let sqlite_triggers: std::collections::HashSet<_> = sqlite_schema
-            .triggers
-            .iter()
-            .map(|trigger| {
-                (
-                    trigger.qualified_name(),
-                    trigger.table_name.as_str().to_string(),
-                )
-            })
-            .collect();
-
-        if turso_triggers != sqlite_triggers {
-            bail!(
-                "Trigger mismatch: Turso has {:?}, SQLite has {:?}",
-                turso_triggers,
-                sqlite_triggers
-            );
-        }
-
-        // Verify each table's columns and strict flags match
-        for turso_table in turso_schema.tables.iter() {
-            let sqlite_table = sqlite_schema
-                .tables
-                .iter()
-                .find(|t| t.name == turso_table.name && t.database == turso_table.database)
-                .expect("Table should exist in SQLite schema");
-
-            if turso_table.strict != sqlite_table.strict {
-                bail!(
-                    "STRICT mismatch in table '{}': Turso strict={}, SQLite strict={}",
-                    turso_table.name,
-                    turso_table.strict,
-                    sqlite_table.strict
-                );
-            }
-
-            let turso_cols: Vec<_> = turso_table.columns.iter().map(|c| &c.name).collect();
-            let sqlite_cols: Vec<_> = sqlite_table.columns.iter().map(|c| &c.name).collect();
-
-            if turso_cols != sqlite_cols {
-                bail!(
-                    "Column mismatch in table '{}': Turso has {:?}, SQLite has {:?}",
-                    turso_table.qualified_name(),
-                    turso_cols,
-                    sqlite_cols
-                );
-            }
-        }
-
-        for turso_index in turso_schema.indexes.iter() {
-            let sqlite_index = sqlite_schema
-                .indexes
-                .iter()
-                .find(|i| i.name == turso_index.name && i.database == turso_index.database)
-                .expect("Index should exist in SQLite schema");
-
-            if turso_index.table_name != sqlite_index.table_name {
-                bail!(
-                    "Index target mismatch for '{}': Turso targets '{}', SQLite targets '{}'",
-                    turso_index.qualified_name(),
-                    turso_index.table_name,
-                    sqlite_index.table_name
-                );
-            }
-
-            if turso_index.unique != sqlite_index.unique {
-                bail!(
-                    "UNIQUE mismatch for index '{}': Turso unique={}, SQLite unique={}",
-                    turso_index.qualified_name(),
-                    turso_index.unique,
-                    sqlite_index.unique
-                );
-            }
-
-            if turso_index.columns != sqlite_index.columns {
-                bail!(
-                    "Index column mismatch for '{}': Turso has {:?}, SQLite has {:?}",
-                    turso_index.qualified_name(),
-                    turso_index.columns,
-                    sqlite_index.columns
-                );
-            }
-        }
-
-        if let Some(mismatch) = foreign_key_mismatch(&turso_schema, &sqlite_schema) {
-            bail!("{mismatch}");
-        }
-
-        Ok(turso_schema)
+        verify_schemas(&self.turso_conn, &self.sqlite_conn, self.schema_keys())
     }
 }
 
@@ -1368,7 +1386,7 @@ mod tests {
             coverage: false,
             tree_mode: TreeMode::default(),
             mvcc: false,
-            window_function_probability: 0.0,
+            window_function_probability: None,
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
@@ -1377,6 +1395,7 @@ mod tests {
             foreign_keys: false,
             require_fk_shapes: false,
             avoided_gaps: AvoidedGaps::all(),
+            ..SimConfig::default()
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());
@@ -1404,7 +1423,7 @@ mod tests {
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
         let dump = build_state_dump(&sql_gen::Schema::default(), "SELECT 1", &query, false);
 
-        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        let pair = crate::engine_pair::EnginePair::build_strict(&dump).unwrap();
         for sql in ["DROP INDEX temp.idx_unique", "DROP INDEX temp.idx_plain"] {
             let (turso, sqlite) = pair.run_both(sql);
             assert!(
@@ -1431,7 +1450,7 @@ mod tests {
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
         let dump = build_state_dump(&schema, "SELECT 1", &query, true);
 
-        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        let pair = crate::engine_pair::EnginePair::build_strict(&dump).unwrap();
         let (turso, sqlite) = pair.run_both("DELETE FROM p");
         assert!(
             turso.is_error() && sqlite.is_error(),
@@ -1450,7 +1469,7 @@ mod tests {
         // Without the mode line the engines would differ here: the bundled
         // SQLite enforces foreign keys by default, and Turso does not.
         let history = replay_history(&executed);
-        let pair = crate::shrink::EnginePair::build_from_history(&history).unwrap();
+        let pair = crate::engine_pair::EnginePair::build_from_history(&history).unwrap();
         let (turso, sqlite) = pair.run_both("INSERT INTO c VALUES (1)");
         assert!(
             turso.is_error() && sqlite.is_error(),

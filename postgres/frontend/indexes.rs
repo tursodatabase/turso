@@ -14,21 +14,27 @@
 //! number of a column never changes, see [`crate::attributes`].
 //!
 //! `indexprs` and `indpred` are of the type `pg_node_tree` in PostgreSQL: a
-//! form that only the server reads, and that `pg_get_expr` prints. The
-//! engine keeps the expressions and the predicate of an index in the SQL of
-//! the index, and changes that SQL when a column gets a new name. So the
-//! stored form here only names the index: `{"indexprs":<oid>}` and
-//! `{"indpred":<oid>}`. `pg_get_expr` reads it and prints what the index
-//! has now (`crate::catalog::index_expression_text`).
+//! form that only the server reads, and that `pg_get_expr` prints. Here
+//! `indexprs` holds the typed tree of each key that is an expression, and
+//! `indpred` the typed tree of the predicate ([`NodeTree`]). A tree names
+//! each column by its number, so it does not change when a column gets a new
+//! name.
+//!
+//! The engine also keeps the expressions and the predicate of an index in
+//! the SQL of the index.
+// FIXME(pg-stored-text): the engine builds an index from its SQL. When it
+// builds the index from its row here, the SQL is not needed.
 
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
 use turso_core::schema::Schema;
 use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_pg_catalog::{CatalogTable, PgIndex};
 
 use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{emit_oid_reference, CatalogWriter};
+use crate::catalog_writer::CatalogWriter;
+use crate::node_tree::NodeTree;
 
 const INDEXRELID_COLUMN: usize = 0;
 const INDRELID_COLUMN: usize = 1;
@@ -63,8 +69,7 @@ pub(crate) struct NewIndex {
     pub(crate) unique: bool,
     pub(crate) primary: bool,
     pub(crate) columns: Vec<NewIndexColumn>,
-    /// Whether the index has a `WHERE` clause.
-    pub(crate) partial: bool,
+    pub(crate) expressions: Arc<IndexExpressions>,
 }
 
 /// A key column of a new index.
@@ -102,21 +107,19 @@ impl KeyType {
     }
 }
 
-/// The stored form of `indexprs` or `indpred`: the oid of the index that
-/// has the expressions or the predicate.
-#[derive(Serialize, Deserialize)]
-pub(crate) enum StoredExpression {
-    #[serde(rename = "indexprs")]
-    Expressions(i64),
-    #[serde(rename = "indpred")]
-    Predicate(i64),
-}
-
-impl StoredExpression {
-    /// None when `stored` is not this form.
-    pub(crate) fn parse(stored: &str) -> Option<StoredExpression> {
-        serde_json::from_str(stored).ok()
-    }
+/// The expressions of an index: `indexprs` and `indpred`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct IndexExpressions {
+    /// The expression of each key that is not a column, in the order of the
+    /// keys: `indexprs`.
+    // FIXME(pg-catalog): PostgreSQL keeps the COLLATE of a key only in
+    // `indcollation`. The engine reads the collation of an expression key
+    // from the expression, so the tree here keeps the COLLATE. When the
+    // engine builds the keys of an index from `pg_index`, store the key
+    // without it.
+    pub(crate) keys: Vec<NodeTree>,
+    /// The predicate of a partial index: `indpred`.
+    pub(crate) predicate: Option<NodeTree>,
 }
 
 /// What the load of the schema state reads of the key of an index.
@@ -126,6 +129,7 @@ pub(crate) struct IndexKey {
     pub(crate) primary: bool,
     /// The number of each key column, None for an expression: `indkey`.
     pub(crate) numbers: Vec<Option<AttrNumber>>,
+    pub(crate) expressions: Arc<IndexExpressions>,
 }
 
 /// The query that reads the index, the table and the key of each row of
@@ -136,7 +140,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .has_table(turso_core::NamespaceId::ROOT, PgIndex::NAME)
         .then(|| {
             format!(
-                "SELECT indexrelid, indrelid, indisprimary, indkey FROM {}",
+                "SELECT indexrelid, indrelid, indisprimary, indkey, indexprs, indpred FROM {}",
                 PgIndex::NAME
             )
         })
@@ -147,7 +151,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
 /// invalid row is corruption.
 pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgIndex::NAME));
-    let [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table)), Value::Numeric(Numeric::Integer(primary @ (0 | 1))), Value::Text(indkey)] =
+    let [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table)), Value::Numeric(Numeric::Integer(primary @ (0 | 1))), Value::Text(indkey), indexprs, indpred] =
         row
     else {
         return Err(corrupt());
@@ -155,21 +159,25 @@ pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)>
     if *index <= 0 || *table <= 0 {
         return Err(corrupt());
     }
-    // The text of an int2vector has its numbers with a space between them.
-    let numbers = indkey
-        .as_str()
-        .split_whitespace()
-        .map(|number| {
-            number
-                .parse()
-                .ok()
-                .and_then(AttrNumber::from_stored_or_zero)
-                .ok_or_else(corrupt)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let numbers = column_numbers_of_vector(indkey.as_str()).ok_or_else(corrupt)?;
+    let keys = match indexprs {
+        Value::Null => Vec::new(),
+        Value::Text(indexprs) => NodeTree::decode_list(indexprs.as_str()).ok_or_else(corrupt)?,
+        _ => return Err(corrupt()),
+    };
+    // `indkey` has 0 for each key that is an expression.
+    if keys.len() != numbers.iter().filter(|number| number.is_none()).count() {
+        return Err(corrupt());
+    }
+    let predicate = match indpred {
+        Value::Null => None,
+        Value::Text(indpred) => Some(NodeTree::decode(indpred.as_str()).ok_or_else(corrupt)?),
+        _ => return Err(corrupt()),
+    };
     let key = IndexKey {
         primary: *primary == 1,
         numbers,
+        expressions: Arc::new(IndexExpressions { keys, predicate }),
     };
     Ok((*index, *table, key))
 }
@@ -247,17 +255,24 @@ pub(crate) fn emit_new_index(
         vector_text(&opclasses),
         row.column(INDCLASS_COLUMN),
     );
-    let has_expressions = index.columns.iter().any(|column| column.position.is_none());
-    let expressions = [
-        (INDEXPRS_COLUMN, has_expressions, "indexprs"),
-        (INDPRED_COLUMN, index.partial, "indpred"),
+    let expressions = &index.expressions;
+    let stored = [
+        (
+            INDEXPRS_COLUMN,
+            (!expressions.keys.is_empty()).then(|| NodeTree::encode_list(&expressions.keys)),
+        ),
+        (
+            INDPRED_COLUMN,
+            expressions.predicate.as_ref().map(NodeTree::encode),
+        ),
     ];
-    for (column, present, key) in expressions {
-        if !present {
-            continue;
+    for (column, value) in stored {
+        if let Some(value) = value.transpose()? {
+            program.emit_insn(Insn::String8 {
+                value,
+                dest: row.column(column),
+            });
         }
-        // The text is the JSON of a `StoredExpression`.
-        emit_oid_reference(program, key, oid_reg, row.column(column));
     }
     writer.insert(program, &row);
     Ok(())
@@ -305,12 +320,22 @@ fn emit_vector(program: &mut ProgramBuilder, value: String, dest: usize) {
 
 /// An `int2vector` or `oidvector` as PostgreSQL prints it. Stored catalog rows
 /// keep vectors as text, like the built-in rows.
-fn vector_text(values: &[i64]) -> String {
+pub(crate) fn vector_text(values: &[i64]) -> String {
     values
         .iter()
         .map(|value| value.to_string())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Reads back an `int2vector` of column numbers that [`vector_text`] wrote,
+/// such as `indkey`, where 0 stands for an expression. None when `text` is
+/// not such a vector.
+pub(crate) fn column_numbers_of_vector(text: &str) -> Option<Vec<Option<AttrNumber>>> {
+    // The text of an int2vector has its numbers with a space between them.
+    text.split_whitespace()
+        .map(|number| AttrNumber::from_stored_or_zero(number.parse().ok()?))
+        .collect()
 }
 
 #[cfg(test)]
@@ -319,12 +344,22 @@ mod tests {
 
     #[test]
     fn an_invalid_row_is_corruption() {
+        // The expression of the one key that is not a column. It reads no
+        // column.
+        let expression = || {
+            let analyzed = turso_core::ast::Expr::Parenthesized(vec![]);
+            let columns = crate::attributes::ColumnNumbers::default();
+            NodeTree::of_analyzed(analyzed, &[], &columns).unwrap()
+        };
+        let indexprs = || Value::build_text(NodeTree::encode_list(&[expression()]).unwrap());
         let row = |index: i64, table: Value, primary: i64, indkey: Value| {
             vec![
                 Value::from_i64(index),
                 table,
                 Value::from_i64(primary),
                 indkey,
+                indexprs(),
+                Value::build_text(expression().encode().unwrap()),
             ]
         };
         let indkey = || Value::from_text("2 0");
@@ -332,9 +367,24 @@ mod tests {
         let key = IndexKey {
             primary: true,
             numbers: vec![AttrNumber::from_stored(2), None],
+            expressions: Arc::new(IndexExpressions {
+                keys: vec![expression()],
+                predicate: Some(expression()),
+            }),
         };
         assert_eq!(index_table_and_key(&valid).unwrap(), (16390, 16384, key));
+        // `indkey` has one expression, and `indexprs` has none.
+        let mut no_expression = valid.clone();
+        no_expression[4] = Value::Null;
+        // The form that only names the index is not a list of trees.
+        let mut named_expressions = valid.clone();
+        named_expressions[4] = Value::build_text(r#"{"indexprs":16390}"#);
+        let mut named_predicate = valid;
+        named_predicate[5] = Value::build_text(r#"{"indpred":16390}"#);
         for invalid in [
+            no_expression,
+            named_expressions,
+            named_predicate,
             row(0, Value::from_i64(16384), 0, indkey()),
             row(16390, Value::Null, 0, indkey()),
             row(16390, Value::from_i64(16384), 2, indkey()),

@@ -680,65 +680,8 @@ impl WriteSql for Stmt {
                 s.comma(roles, context)
             }
             Self::Grant(grant) => grant.write_sql(s, context),
-            // The frontend's text of the statement, `sql`, is in another
-            // syntax, so the function is written as the engine has it: the
-            // parameters by their numbers, and the body that reads them.
-            Self::CreateFunction {
-                or_replace,
-                name,
-                argument_count,
-                body,
-                types: _,
-                sql: _,
-            } => {
-                s.keyword("CREATE")?;
-                if *or_replace {
-                    s.keyword("OR")?;
-                    s.keyword("REPLACE")?;
-                }
-                s.text("FUNCTION")?;
-                name.write_sql(s, context)?;
-                s.punct("(")?;
-                for position in 1..=*argument_count {
-                    if position > 1 {
-                        s.punct(",")?;
-                    }
-                    s.text(&format!("?{position}"))?;
-                }
-                s.punct(")")?;
-                s.text("RETURN")?;
-                body.write_sql(s, context)
-            }
             // The text is in the frontend's syntax.
-            Self::DialectCatalog { sql } => s.text(sql),
-            Self::DropFunction {
-                if_exists,
-                functions,
-            } => {
-                s.keyword("DROP")?;
-                s.text("FUNCTION")?;
-                if *if_exists {
-                    s.keyword("IF")?;
-                    s.keyword("EXISTS")?;
-                }
-                for (i, function) in functions.iter().enumerate() {
-                    if i > 0 {
-                        s.punct(",")?;
-                    }
-                    function.name.write_sql(s, context)?;
-                    if let Some(types) = &function.argument_types {
-                        s.punct("(")?;
-                        for (j, type_name) in types.iter().enumerate() {
-                            if j > 0 {
-                                s.punct(",")?;
-                            }
-                            s.text(type_name)?;
-                        }
-                        s.punct(")")?;
-                    }
-                }
-                Ok(())
-            }
+            Self::DialectCatalog(statement) => s.text(statement.sql()),
             Self::CreateSequence {
                 if_not_exists,
                 seq_name,
@@ -1565,6 +1508,24 @@ impl WriteSql for AlterTableBody {
                 old.write_sql(s, context)?;
                 s.keyword("TO")?;
                 new.write_sql(s, context)
+            }
+            Self::ChangeColumn { column, change } => {
+                s.keyword("ALTER")?;
+                s.keyword("COLUMN")?;
+                column.write_sql(s, context)?;
+                let words: &[&str] = match change {
+                    ColumnChange::SetDefault(_) => &["SET", "DEFAULT"],
+                    ColumnChange::DropDefault => &["DROP", "DEFAULT"],
+                    ColumnChange::SetNotNull => &["SET", "NOT", "NULL"],
+                    ColumnChange::DropNotNull => &["DROP", "NOT", "NULL"],
+                };
+                for word in words {
+                    s.keyword(word)?;
+                }
+                match change {
+                    ColumnChange::SetDefault(expr) => expr.write_sql(s, context),
+                    _ => Ok(()),
+                }
             }
             Self::RenameColumn { old, new } => {
                 s.keyword("RENAME")?;
@@ -2691,6 +2652,12 @@ impl WriteSql for crate::Unresolved {
                 all,
                 left,
                 right,
+            }
+            | Unresolved::QuantifiedSubLink {
+                name,
+                all,
+                left,
+                subquery: right,
             } => {
                 left.write_sql(s, context)?;
                 operator(name, s)?;
@@ -2759,7 +2726,7 @@ impl WriteSql for crate::Unresolved {
                 comma(elements, s, context)?;
                 s.punct("]")
             }
-            Unresolved::WholeRow { table, .. } => s.text(&format!("{table}.*")),
+            Unresolved::WholeRow(row) => s.text(&format!("{}.*", row.table)),
             Unresolved::BitString(text) => {
                 let (prefix, digits) = text.split_at(text.len().min(1));
                 s.text(&format!("{}'{digits}'", prefix.to_uppercase()))
@@ -2793,6 +2760,13 @@ impl WriteSql for crate::Unresolved {
                 s.punct("(")?;
                 query.write_sql(s, context)?;
                 s.punct(")")
+            }
+            Unresolved::FieldSelect { base, field } => {
+                s.punct("(")?;
+                base.write_sql(s, context)?;
+                s.punct(")")?;
+                s.punct(".")?;
+                Name::exact(field.clone()).write_sql(s, context)
             }
             Unresolved::Subscript { base, indices } => {
                 base.write_sql(s, context)?;
@@ -2850,6 +2824,9 @@ impl WriteSql for crate::Typed {
                 levels_up,
                 ..
             } => format!("agg{}_up{levels_up}", function.0),
+            Typed::WindowFunc {
+                function, window, ..
+            } => format!("win{}_over{window}", function.0),
             Typed::Op { operator, .. } => format!("op{}", operator.0),
             Typed::DistinctFrom { operator, .. } => format!("distinct{}", operator.0),
             Typed::NullIf { operator, .. } => format!("nullif{}", operator.0),

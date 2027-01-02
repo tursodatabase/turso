@@ -83,7 +83,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a PL/pgSQL function that does not return trigger is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -175,12 +175,30 @@ expect error {
     only one AS item needed for language "sql"
 }
 
+# Only a function in C has a second AS item, the symbol of its code.
+test plpgsql-function-with-two-as-items {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'garbage', 'begin return new; end';
+}
+@sqlstate 42P13
+expect error {
+    only one AS item needed for language "plpgsql"
+}
+
 test function-body-with-syntax-error {
     CREATE FUNCTION one() RETURNS int AS $$ SELEC 1 $$ LANGUAGE sql;
 }
 @sqlstate 42601
 expect error {
     syntax error at or near "SELEC"
+}
+
+# The scanner of PostgreSQL refuses the string with its own SQLSTATE.
+test function-body-with-invalid-escape {
+    CREATE FUNCTION one() RETURNS text AS $$ SELECT E'\u12' $$ LANGUAGE sql;
+}
+@sqlstate 22025
+expect error {
+    invalid Unicode escape
 }
 
 @compat-gap "syntax:create-function"
@@ -368,7 +386,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the selection of a field of a composite value is not supported
+    the row type of the relation "emp" is not supported
 }
 
 test enum-parameter {
@@ -959,7 +977,6 @@ expect @tursopg error {
     DROP ROUTINE is not supported
 }
 
-@compat-gap "syntax:create-trigger"
 test create-trigger {
     CREATE TABLE t (a int);
     CREATE TRIGGER t_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION nosuch();
@@ -967,10 +984,6 @@ test create-trigger {
 @sqlstate 42883
 expect error {
     function nosuch\(\) does not exist
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE TRIGGER is not supported
 }
 
 # Added coverage for the type and body checks.
@@ -1046,7 +1059,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the selection of a field of a composite value is not supported
+    the row type of the relation "emp" is not supported
 }
 
 # Functions that tursopg defines and inlines where they are called.
@@ -1133,7 +1146,6 @@ expect {
     2|42
 }
 
-@compat-gap "syntax:window-function"
 test window-function-argument-for-a-parameter-that-the-body-reads-twice {
     CREATE FUNCTION double(x bigint) RETURNS bigint LANGUAGE sql AS 'SELECT x + x';
     CREATE TABLE t (v int);
@@ -1144,10 +1156,6 @@ expect {
     1|2
     2|4
     19|6
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 # A STABLE function, like now(), gives one value for a statement.
@@ -1372,6 +1380,34 @@ test function-whose-body-has-in-with-a-subquery {
     CREATE TABLE members (id int PRIMARY KEY);
     INSERT INTO members VALUES (1);
     CREATE FUNCTION is_member(x int) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x IN (SELECT id FROM members) $$;
+    SELECT is_member(1), is_member(2);
+}
+expect {
+    t|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-array-subquery {
+    CREATE FUNCTION one() RETURNS int[] LANGUAGE sql AS $$ SELECT ARRAY(SELECT 1) $$;
+    SELECT one();
+}
+expect {
+    {1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-array-subquery-in-any {
+    CREATE TABLE members (id int PRIMARY KEY);
+    INSERT INTO members VALUES (1);
+    CREATE FUNCTION is_member(x int) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x = ANY (ARRAY(SELECT id FROM members)) $$;
     SELECT is_member(1), is_member(2);
 }
 expect {
@@ -1748,6 +1784,22 @@ expect error {
     function name "lower" is not unique
 }
 
+test drop-function-that-pg-catalog-does-not-have-errors {
+    DROP FUNCTION pg_catalog.nothing();
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.nothing\(\) does not exist
+}
+
+test comment-on-function-that-information-schema-does-not-have-errors {
+    COMMENT ON FUNCTION information_schema.nothing() IS 'x';
+}
+@sqlstate 42883
+expect error {
+    function information_schema\.nothing\(\) does not exist
+}
+
 test drop-function-that-does-not-exist-as-another-role-errors {
     CREATE ROLE missing_function_dropper;
     SET ROLE missing_function_dropper;
@@ -1787,10 +1839,6 @@ test drop-schema-with-a-function-needs-cascade {
 @sqlstate 2BP01
 expect error {
     cannot drop schema app because other objects depend on it
-}
-@sqlstate 2BP01
-expect @tursopg error {
-    cannot drop schema "app" because other objects depend on it
 }
 
 test drop-schema-cascade-drops-its-functions {
@@ -2321,7 +2369,6 @@ expect {
     public.f(name)
 }
 
-@compat-gap "syntax:window-function"
 test the-types-choose-the-function-inside-an-aggregate-and-a-window-call {
     CREATE SCHEMA s;
     CREATE TABLE t (i integer, x text);
@@ -2344,10 +2391,6 @@ expect {
     1|2
     public.f 2
     public.f 1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 test the-types-choose-the-function-in-insert-update-and-delete {
@@ -4262,7 +4305,7 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {
-    relation "main\.routines" does not exist
+    relation "information_schema\.routines" does not exist
 }
 
 @compat-gap "syntax:catalog"
@@ -4277,7 +4320,7 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {
-    relation "main\.parameters" does not exist
+    relation "information_schema\.parameters" does not exist
 }
 
 # ALTER FUNCTION
@@ -4372,7 +4415,6 @@ expect {
     2|2
 }
 
-@compat-gap "syntax:window-function"
 test calls-in-a-window-function-a-with-query-and-limit {
     CREATE TABLE t (id int PRIMARY KEY, a int, v text);
     INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 2, 'z');
@@ -4390,10 +4432,6 @@ expect {
     3
     1
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 test calls-in-in-exists-and-aggregates {
@@ -4978,7 +5016,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function row_number\(\) is not supported
+    an aggregate, window or set-returning call in the body of an SQL function is not supported
 }
 
 @compat-gap "syntax:create-function"

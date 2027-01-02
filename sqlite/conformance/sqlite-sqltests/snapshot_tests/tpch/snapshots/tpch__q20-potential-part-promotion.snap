@@ -65,8 +65,8 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode               p1   p2   p3  p4                                          p5  comment
-   0  Init                  0  187    0                                               0  Start at 187
-   1  Once                164    0    0                                               0  goto 164
+   0  Init                  0  183    0                                               0  Start at 183
+   1  Once                160    0    0                                               0  goto 160
    2  OpenEphemeral         1    0    0                                               0  cursor=1 is_table=false
    3  OpenEphemeral         2    1    0                                               0  cursor=2 is_table=true
    4  Once                 15    0    0                                               0  goto 15
@@ -130,7 +130,7 @@ addr  opcode               p1   p2   p3  p4                                     
   62  SorterOpen            6    5    0  k(1,B)                                       0  cursor=6
   63  Integer               0   27    0                                               0  r[27]=0; clear group by abort flag
   64  Null                  0   28    0                                               0  r[28]=NULL; initialize group by comparison registers to NULL
-  65  Gosub                39  161    0                                               0  ; go to clear accumulator subroutine
+  65  Gosub                39  157    0                                               0  ; go to clear accumulator subroutine
   66  OpenRead              8   10    0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)        0  table=lineitem, root=10, iDb=0
   67  Integer               0   40    0                                               0  r[40]=0
   68  Once                 77    0    0                                               0  goto 77
@@ -143,119 +143,115 @@ addr  opcode               p1   p2   p3  p4                                     
   75  Next                  2   70    0                                               0
   76  HashBuildFinalize     4    0    0                                               0
   77  HashProbeInit         4    0    0                                               0
-  78  Rewind                8  104    0                                               0  Rewind table lineitem
+  78  Rewind                8  103    0                                               0  Rewind table lineitem
   79    ColumnRange         8    1   47  2                                            0  r[47..48]=lineitem.L_PARTKEY..L_SUPPKEY
   80    Affinity           47    2    0                                               0  r[47..49] = C, C
-  81    Filter              2  103   47                                               2  if !bloom_filter(r[47..49]) goto 103
+  81    Filter              2  102   47                                               2  if !bloom_filter(r[47..49]) goto 102
   82    RowId               8   53    0                                               0  r[53]=lineitem.rowid
   83    Integer             0   54    0                                               0  r[54]=0
-  84    HashProbe           4   47    2  r[55]=103 payload=r[49]..r[52]               0
+  84    HashProbe           4   47    2  r[55]=102 payload=r[49]..r[52]               0
   85    Column              8   10   57                                               0  r[57]=lineitem.L_SHIPDATE
-  86    Lt                 57   58  100  Binary                                       0  if r[57]<r[58] goto 100
-  87    Column              8   10   60                                               0  r[60]=lineitem.L_SHIPDATE
-  88    Ge                 60   61  100  Binary                                       0  if r[60]>=r[61] goto 100
-  89    HashMarkMatched     4    0    0                                               0
-  90    Gosub              62   92    0                                               0
-  91    Goto                0  100    0                                               0
-  92    Copy               52   34    0                                               0  r[34]=r[52]
-  93    Copy               50   35    0                                               0  r[35]=r[50]
-  94    Copy               51   36    0                                               0  r[36]=r[51]
-  95    Column              8    4   37                                               0  r[37]=lineitem.L_QUANTITY
-  96    RowId               8   38    0                                               0  r[38]=lineitem.rowid
-  97    MakeRecord         34    5   33                                               0  r[33]=mkrec(r[34..38])
-  98    SorterInsert        6   33    0  0                                            0  key=r[33]
-  99    Return             62    0    0                                               0
- 100    IfPos              54  116    0                                               0  r[54]>0 -> r[54]-=0, goto 116
- 101    HashNext            4   55  103   payload=r[49]..r[52]                        0
- 102    Goto                0   85    0                                               0
- 103  Next                  8   79    0                                               0
- 104  NullRow               8    0    0                                               0  Set cursor 8 to a (pseudo) NULL row
- 105  HashScanUnmatched     4   55  109                                               0  hash_table_id=4 payload=r[49]..r[52]
- 106  Gosub                62   92    0                                               0
- 107  HashNextUnmatched     4   55  109                                               0  hash_table_id=4 payload=r[49]..r[52]
- 108  Goto                  0  106    0                                               0
- 109  HashGraceInit         4    0  126                                               0  hash_table_id=4
- 110  Integer               1   54    0                                               0  r[54]=1
- 111  HashGraceLoadPart     4    0  125                                               0  hash_table_id=4
- 112  HashGraceNextProbe    4   47  118                                               0  hash_table_id=4 keys=r[47]..r[48] probe_rowid_dest=r[53]
- 113  HashProbe             4   47    2  r[55]=112 payload=r[49]..r[52]               0
- 114  SeekRowid             8   53  112                                               0  if (r[53]!=cursor 8 for table lineitem.rowid) goto 112
- 115  Goto                  0   85    0                                               0
- 116  HashNext              4   55  112   payload=r[49]..r[52]                        0
- 117  Goto                  0   85    0                                               0
- 118  NullRow               8    0    0                                               0  Set cursor 8 to a (pseudo) NULL row
- 119  HashScanUnmatched     4   55  123                                               0  hash_table_id=4 payload=r[49]..r[52]
- 120  Gosub                62   92    0                                               0
- 121  HashNextUnmatched     4   55  123                                               0  hash_table_id=4 payload=r[49]..r[52]
- 122  Goto                  0  120    0                                               0
- 123  HashGraceAdvPart      4    0  125                                               0  hash_table_id=4
- 124  Goto                  0  111    0                                               0
- 125  Integer               0   54    0                                               0  r[54]=0
- 126  OpenPseudo            7   33    5                                               0  5 columns in r[33]
- 127  SorterSort            6  147    0                                               0
- 128    SorterData          6   33    7                                               0  r[33]=data
- 129    Column              7    0   63                                               0  r[63]=pseudo.column 0
- 130    Compare            28   63    1  k(1, Binary)                                 0  r[28..28]==r[63..63]
- 131    Jump              132  136  132                                               0  ; start new group if comparison is not equal
- 132    Gosub              25  151    0                                               0  ; check if ended group had data, and output if so
- 133    Move               63   28    1                                               0  r[28..28]=r[63..63]
- 134    IfPos              27  164    0                                               0  r[27]>0 -> r[27]-=0, goto 164; check abort flag
- 135    Gosub              39  161    0                                               0  ; goto clear accumulator subroutine
- 136    ColumnRange         7    3   64  2                                            0  r[64..65]=pseudo.column 3..column 4
- 137    Copy               65   67    0                                               0  r[67]=r[65]
- 138    Integer             1   66    0                                               0  r[66]=1
- 139    NotNull            67  141    0                                               0  r[67]!=NULL -> goto 141
- 140    Integer             0   66    0                                               0  r[66]=0
- 141    IfNot              66  143    1                                               0  if !r[66] goto 143
- 142    AggStep             0   64   32  sum                                          0  accum=r[32] step(r[64])
- 143    If                 26  145    0                                               0  if r[26] goto 145; don't emit group columns if continuing existing group
- 144    ColumnRange         7    1   29  2                                            0  r[29..30]=pseudo.column 1..column 2
- 145    Integer             1   26    0                                               0  r[26]=1; indicate data in accumulator
- 146  SorterNext            6  128    0                                               0
- 147  Gosub                25  151    0                                               0  ; emit row for final group
- 148  Goto                  0  164    0                                               0  ; group by finished
- 149  Integer               1   27    0                                               0  r[27]=1
- 150  Return               25    0    0                                               0
- 151  IfPos                26  153    0                                               0  r[26]>0 -> r[26]-=0, goto 153; output group by row subroutine start
- 152  Return               25    0    0                                               0
- 153  AggFinal              0   32    0  sum                                          0  accum=r[32]
- 154  Real                  0   70    0  0.5                                          0  r[70]=0.5
- 155  Multiply             70   32   69                                               0  r[69]=r[70]*r[32]
- 156  Le                   30   69  152  Binary                                       0  if r[30]<=r[69] goto 152
- 157  Copy                 29   24    0                                               0  r[24]=r[29]
- 158  MakeRecord           24    1   71                                               0  r[71]=mkrec(r[24..24]); for ephemeral_index_where_sub_t3
- 159  IdxInsert             1   71    0                                               8  key=r[71]
- 160  Return               25    0    0                                               0
- 161  Null                  0   29   32                                               0  r[29..32]=NULL; clear accumulator subroutine start
- 162  Integer               0   26    0                                               0  r[26]=0
- 163  Return               39    0    0                                               0
- 164  SorterOpen           10    1    0  k(1,B)                                       0  cursor=10
- 165  OpenRead             11    5    0  k(7,B,B,B,B,B,B,B)                           0  table=supplier, root=5, iDb=0
- 166  OpenRead             12    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
- 167  NullRow               1    0    0                                               0  Set cursor 1 to a (pseudo) NULL row
- 168  Rewind                1  180    0                                               0  Rewind  ephemeral(ephemeral_index_where_sub_t3)
- 169    Column              1    0   75                                               0  r[75]=ephemeral(ephemeral_index_where_sub_t3).PS_SUPPKEY
- 170    IsNull             75  179    0                                               0  if (r[75]==NULL) goto 179
- 171    SeekRowid          11   75  179                                               0  if (r[75]!=cursor 11 for table supplier.rowid) goto 179
- 172    Column             11    3   76                                               0  r[76]=supplier.S_NATIONKEY
- 173    SeekRowid          12   76  179                                               0  if (r[76]!=cursor 12 for table nation.rowid) goto 179
- 174    Column             12    1   78                                               0  r[78]=nation.N_NAME
- 175    Ne                 78   79  179  Binary                                       0  if r[78]!=r[79] goto 179
- 176    ColumnRange        11    1   80  2                                            0  r[80..81]=supplier.S_NAME..S_ADDRESS
- 177    MakeRecord         80    2   74                                               0  r[74]=mkrec(r[80..81])
- 178    SorterInsert       10   74    0  0                                            0  key=r[74]
- 179  Next                  1  169    0                                               0
- 180  OpenPseudo           13   74    2                                               0  2 columns in r[74]
- 181  SorterSort           10  186    0                                               0
- 182    SorterData         10   74   13                                               0  r[74]=data
- 183    ColumnRange        13    0   72  2                                            0  r[72..73]=pseudo.column 0..column 1
- 184    ResultRow          72    2    0                                               0  output=r[72..73]
- 185  SorterNext           10  182    0                                               0
- 186  Halt                  0    0    0                                               0
- 187  Transaction           0    1    8                                               0  iDb=0 tx_mode=Read
- 188  String8               0    4    0  frosted%                                     0  r[4]='frosted%'
- 189  String8               0   21    0  frosted%                                     0  r[21]='frosted%'
- 190  String8               0   58    0  1994-01-01                                   0  r[58]='1994-01-01'
- 191  String8               0   61    0  1995-01-01                                   0  r[61]='1995-01-01'
- 192  String8               0   79    0  IRAN                                         0  r[79]='IRAN'
- 193  Goto                  0    1    0                                               0
+  86    Lt                 57   58   99  Binary                                       0  if r[57]<r[58] goto 99
+  87    Ge                 57   60   99  Binary                                       0  if r[57]>=r[60] goto 99
+  88    HashMarkMatched     4    0    0                                               0
+  89    Gosub              61   91    0                                               0
+  90    Goto                0   99    0                                               0
+  91    Copy               52   34    0                                               0  r[34]=r[52]
+  92    Copy               50   35    0                                               0  r[35]=r[50]
+  93    Copy               51   36    0                                               0  r[36]=r[51]
+  94    Column              8    4   37                                               0  r[37]=lineitem.L_QUANTITY
+  95    RowId               8   38    0                                               0  r[38]=lineitem.rowid
+  96    MakeRecord         34    5   33                                               0  r[33]=mkrec(r[34..38])
+  97    SorterInsert        6   33    0  0                                            0  key=r[33]
+  98    Return             61    0    0                                               0
+  99    IfPos              54  115    0                                               0  r[54]>0 -> r[54]-=0, goto 115
+ 100    HashNext            4   55  102   payload=r[49]..r[52]                        0
+ 101    Goto                0   85    0                                               0
+ 102  Next                  8   79    0                                               0
+ 103  NullRow               8    0    0                                               0  Set cursor 8 to a (pseudo) NULL row
+ 104  HashScanUnmatched     4   55  108                                               0  hash_table_id=4 payload=r[49]..r[52]
+ 105  Gosub                61   91    0                                               0
+ 106  HashNextUnmatched     4   55  108                                               0  hash_table_id=4 payload=r[49]..r[52]
+ 107  Goto                  0  105    0                                               0
+ 108  HashGraceInit         4    0  125                                               0  hash_table_id=4
+ 109  Integer               1   54    0                                               0  r[54]=1
+ 110  HashGraceLoadPart     4    0  124                                               0  hash_table_id=4
+ 111  HashGraceNextProbe    4   47  117                                               0  hash_table_id=4 keys=r[47]..r[48] probe_rowid_dest=r[53]
+ 112  HashProbe             4   47    2  r[55]=111 payload=r[49]..r[52]               0
+ 113  SeekRowid             8   53  111                                               0  if (r[53]!=cursor 8 for table lineitem.rowid) goto 111
+ 114  Goto                  0   85    0                                               0
+ 115  HashNext              4   55  111   payload=r[49]..r[52]                        0
+ 116  Goto                  0   85    0                                               0
+ 117  NullRow               8    0    0                                               0  Set cursor 8 to a (pseudo) NULL row
+ 118  HashScanUnmatched     4   55  122                                               0  hash_table_id=4 payload=r[49]..r[52]
+ 119  Gosub                61   91    0                                               0
+ 120  HashNextUnmatched     4   55  122                                               0  hash_table_id=4 payload=r[49]..r[52]
+ 121  Goto                  0  119    0                                               0
+ 122  HashGraceAdvPart      4    0  124                                               0  hash_table_id=4
+ 123  Goto                  0  110    0                                               0
+ 124  Integer               0   54    0                                               0  r[54]=0
+ 125  OpenPseudo            7   33    5                                               0  5 columns in r[33]
+ 126  SorterSort            6  143    0                                               0
+ 127    SorterData          6   33    7                                               0  r[33]=data
+ 128    Column              7    0   62                                               0  r[62]=pseudo.column 0
+ 129    Compare            28   62    1  k(1, Binary)                                 0  r[28..28]==r[62..62]
+ 130    Jump              131  135  131                                               0  ; start new group if comparison is not equal
+ 131    Gosub              25  147    0                                               0  ; check if ended group had data, and output if so
+ 132    Move               62   28    1                                               0  r[28..28]=r[62..62]
+ 133    IfPos              27  160    0                                               0  r[27]>0 -> r[27]-=0, goto 160; check abort flag
+ 134    Gosub              39  157    0                                               0  ; goto clear accumulator subroutine
+ 135    ColumnRange         7    3   63  2                                            0  r[63..64]=pseudo.column 3..column 4
+ 136    Copy               64   65    0                                               0  r[65]=r[64]
+ 137    IsNull             65  139    0                                               0  if (r[65]==NULL) goto 139
+ 138    AggStep             0   63   32  sum                                          0  accum=r[32] step(r[63])
+ 139    If                 26  141    0                                               0  if r[26] goto 141; don't emit group columns if continuing existing group
+ 140    ColumnRange         7    1   29  2                                            0  r[29..30]=pseudo.column 1..column 2
+ 141    Integer             1   26    0                                               0  r[26]=1; indicate data in accumulator
+ 142  SorterNext            6  127    0                                               0
+ 143  Gosub                25  147    0                                               0  ; emit row for final group
+ 144  Goto                  0  160    0                                               0  ; group by finished
+ 145  Integer               1   27    0                                               0  r[27]=1
+ 146  Return               25    0    0                                               0
+ 147  IfPos                26  149    0                                               0  r[26]>0 -> r[26]-=0, goto 149; output group by row subroutine start
+ 148  Return               25    0    0                                               0
+ 149  AggFinal              0   32    0  sum                                          0  accum=r[32]
+ 150  Real                  0   68    0  0.5                                          0  r[68]=0.5
+ 151  Multiply             68   32   67                                               0  r[67]=r[68]*r[32]
+ 152  Le                   30   67  148  Binary                                       0  if r[30]<=r[67] goto 148
+ 153  Copy                 29   24    0                                               0  r[24]=r[29]
+ 154  MakeRecord           24    1   69                                               0  r[69]=mkrec(r[24..24]); for ephemeral_index_where_sub_t3
+ 155  IdxInsert             1   69    0                                               8  key=r[69]
+ 156  Return               25    0    0                                               0
+ 157  Null                  0   29   32                                               0  r[29..32]=NULL; clear accumulator subroutine start
+ 158  Integer               0   26    0                                               0  r[26]=0
+ 159  Return               39    0    0                                               0
+ 160  SorterOpen           10    1    0  k(1,B)                                       0  cursor=10
+ 161  OpenRead             11    5    0  k(7,B,B,B,B,B,B,B)                           0  table=supplier, root=5, iDb=0
+ 162  OpenRead             12    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
+ 163  NullRow               1    0    0                                               0  Set cursor 1 to a (pseudo) NULL row
+ 164  Rewind                1  176    0                                               0  Rewind  ephemeral(ephemeral_index_where_sub_t3)
+ 165    Column              1    0   73                                               0  r[73]=ephemeral(ephemeral_index_where_sub_t3).PS_SUPPKEY
+ 166    IsNull             73  175    0                                               0  if (r[73]==NULL) goto 175
+ 167    SeekRowid          11   73  175                                               0  if (r[73]!=cursor 11 for table supplier.rowid) goto 175
+ 168    Column             11    3   74                                               0  r[74]=supplier.S_NATIONKEY
+ 169    SeekRowid          12   74  175                                               0  if (r[74]!=cursor 12 for table nation.rowid) goto 175
+ 170    Column             12    1   76                                               0  r[76]=nation.N_NAME
+ 171    Ne                 76   77  175  Binary                                       0  if r[76]!=r[77] goto 175
+ 172    ColumnRange        11    1   78  2                                            0  r[78..79]=supplier.S_NAME..S_ADDRESS
+ 173    MakeRecord         78    2   72                                               0  r[72]=mkrec(r[78..79])
+ 174    SorterInsert       10   72    0  0                                            0  key=r[72]
+ 175  Next                  1  165    0                                               0
+ 176  OpenPseudo           13   72    2                                               0  2 columns in r[72]
+ 177  SorterSort           10  182    0                                               0
+ 178    SorterData         10   72   13                                               0  r[72]=data
+ 179    ColumnRange        13    0   70  2                                            0  r[70..71]=pseudo.column 0..column 1
+ 180    ResultRow          70    2    0                                               0  output=r[70..71]
+ 181  SorterNext           10  178    0                                               0
+ 182  Halt                  0    0    0                                               0
+ 183  Transaction           0    1    8                                               0  iDb=0 tx_mode=Read
+ 184  String8               0    4    0  frosted%                                     0  r[4]='frosted%'
+ 185  String8               0   21    0  frosted%                                     0  r[21]='frosted%'
+ 186  String8               0   58    0  1994-01-01                                   0  r[58]='1994-01-01'
+ 187  String8               0   60    0  1995-01-01                                   0  r[60]='1995-01-01'
+ 188  String8               0   77    0  IRAN                                         0  r[77]='IRAN'
+ 189  Goto                  0    1    0                                               0

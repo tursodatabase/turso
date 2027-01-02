@@ -68,13 +68,15 @@ pub struct ValueType {
     pub collation: CollationId,
 }
 
-/// How `left IN (subquery)` compares its left side with one column of the subquery.
+/// How `left IN (subquery)` or `left op ANY (subquery)`, or ALL, compares its left side with one
+/// column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InSubqueryColumnTest {
-    /// The `=` operator.
+    /// The operator `op`. It is `=` for IN.
     pub operator: OperatorId,
-    /// The function of `operator`.
+    /// The function of `operator`. With [crate::SubqueryColumnTests::Order], the btree comparison
+    /// function of the pair.
     pub function: FunctionId,
     pub input_collation: CollationId,
     /// The subquery's column, read as a [Typed::CaseTest], with any conversion around it.
@@ -184,10 +186,11 @@ pub enum CallTarget {
 pub enum CallKind {
     /// One value per call, such as `lower(x)`.
     Scalar,
-    /// One value per group, such as `sum(x)`.
+    /// A normal aggregate: one value per group, such as `sum(x)`. Not used for calls with OVER.
     Aggregate,
-    /// One value per row of a window, such as `row_number() OVER ()`.
-    Window,
+    /// A call with OVER: one value per row, such as `row_number() OVER ()`. `aggregate` is true
+    /// for `sum(x) OVER ()`.
+    Window { aggregate: bool },
     /// A set of rows, such as `generate_series(1, 3)`.
     SetReturning,
 }
@@ -230,6 +233,9 @@ pub enum AssignKind {
     Default,
     /// The expression of a generated column.
     Generated,
+    /// A value that the body of a trigger assigns to a column of the NEW row, such as the
+    /// value of `NEW.b := 1` in PL/pgSQL.
+    NewRow,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.
@@ -265,13 +271,21 @@ pub struct FunctionProperties {
     /// Returns NULL when an argument is NULL. The engine then skips the call.
     pub strict: bool,
     pub volatility: FunctionVolatility,
-    /// Never fails for any argument (pg_proc.proleakproof), so the planner can run it early.
-    pub leakproof: bool,
     /// The declared result type. The call node can have another type.
     /// Example: the cast `x::varchar(5)` has the type varchar(5), but its function returns varchar.
     pub result: DialectType,
     /// Set for a sequence function that the engine runs itself.
     pub sequence: Option<SequenceFunction>,
+}
+
+/// What the planner needs to know about a typed node, apart from its sub-expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeProperties {
+    /// The volatility of the functions that the node runs.
+    pub volatility: FunctionVolatility,
+    /// The node can fail for some values. Example: `a / b` fails when `b` is 0. The planner must
+    /// not run it for a row that the original plan does not run it for.
+    pub can_fail: bool,
 }
 
 /// A sequence function that the engine runs itself, because sequence state is in engine storage.
@@ -284,8 +298,9 @@ pub enum SequenceFunction {
     SetVal,
 }
 
-/// How long a call with the same arguments gives the same value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long a call with the same arguments gives the same value. An expression is as volatile as
+/// its most volatile call, which is the greatest value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FunctionVolatility {
     /// Always. Example: `lower('A')`.
     Immutable,
@@ -356,12 +371,22 @@ pub enum Unresolved {
         left: Option<Expr>,
         right: Expr,
     },
-    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array or a subquery.
+    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array.
+    /// It can be an array that a subquery returns: `1 = ANY ((SELECT nums FROM t)::int[])`.
     Quantified {
         name: OperatorName,
         all: bool,
         left: Expr,
         right: Expr,
+    },
+    /// `left name ANY (SELECT ..)` or `left name ALL (SELECT ..)`.
+    /// It compares `left` with each row of `subquery`. In the condition of a policy, the value of
+    /// `(SELECT value)` replaces the subquery before the typer runs.
+    QuantifiedSubLink {
+        name: OperatorName,
+        all: bool,
+        left: Expr,
+        subquery: Expr,
     },
     /// `arg IS [NOT] TRUE | FALSE | UNKNOWN`.
     BooleanTest { arg: Expr, test: BooleanTest },
@@ -383,18 +408,10 @@ pub enum Unresolved {
     Row(Vec<Expr>),
     /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
     Array(Vec<Expr>),
-    /// The row of table `table` of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
+    /// The row of a table of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
     /// No parser writes it. Name binding writes it when the dialect accepts the name
     /// (`DialectChecks::check_whole_row_reference`).
-    /// - `stored`: the table that `table` reads. None for a subquery, a CTE or a virtual table.
-    /// - `row_id`: the bound row id of the table, when it has one.
-    /// - `fields`: the bound columns, in the order of `SELECT t.*`.
-    WholeRow {
-        table: TableInternalId,
-        stored: Option<StoredTable>,
-        row_id: Option<Expr>,
-        fields: Vec<Expr>,
-    },
+    WholeRow(WholeRow),
     /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
     /// `CURRENT_DATE` and the other keyword functions.
@@ -407,11 +424,45 @@ pub enum Unresolved {
         base: Expr,
         indices: Vec<SubscriptIndex>,
     },
+    /// `(base).field`.
+    FieldSelect { base: Expr, field: String },
     /// `ARRAY(subquery)`.
     ArraySubLink(Box<Select>),
     /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
     /// node gets [CoercionForm::SqlSyntax], so that a printer writes the syntax again.
     SqlSyntaxCall(Expr),
+}
+
+/// The row of a table of the query ([Unresolved::WholeRow]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WholeRow {
+    pub table: TableInternalId,
+    /// The name that the query gives the table.
+    pub refname: String,
+    pub source: RowSource,
+    /// The bound row id of the table, when it has one.
+    pub row_id: Option<Expr>,
+    /// The bound columns, in the order of `SELECT t.*`.
+    pub fields: Vec<Expr>,
+    /// The name of each field in the query. Two fields can have one name, as in
+    /// `SELECT to_json(s) FROM (SELECT 1 AS a, 2 AS a) s`.
+    pub colnames: Vec<String>,
+}
+
+/// What a table of the query reads, for the row of the table ([WholeRow]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RowSource {
+    Stored(StoredTable),
+    /// One function call, with the type that the call returns. Example:
+    /// `generate_series(1, 3) AS g(n)`.
+    Function(TypeId),
+    /// A subquery, a CTE, VALUES or a function WITH ORDINALITY: no catalog has a type of its rows.
+    Query,
+    /// A virtual table that is not a function call, by its name. Example: `pg_class` in the
+    /// PostgreSQL frontend.
+    Virtual(String),
 }
 
 /// A table that a database stores.
@@ -600,10 +651,13 @@ pub enum Typed {
     /// The row of table `table` of the query as one value of type `ty` (a Var with attribute
     /// number 0). The value is the row of `fields`. It is NULL when an outer join left the row
     /// out, which the engine sees as a NULL `row_id`.
+    /// - `colnames`: the names of the fields when `ty` does not have them, as PostgreSQL's
+    ///   `record` does not.
     WholeRow {
         table: TableInternalId,
         row_id: Option<Expr>,
         fields: Vec<Expr>,
+        colnames: Option<Vec<String>>,
         ty: TypeId,
     },
     /// `COALESCE(args)` (CoalesceExpr). The arguments have type `ty`.
@@ -671,6 +725,21 @@ pub enum Typed {
         collation: CollationId,
         input_collation: CollationId,
     },
+    /// A call with OVER, such as `rank() OVER w` or `sum(x) OVER ()`.
+    WindowFunc {
+        function: FunctionId,
+        /// `f(*)`.
+        star: bool,
+        args: Vec<Expr>,
+        /// The condition in `FILTER (WHERE ...)`.
+        filter: Option<Expr>,
+        /// Which window of the query this call uses, as an index. It is the only difference
+        /// between `sum(x) OVER (ORDER BY a)` and `sum(x) OVER (ORDER BY b)`.
+        window: usize,
+        result: DialectType,
+        collation: CollationId,
+        input_collation: CollationId,
+    },
     /// An element or a slice of an array (SubscriptingRef). Example: `a[1]` or `a[2:3]`.
     /// `upper` has one item per subscript, and `lower` is empty for an element.
     /// A None item is a bound that the slice leaves out, as in `a[:3]`.
@@ -729,6 +798,9 @@ impl Typed {
             | Typed::Aggregate {
                 result, collation, ..
             }
+            | Typed::WindowFunc {
+                result, collation, ..
+            }
             | Typed::NullIf {
                 result, collation, ..
             }
@@ -762,7 +834,8 @@ impl Typed {
         }
     }
 
-    /// The functions that the node calls. Example: `int4lt` for `a < 5`.
+    /// The functions that the node names and calls. Example: `int4lt` for `a < 5`. A
+    /// [Typed::CoerceViaIo] names types, and the dialect finds its two functions.
     pub fn functions(&self) -> &[FunctionId] {
         match self {
             Typed::Func { function, .. }
@@ -770,6 +843,7 @@ impl Typed {
             | Typed::DistinctFrom { function, .. }
             | Typed::NullIf { function, .. }
             | Typed::Aggregate { function, .. }
+            | Typed::WindowFunc { function, .. }
             | Typed::ScalarArrayOp { function, .. }
             | Typed::MinMax {
                 compare: function, ..
@@ -845,6 +919,28 @@ impl Typed {
                         .zip(o2)
                         .all(|(a, b)| a.order == b.order && a.nulls == b.nulls)
             }
+            (
+                WindowFunc {
+                    function: f1,
+                    star: s1,
+                    args: _,
+                    filter: _,
+                    window: w1,
+                    result: r1,
+                    collation: c1,
+                    input_collation: i1,
+                },
+                WindowFunc {
+                    function: f2,
+                    star: s2,
+                    args: _,
+                    filter: _,
+                    window: w2,
+                    result: r2,
+                    collation: c2,
+                    input_collation: i2,
+                },
+            ) => f1 == f2 && s1 == s2 && w1 == w2 && r1 == r2 && c1 == c2 && i1 == i2,
             (
                 Const {
                     value: v1,
@@ -1114,15 +1210,23 @@ impl Typed {
                     table: r1,
                     row_id: i1,
                     fields: f1,
+                    colnames: n1,
                     ty: t1,
                 },
                 WholeRow {
                     table: r2,
                     row_id: i2,
                     fields: f2,
+                    colnames: n2,
                     ty: t2,
                 },
-            ) => r1 == r2 && i1.is_some() == i2.is_some() && f1.len() == f2.len() && t1 == t2,
+            ) => {
+                r1 == r2
+                    && i1.is_some() == i2.is_some()
+                    && f1.len() == f2.len()
+                    && n1 == n2
+                    && t1 == t2
+            }
             (
                 Coalesce {
                     ty: t1,
@@ -1263,6 +1367,7 @@ impl Typed {
                 | RowCompare { .. }
                 | SqlValueFunction { .. }
                 | Aggregate { .. }
+                | WindowFunc { .. }
                 | SubscriptingRef { .. }
                 | ArraySubLink { .. }
                 | InlinableCall { .. },
@@ -1298,6 +1403,12 @@ impl Typed {
                 for term in order_by {
                     visit(&term.expr);
                 }
+                if let Some(filter) = filter {
+                    visit(filter);
+                }
+            }
+            Typed::WindowFunc { args, filter, .. } => {
+                args.iter().for_each(&mut *visit);
                 if let Some(filter) = filter {
                     visit(filter);
                 }
@@ -1413,6 +1524,14 @@ impl Typed {
                     visit(filter)?;
                 }
             }
+            Typed::WindowFunc { args, filter, .. } => {
+                for arg in args {
+                    visit(arg)?;
+                }
+                if let Some(filter) = filter {
+                    visit(filter)?;
+                }
+            }
             Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left)?;
                 visit(right)?;
@@ -1502,16 +1621,24 @@ impl Unresolved {
                 }
                 visit(right);
             }
-            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. }
+            | Unresolved::QuantifiedSubLink {
+                left,
+                subquery: right,
+                ..
+            }
+            | Unresolved::NullIf { left, right } => {
                 visit(left);
                 visit(right);
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg),
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg),
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
             | Unresolved::Array(args) => args.iter().for_each(visit),
-            Unresolved::WholeRow { row_id, fields, .. } => {
+            Unresolved::WholeRow(WholeRow { row_id, fields, .. }) => {
                 row_id.iter().chain(fields).for_each(visit)
             }
             Unresolved::BetweenSymmetric {
@@ -1551,11 +1678,19 @@ impl Unresolved {
                 }
                 visit(right)?;
             }
-            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. }
+            | Unresolved::QuantifiedSubLink {
+                left,
+                subquery: right,
+                ..
+            }
+            | Unresolved::NullIf { left, right } => {
                 visit(left)?;
                 visit(right)?;
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
@@ -1564,7 +1699,7 @@ impl Unresolved {
                     visit(arg)?;
                 }
             }
-            Unresolved::WholeRow { row_id, fields, .. } => {
+            Unresolved::WholeRow(WholeRow { row_id, fields, .. }) => {
                 for arg in row_id.iter_mut().chain(fields) {
                     visit(arg)?;
                 }
@@ -1622,7 +1757,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 17, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1668,6 +1803,15 @@ mod tests {
                 1,
             ),
             (
+                Unresolved::QuantifiedSubLink {
+                    name: OperatorName::unqualified("="),
+                    all: false,
+                    left: m(1),
+                    subquery: m(2),
+                },
+                2,
+            ),
+            (
                 Unresolved::NullIf {
                     left: m(1),
                     right: m(2),
@@ -1694,12 +1838,14 @@ mod tests {
             (Unresolved::Row(vec![m(1), m(2)]), 2),
             (Unresolved::Array(vec![m(1), m(2)]), 2),
             (
-                Unresolved::WholeRow {
+                Unresolved::WholeRow(WholeRow {
                     table: TableInternalId::from(0),
-                    stored: None,
+                    refname: "t".into(),
+                    source: RowSource::Query,
                     row_id: Some(m(1)),
                     fields: vec![m(2), m(3)],
-                },
+                    colnames: vec!["a".into(), "b".into()],
+                }),
                 3,
             ),
             (Unresolved::BitString("b0101".into()), 0),
@@ -1729,6 +1875,13 @@ mod tests {
                 },
                 4,
             ),
+            (
+                Unresolved::FieldSelect {
+                    base: m(1),
+                    field: "a".into(),
+                },
+                1,
+            ),
             (Unresolved::ArraySubLink(Box::new(subquery)), 0),
             (Unresolved::SqlSyntaxCall(m(1)), 1),
         ]
@@ -1740,6 +1893,7 @@ mod tests {
         match unresolved {
             Unresolved::Operator { .. } => "Operator",
             Unresolved::Quantified { .. } => "Quantified",
+            Unresolved::QuantifiedSubLink { .. } => "QuantifiedSubLink",
             Unresolved::BooleanTest { .. } => "BooleanTest",
             Unresolved::NullIf { .. } => "NullIf",
             Unresolved::Coalesce(_) => "Coalesce",
@@ -1747,10 +1901,11 @@ mod tests {
             Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
             Unresolved::Array(_) => "Array",
-            Unresolved::WholeRow { .. } => "WholeRow",
+            Unresolved::WholeRow(_) => "WholeRow",
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",
+            Unresolved::FieldSelect { .. } => "FieldSelect",
             Unresolved::ArraySubLink(_) => "ArraySubLink",
             Unresolved::SqlSyntaxCall(_) => "SqlSyntaxCall",
         }

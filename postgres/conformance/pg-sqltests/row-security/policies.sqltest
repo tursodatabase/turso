@@ -429,9 +429,72 @@ expect error {
     relation "rp_missing_26" does not exist
 }
 
+test policy-role-is-looked-up-before-the-table {
+    CREATE POLICY p ON rp_missing_30 TO rp_nobody_30 USING (true);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_30" does not exist
+}
+
+test policy-role-is-looked-up-before-the-owner-of-the-table {
+    CREATE ROLE rp_other_31;
+    CREATE TABLE rp_docs_31 (id INT PRIMARY KEY);
+    SET ROLE rp_other_31;
+    CREATE POLICY p ON rp_docs_31 TO rp_nobody_31 USING (true);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_31" does not exist
+}
+
+test policy-role-is-looked-up-before-the-condition {
+    CREATE TABLE rp_docs_32 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_32 TO rp_nobody_32 USING (missing = 1);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_32" does not exist
+}
+
+# PostgreSQL warns about the roles after PUBLIC and does not look them up.
+test policy-to-public-ignores-the-roles-after-it {
+    CREATE TABLE rp_docs_33 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_33 TO PUBLIC, rp_nobody_33 USING (true);
+    SELECT polname, polroles FROM pg_policy WHERE polrelid = 'rp_docs_33'::regclass;
+}
+expect {
+    p|{0}
+}
+
+test policy-to-a-missing-role-before-public-is-rejected {
+    CREATE TABLE rp_docs_34 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_34 TO rp_nobody_34, PUBLIC USING (true);
+}
+@sqlstate 42704
+expect error {
+    role "rp_nobody_34" does not exist
+}
+
+test policy-clauses-are-checked-before-its-role {
+    CREATE POLICY p ON rp_missing_35 FOR SELECT TO rp_nobody_35 WITH CHECK (true);
+}
+@sqlstate 42601
+expect error {
+    WITH CHECK cannot be applied to SELECT or DELETE
+}
+
 test with-check-on-select-policy-is-rejected {
     CREATE TABLE rp_docs_27 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_27 FOR SELECT WITH CHECK (true);
+}
+@sqlstate 42601
+expect error {
+    WITH CHECK cannot be applied to SELECT or DELETE
+}
+
+test with-check-on-select-policy-is-rejected-before-the-table-is-looked-up {
+    CREATE POLICY p ON rp_missing_29 FOR SELECT WITH CHECK (true);
 }
 @sqlstate 42601
 expect error {
@@ -453,7 +516,7 @@ test rename-of-column-a-policy-uses-is-rejected {
     CREATE POLICY own ON rp_docs_29 USING (owner = current_user);
     ALTER TABLE rp_docs_29 RENAME COLUMN owner TO author;
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect error {
     cannot change column "owner" of table "rp_docs_29" because policy "own" uses it
 }
@@ -464,7 +527,214 @@ test drop-of-column-a-policy-uses-is-rejected {
     ALTER TABLE rp_docs_30 DROP COLUMN owner;
 }
 @sqlstate 2BP01
-expect error {}
+expect error {
+    cannot drop column owner of table rp_docs_30 because other objects depend on it
+}
+
+# DROP COLUMN finds the policies that use the column in pg_depend. The tests
+# below use the column in the policy in different ways, and change the table
+# or its policies before the drop.
+test drop-of-column-a-with-check-policy-uses-is-rejected {
+    CREATE TABLE rp_docs_89 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_89 FOR INSERT WITH CHECK (owner = current_user);
+    ALTER TABLE rp_docs_89 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_89 because other objects depend on it
+}
+
+test drop-of-column-a-policy-reads-in-a-subquery-is-rejected {
+    CREATE TABLE rp_docs_90 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_90 USING ((SELECT owner) = current_user);
+    ALTER TABLE rp_docs_90 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_90 because other objects depend on it
+}
+
+test drop-of-column-a-policy-reads-in-a-nested-subquery-is-rejected {
+    CREATE TABLE rp_docs_91 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_91 USING ((SELECT (SELECT owner)) = current_user);
+    ALTER TABLE rp_docs_91 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_91 because other objects depend on it
+}
+
+test drop-of-column-a-policy-reads-in-an-in-subquery-is-rejected {
+    CREATE TABLE rp_docs_92 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_92 USING (current_user IN (SELECT owner));
+    ALTER TABLE rp_docs_92 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_92 because other objects depend on it
+}
+
+test drop-of-column-a-policy-names-with-its-table-is-rejected {
+    CREATE TABLE rp_docs_93 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_93 USING (rp_docs_93.owner = current_user);
+    ALTER TABLE rp_docs_93 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_93 because other objects depend on it
+}
+
+test drop-of-quoted-column-a-policy-uses-is-rejected {
+    CREATE TABLE rp_docs_94 (id INT PRIMARY KEY, "Owner" TEXT);
+    CREATE POLICY own ON rp_docs_94 USING ("Owner" = current_user);
+    ALTER TABLE rp_docs_94 DROP COLUMN "Owner";
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column Owner of table rp_docs_94 because other objects depend on it
+}
+
+test drop-of-column-a-policy-gives-to-a-function-is-rejected {
+    CREATE TABLE rp_docs_95 (id INT PRIMARY KEY, owner TEXT);
+    CREATE FUNCTION rp_owns_95(text) RETURNS boolean LANGUAGE sql AS 'SELECT $1 = current_user';
+    CREATE POLICY own ON rp_docs_95 USING (rp_owns_95(owner));
+    ALTER TABLE rp_docs_95 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_95 because other objects depend on it
+}
+
+# A dropped column does not change the numbers of the columns after it.
+test drop-of-column-a-policy-uses-is-rejected-when-an-earlier-column-is-gone {
+    CREATE TABLE rp_docs_96 (id INT PRIMARY KEY, note TEXT, owner TEXT);
+    ALTER TABLE rp_docs_96 DROP COLUMN note;
+    CREATE POLICY own ON rp_docs_96 USING (owner = current_user);
+    ALTER TABLE rp_docs_96 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_96 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-drop-of-an-earlier-column {
+    CREATE TABLE rp_docs_97 (id INT PRIMARY KEY, note TEXT, owner TEXT);
+    CREATE POLICY own ON rp_docs_97 USING (owner = current_user);
+    ALTER TABLE rp_docs_97 DROP COLUMN note;
+    ALTER TABLE rp_docs_97 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_97 because other objects depend on it
+}
+
+test drop-of-added-column-a-policy-uses-is-rejected {
+    CREATE TABLE rp_docs_98 (id INT PRIMARY KEY);
+    ALTER TABLE rp_docs_98 ADD COLUMN owner TEXT;
+    CREATE POLICY own ON rp_docs_98 USING (owner = current_user);
+    ALTER TABLE rp_docs_98 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_98 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-in-another-schema-is-rejected {
+    CREATE SCHEMA rp_schema_99;
+    CREATE TABLE rp_schema_99.docs (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_schema_99.docs USING (owner = current_user);
+    ALTER TABLE rp_schema_99.docs DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_schema_99.docs because other objects depend on it
+}
+
+test drop-of-column-a-policy-of-the-same-transaction-uses-is-rejected {
+    BEGIN;
+    CREATE TABLE rp_docs_100 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_100 USING (owner = current_user);
+    ALTER TABLE rp_docs_100 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_100 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-rename-of-the-table {
+    CREATE TABLE rp_docs_101 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_101 USING (owner = current_user);
+    ALTER TABLE rp_docs_101 RENAME TO rp_papers_101;
+    ALTER TABLE rp_papers_101 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_papers_101 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-drop-of-another-policy {
+    CREATE TABLE rp_docs_102 (id INT PRIMARY KEY, owner TEXT, title TEXT);
+    CREATE POLICY titled ON rp_docs_102 USING (title = 'a');
+    CREATE POLICY own ON rp_docs_102 USING (owner = current_user);
+    DROP POLICY titled ON rp_docs_102;
+    ALTER TABLE rp_docs_102 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_102 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-rollback-of-drop-policy {
+    CREATE TABLE rp_docs_103 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_103 USING (owner = current_user);
+    BEGIN;
+    DROP POLICY own ON rp_docs_103;
+    ROLLBACK;
+    ALTER TABLE rp_docs_103 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_103 because other objects depend on it
+}
+
+test drop-of-column-no-policy-uses-is-accepted {
+    CREATE TABLE rp_docs_104 (id INT PRIMARY KEY, owner TEXT, title TEXT);
+    CREATE POLICY own ON rp_docs_104 USING (owner = current_user);
+    ALTER TABLE rp_docs_104 DROP COLUMN title;
+    INSERT INTO rp_docs_104 VALUES (1, 'a');
+    SELECT owner FROM rp_docs_104;
+}
+expect {
+    a
+}
+
+# PostgreSQL drops a foreign key of the table on itself with the column, so the key
+# does not hide the policy.
+test drop-of-column-a-policy-and-a-foreign-key-of-the-table-on-itself-use-is-rejected {
+    CREATE TABLE rp_docs_108 (id INT UNIQUE REFERENCES rp_docs_108 (id), owner TEXT);
+    CREATE POLICY first ON rp_docs_108 USING (id = 1);
+    ALTER TABLE rp_docs_108 DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table rp_docs_108 because other objects depend on it
+}
+
+# PostgreSQL drops the policy with the column.
+@compat-gap "syntax:alter-table"
+test drop-column-cascade-of-column-a-policy-uses {
+    CREATE TABLE rp_docs_105 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_105 USING (owner = current_user);
+    ALTER TABLE rp_docs_105 DROP COLUMN owner CASCADE;
+    SELECT count(*) FROM pg_policy WHERE polrelid = 'rp_docs_105'::regclass;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE DROP COLUMN CASCADE is not supported
+}
 
 test drop-table-drops-its-policies {
     CREATE ROLE rp_alice_31;
@@ -571,10 +841,7 @@ test policy-with-unknown-function-is-rejected {
 @sqlstate 42883
 expect error {}
 
-# The typer refuses row_number, which has no code in the engine, before
-# the binder checks the place of the call. PostgreSQL finds the function in
-# pg_proc first and then refuses the place (transformWindowFuncCall).
-@compat-gap "syntax:window-function"
+# PostgreSQL looks up the function first, and only then says that it is not allowed here.
 test policy-with-window-function-is-rejected {
     CREATE TABLE rp_docs_44 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_44 USING (row_number() OVER () > 0);
@@ -582,10 +849,6 @@ test policy-with-window-function-is-rejected {
 @sqlstate 42P20
 expect error {
     window functions are not allowed in policy expressions
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 # An aggregate with OVER is a window call, and the typer has code for sum.
@@ -634,6 +897,94 @@ expect {
     1
 }
 
+# One value: `x < ANY (SELECT v)` and `x < ALL (SELECT v)` compare x with v.
+test policy-with-any-and-all-of-a-subquery-without-from {
+    CREATE ROLE rp_alice_90;
+    CREATE TABLE rp_docs_90 (id INT PRIMARY KEY, team INT, name TEXT);
+    INSERT INTO rp_docs_90 VALUES (1, 1, 'a'), (2, 2, 'b'), (3, NULL, 'a'), (4, 5, 'a'), (5, 0, 'a');
+    ALTER TABLE rp_docs_90 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_docs_90 USING (team < ANY (SELECT 5) AND team <> ALL (SELECT 0)
+        AND name LIKE ANY (SELECT 'a%'));
+    CREATE POLICY q ON rp_docs_90 USING (team = ANY (SELECT 5));
+    GRANT SELECT ON rp_docs_90 TO rp_alice_90;
+    SELECT policyname, qual FROM pg_policies WHERE tablename = 'rp_docs_90' ORDER BY policyname;
+    SET ROLE rp_alice_90;
+    SELECT id FROM rp_docs_90 ORDER BY id;
+}
+expect {
+    p|((team < ANY ( SELECT 5)) AND (team <> ALL ( SELECT 0)) AND (name ~~ ANY ( SELECT 'a%'::text)))
+    q|(team IN ( SELECT 5))
+    1
+    4
+}
+
+test policy-with-check-with-all-of-a-subquery-without-from {
+    CREATE ROLE rp_alice_91;
+    CREATE TABLE rp_docs_91 (id INT PRIMARY KEY);
+    ALTER TABLE rp_docs_91 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_docs_91 FOR INSERT WITH CHECK (id <= ALL (SELECT 2));
+    GRANT INSERT ON rp_docs_91 TO rp_alice_91;
+    SET ROLE rp_alice_91;
+    INSERT INTO rp_docs_91 VALUES (2);
+    INSERT INTO rp_docs_91 VALUES (3);
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "rp_docs_91"
+}
+
+@compat-gap "syntax:create-policy"
+test policy-with-any-of-a-values-list {
+    CREATE ROLE rp_alice_92;
+    CREATE TABLE rp_docs_92 (id INT PRIMARY KEY);
+    INSERT INTO rp_docs_92 VALUES (1), (2), (3);
+    ALTER TABLE rp_docs_92 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_docs_92 USING (id < ANY (VALUES (1), (2)));
+    GRANT SELECT ON rp_docs_92 TO rp_alice_92;
+    SET ROLE rp_alice_92;
+    SELECT id FROM rp_docs_92 ORDER BY id;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    subqueries in policies are not supported
+}
+
+# Policies q and s are made from the text that p and r print, as a restore of a dump does.
+test policy-with-any-and-all-of-an-array-subquery-reads-back {
+    CREATE ROLE rp_alice_94;
+    CREATE TABLE rp_docs_94 (id INT PRIMARY KEY);
+    INSERT INTO rp_docs_94 VALUES (1), (5), (9);
+    ALTER TABLE rp_docs_94 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_docs_94 USING (id = ANY ((SELECT ARRAY[5])::int[]));
+    CREATE POLICY q ON rp_docs_94 USING ((id = ANY (( SELECT ARRAY[5] AS "array")::integer[])));
+    CREATE POLICY r ON rp_docs_94 USING (id < ALL ((SELECT ARRAY[5, 6])::int[]));
+    CREATE POLICY s ON rp_docs_94 USING ((id < ALL (( SELECT ARRAY[5, 6] AS "array")::integer[])));
+    GRANT SELECT ON rp_docs_94 TO rp_alice_94;
+    SELECT policyname, qual FROM pg_policies WHERE tablename = 'rp_docs_94' ORDER BY policyname;
+    SET ROLE rp_alice_94;
+    SELECT id FROM rp_docs_94 ORDER BY id;
+}
+expect {
+    p|(id = ANY (( SELECT ARRAY[5] AS "array")::integer[]))
+    q|(id = ANY (( SELECT ARRAY[5] AS "array")::integer[]))
+    r|(id < ALL (( SELECT ARRAY[5, 6] AS "array")::integer[]))
+    s|(id < ALL (( SELECT ARRAY[5, 6] AS "array")::integer[]))
+    1
+    5
+}
+
+test policy-with-plus-any-of-a-subquery-is-rejected {
+    CREATE TABLE rp_docs_93 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_93 USING ((id + ANY (SELECT 5)) = 6);
+}
+@sqlstate 42804
+expect error {
+    row comparison operator must yield type boolean, not type integer
+}
+
 @skip-if postgres "PostgreSQL supports subqueries with FROM in policies"
 test policy-with-subquery-that-reads-a-table-is-rejected {
     CREATE TABLE rp_docs_45 (id INT PRIMARY KEY);
@@ -650,9 +1001,32 @@ test rename-of-column-a-policy-reads-in-a-subquery-is-rejected {
     CREATE POLICY own ON rp_docs_42 USING ((SELECT owner) = current_user);
     ALTER TABLE rp_docs_42 RENAME COLUMN owner TO author;
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect error {
     cannot change column "owner" of table "rp_docs_42" because policy "own" uses it
+}
+
+# PostgreSQL's planner removes the comparison after `true OR`, but the policy still
+# uses its column.
+test drop-of-column-a-policy-uses-after-a-constant-is-rejected {
+    CREATE TABLE rp_docs_62 (id INT PRIMARY KEY, level INT);
+    CREATE POLICY low ON rp_docs_62 USING (true OR level = 1);
+    ALTER TABLE rp_docs_62 DROP COLUMN level;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column level of table rp_docs_62 because other objects depend on it
+}
+
+@skip-if postgres "PostgreSQL renames the column in the policy too"
+test rename-of-column-a-policy-uses-after-a-constant-is-rejected {
+    CREATE TABLE rp_docs_63 (id INT PRIMARY KEY, level INT);
+    CREATE POLICY low ON rp_docs_63 USING (true OR level = 1);
+    ALTER TABLE rp_docs_63 RENAME COLUMN level TO rank;
+}
+@sqlstate 0A000
+expect error {
+    cannot change column "level" of table "rp_docs_63" because policy "low" uses it
 }
 
 @skip-if postgres "PostgreSQL supports ALTER POLICY ... RENAME"

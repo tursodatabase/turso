@@ -5,7 +5,7 @@ use super::generator::Generator;
 use super::live_pg::{LivePg, ServerError};
 use super::{pg_fixture, settings};
 use crate::{Connection, DatabaseOpts, OpenFlags};
-use turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
+use turso_pg_parser::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
 use turso_pg_parser::pg_query;
 
 /// The result that PostgreSQL returns for a statement.
@@ -160,7 +160,7 @@ fn result_values_agree_with_postgres() {
             }
             (Expected::Error(_), ValueAnswer::Error(_, _)) => "C different SQLSTATE",
             (Expected::Value(_), ValueAnswer::Error(state, _))
-                if *state == ERRCODE_FEATURE_NOT_SUPPORTED =>
+                if *state == ERRCODE_FEATURE_NOT_SUPPORTED.as_str() =>
             {
                 "D refused (0A000)"
             }

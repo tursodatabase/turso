@@ -15,7 +15,7 @@ use crate::values::{value_text, TextType};
 use std::sync::Arc;
 use turso_core::alloc::TursoSliceExt;
 use turso_core::{Connection, LimboError, Result, Row};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_DUPLICATE_COLUMN,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,
@@ -378,6 +378,7 @@ fn invalid_byte_sequence(bytes: &[u8]) -> LimboError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
 
     fn columns(count: usize) -> Vec<String> {
         ["a", "b", "c"][..count]
@@ -445,7 +446,7 @@ mod tests {
             let result = parse_copy_text_format(data, '\t', "\\N", &columns(1), false);
             let expected = format!("invalid byte sequence for encoding \"UTF8\": {bad_bytes}");
             assert!(
-                matches!(&result, Err(LimboError::Dialect(error)) if error.message == expected),
+                matches!(&result, Err(error) if PgError::expect(error).message == expected),
                 "{data:?} gave {result:?}"
             );
         }
@@ -464,14 +465,12 @@ mod tests {
         let data = "1\t2\t3\n";
         let result = parse_copy_text_format(data, '\t', "\\N", &columns(2), false);
         assert!(
-            matches!(&result, Err(LimboError::Dialect(error))
-                if error.message == "extra data after last expected column"),
+            matches!(&result, Err(error) if PgError::expect(error).message == "extra data after last expected column"),
             "{result:?}"
         );
         let result = parse_copy_text_format("1\n", '\t', "\\N", &columns(2), false);
         assert!(
-            matches!(&result, Err(LimboError::Dialect(error))
-                if error.message == "missing data for column \"b\""),
+            matches!(&result, Err(error) if PgError::expect(error).message == "missing data for column \"b\""),
             "{result:?}"
         );
     }

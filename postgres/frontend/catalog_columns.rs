@@ -11,7 +11,7 @@ use turso_core::schema::{Column, ColumnTyping, FromDefinitionFlags};
 use turso_core::types::IOResultOr;
 use turso_core::{ast, Connection, IOResult, Numeric, Result, Value};
 use turso_ext::{ConstraintInfo, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode};
-use turso_pg_catalog::{BuiltinCatalog, PgType, RowSink};
+use turso_pg_catalog::{BuiltinCatalog, PgType, RowSink, StoredValue};
 
 use crate::catalog::PostgresDialect;
 use crate::environment::input_function_call;
@@ -134,7 +134,7 @@ fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
 // has the base type. `is_nullable` is `yes_or_no`, varchar(3) in PostgreSQL, here varchar.
 fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match name {
-        "pg_information_schema_columns" => &[
+        "columns" => &[
             ("table_catalog", "name"),
             ("table_schema", "name"),
             ("table_name", "name"),
@@ -180,7 +180,7 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
             ("generation_expression", "varchar"),
             ("is_updatable", "varchar"),
         ],
-        "pg_information_schema_column_privileges" => &[
+        "column_privileges" => &[
             ("grantor", "name"),
             ("grantee", "name"),
             ("table_catalog", "name"),
@@ -274,7 +274,7 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
             ("hastriggers", "bool"),
             ("rowsecurity", "bool"),
         ],
-        "pg_information_schema_schemata" => &[
+        "schemata" => &[
             ("catalog_name", "name"),
             ("schema_name", "name"),
             ("schema_owner", "name"),
@@ -283,7 +283,7 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
             ("default_character_set_name", "name"),
             ("sql_path", "varchar"),
         ],
-        "pg_information_schema_tables" => &[
+        "tables" => &[
             ("table_catalog", "name"),
             ("table_schema", "name"),
             ("table_name", "name"),
@@ -391,7 +391,7 @@ impl ColumnInput {
         input_function_call(
             &ConnectionSession::of(conn)?,
             self.input,
-            &text,
+            Some(&text),
             self.ioparam,
             -1,
         )
@@ -551,6 +551,20 @@ impl RowSink for PrintedRow<'_> {
     fn text_owned(&mut self, value: String) {
         self.0.push(Value::from_text(value));
     }
+}
+
+/// The values of a stored catalog row, as the structs of the catalogs read them. None when a
+/// value is a blob.
+pub(crate) fn stored_values(row: &[Value]) -> Option<Vec<StoredValue<'_>>> {
+    row.iter()
+        .map(|value| match value {
+            Value::Null => Some(StoredValue::Null),
+            Value::Numeric(Numeric::Integer(integer)) => Some(StoredValue::Integer(*integer)),
+            Value::Numeric(Numeric::Float(float)) => Some(StoredValue::Real(f64::from(*float))),
+            Value::Text(text) => Some(StoredValue::Text(text.as_str())),
+            Value::Blob(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

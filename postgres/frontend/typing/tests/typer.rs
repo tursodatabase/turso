@@ -5,10 +5,11 @@
 //! `Unresolved` node yet.
 
 use super::common;
+use crate::error::PgError;
 
 use common::*;
 use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 #[test]
 fn arithmetic_operators() {
@@ -228,18 +229,10 @@ fn boolean_expressions() {
     t.expr("b OR t", or(col("b"), col("t")));
     t.expr("b AND 't'", and(col("b"), s("t")));
     t.expr("b AND NULL", and(col("b"), null()));
-    // PostgreSQL keeps both arms here and its planner drops the right arm. Core computes both
-    // arms, so the typer drops it: `SELECT true OR 1 / 0 = 1` then returns true.
-    t.expr_differs(
-        "true OR b",
-        or(tru(), col("b")),
-        "(const 16 -1 0 \"t\") :: 16 -1 0",
-    );
-    t.expr_differs(
-        "false AND b",
-        and(fals(), col("b")),
-        "(const 16 -1 0 \"f\") :: 16 -1 0",
-    );
+    // The typer keeps both arms, as PostgreSQL's parse analysis does. Its planner step drops
+    // the right arm (simplify_bool_arms).
+    t.expr("true OR b", or(tru(), col("b")));
+    t.expr("false AND b", and(fals(), col("b")));
     t.expr("b OR true", or(col("b"), tru()));
     t.expr("b AND 'x'", and(col("b"), s("x")));
     t.expr("b IS TRUE", bool_test(col("b"), BooleanTest::IsTrue));
@@ -2117,7 +2110,7 @@ fn refusals() {
         let error = t
             .typer_only(expr)
             .expect_err("the typer refuses the expression");
-        let error = dialect_error(&error);
+        let error = PgError::expect(&error);
         assert_eq!(
             error.code,
             errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -2166,6 +2159,64 @@ fn subquery_comparisons() {
         &["i8"],
     );
     t.sublink("i4 IN (SELECT i8, t FROM t)", col("i4"), &["i8", "t"]);
+    t.quantified_sublink(
+        "i4 < ANY (SELECT i8 FROM t)",
+        "<",
+        false,
+        col("i4"),
+        &["i8"],
+    );
+    t.quantified_sublink(
+        "i4 <> ALL (SELECT i8 FROM t)",
+        "<>",
+        true,
+        col("i4"),
+        &["i8"],
+    );
+    t.quantified_sublink("i4 >= ALL (SELECT n FROM t)", ">=", true, col("i4"), &["n"]);
+    t.quantified_sublink("t < ANY (SELECT tc FROM t)", "<", false, col("t"), &["tc"]);
+    t.quantified_sublink(
+        "i4 < ANY (SELECT i8, t FROM t)",
+        "<",
+        false,
+        col("i4"),
+        &["i8", "t"],
+    );
+    t.quantified_sublink(
+        "(i4, t) <> ALL (SELECT i8, vc FROM t)",
+        "<>",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) = ALL (SELECT i8, vc FROM t)",
+        "=",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) <> ANY (SELECT i8, vc FROM t)",
+        "<>",
+        false,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) < ANY (SELECT i8, vc FROM t)",
+        "<",
+        false,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) >= ALL (SELECT n, tc FROM t)",
+        ">=",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["n", "tc"],
+    );
     t.done();
 }
 
@@ -2278,7 +2329,11 @@ fn catalog_hooks() {
         format!(
             "{}|{volatility}|{}",
             if info.strict { "t" } else { "f" },
-            if info.leakproof { "t" } else { "f" }
+            if typer.proc_row(oid).unwrap().proleakproof {
+                "t"
+            } else {
+                "f"
+            }
         )
     };
     t.catalog(
@@ -2631,7 +2686,7 @@ fn catalog_lookups() {
     );
     // PostgreSQL casts to the polymorphic type anyarray here, which the typer cannot do.
     assert_eq!(
-        dialect_error(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
+        PgError::expect(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
         errcodes::ERRCODE_FEATURE_NOT_SUPPORTED
     );
     // The server's default search_path, "$user", public, gives pg_catalog and public.

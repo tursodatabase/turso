@@ -3,7 +3,7 @@
 //! Port of parse_coerce.c: which type conversions exist, and the expression for each.
 
 use turso_ast::{CoercionForm, CollationId, Datum, Expr, TypeId, Typed};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
@@ -33,6 +33,10 @@ pub(crate) enum CoercionContext {
     /// A cast that the query does not write. Example: int4 to numeric in `SELECT 1 + 1.5`.
     Implicit,
     Assignment,
+    /// The value of an assignment in PL/pgSQL: an assignment cast, else a conversion through
+    /// text. Example: `NEW.b := 1` stores true in a boolean column, but `1::int4` has only an
+    /// explicit cast to boolean.
+    Plpgsql,
     /// A written cast: `CAST(x AS t)` or `x::t`.
     Explicit,
 }
@@ -1543,6 +1547,10 @@ impl TyperState {
             {
                 result = CoercionPath::CoerceViaIo;
             }
+        }
+        // An assignment in PL/pgSQL converts through text when no other conversion exists.
+        if result == CoercionPath::None && ccontext == CoercionContext::Plpgsql {
+            result = CoercionPath::CoerceViaIo;
         }
         Ok(result)
     }

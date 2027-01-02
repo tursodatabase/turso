@@ -1,0 +1,1000 @@
+# Each window function on every small case. PostgreSQL gave all expected rows. The engine's window
+# functions, which SQLite mode uses too, must give the same.
+#
+# `parts` has every sorted partition of 1 to 4 rows with the keys 1, 2 and NULL. Each result line is
+# one partition, and `-` is NULL. A `matrix` block compares with SQLite, so it does not fit here.
+
+@database :memory:
+
+setup parts {
+    CREATE TABLE wm (p int, id int, k int, x int);
+    INSERT INTO wm VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, NULL, 3), (4, 4, 1, NULL), (4, 5, 1, 5), (5, 6, 1, 6),
+        (5, 7, 2, 7), (6, 8, 1, NULL), (6, 9, NULL, 9), (7, 10, 2, 10), (7, 11, 2, 11), (8, 12, 2, NULL),
+        (8, 13, NULL, 13), (9, 14, NULL, 14), (9, 15, NULL, 15), (10, 16, 1, NULL), (10, 17, 1, 17), (10, 18, 1, 18),
+        (11, 19, 1, 19), (11, 20, 1, NULL), (11, 21, 2, 21), (12, 22, 1, 22), (12, 23, 1, 23), (12, 24, NULL, NULL),
+        (13, 25, 1, 25), (13, 26, 2, 26), (13, 27, 2, 27), (14, 28, 1, NULL), (14, 29, 2, 29), (14, 30, NULL, 30),
+        (15, 31, 1, 31), (15, 32, NULL, NULL), (15, 33, NULL, 33), (16, 34, 2, 34), (16, 35, 2, 35), (16, 36, 2, NULL),
+        (17, 37, 2, 37), (17, 38, 2, 38), (17, 39, NULL, 39), (18, 40, 2, NULL), (18, 41, NULL, 41), (18, 42, NULL, 42),
+        (19, 43, NULL, 43), (19, 44, NULL, NULL), (19, 45, NULL, 45), (20, 46, 1, 46), (20, 47, 1, 47), (20, 48, 1, NULL),
+        (20, 49, 1, 49), (21, 50, 1, 50), (21, 51, 1, 51), (21, 52, 1, NULL), (21, 53, 2, 53), (22, 54, 1, 54),
+        (22, 55, 1, 55), (22, 56, 1, NULL), (22, 57, NULL, 57), (23, 58, 1, 58), (23, 59, 1, 59), (23, 60, 2, NULL),
+        (23, 61, 2, 61), (24, 62, 1, 62), (24, 63, 1, 63), (24, 64, 2, NULL), (24, 65, NULL, 65), (25, 66, 1, 66),
+        (25, 67, 1, 67), (25, 68, NULL, NULL), (25, 69, NULL, 69), (26, 70, 1, 70), (26, 71, 2, 71), (26, 72, 2, NULL),
+        (26, 73, 2, 73), (27, 74, 1, 74), (27, 75, 2, 75), (27, 76, 2, NULL), (27, 77, NULL, 77), (28, 78, 1, 78),
+        (28, 79, 2, 79), (28, 80, NULL, NULL), (28, 81, NULL, 81), (29, 82, 1, 82), (29, 83, NULL, 83), (29, 84, NULL, NULL),
+        (29, 85, NULL, 85), (30, 86, 2, 86), (30, 87, 2, 87), (30, 88, 2, NULL), (30, 89, 2, 89), (31, 90, 2, 90),
+        (31, 91, 2, 91), (31, 92, 2, NULL), (31, 93, NULL, 93), (32, 94, 2, 94), (32, 95, 2, 95), (32, 96, NULL, NULL),
+        (32, 97, NULL, 97), (33, 98, 2, 98), (33, 99, NULL, 99), (33, 100, NULL, NULL), (33, 101, NULL, 101), (34, 102, NULL, 102),
+        (34, 103, NULL, 103), (34, 104, NULL, NULL), (34, 105, NULL, 105);
+}
+
+setup frames {
+    CREATE TABLE wf (id int, k int, x int);
+    INSERT INTO wf VALUES (1, 1, 1), (2, 1, NULL), (3, 2, 3), (4, 2, 4), (5, 4, 5), (6, NULL, 6);
+}
+
+@setup parts
+test window-matrix-ranks {
+    SELECT p, string_agg(coalesce((c0)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c1)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c2)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c3)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c4)::text, '-'), ' ' ORDER BY id) FROM (SELECT p, id, k AS c0, rank() OVER w AS c1, dense_rank() OVER w AS c2, round(percent_rank() OVER w::numeric, 3) AS c3, round(cume_dist() OVER w::numeric, 3) AS c4 FROM wm WINDOW w AS (PARTITION BY p ORDER BY k)) q GROUP BY p ORDER BY p;
+}
+expect {
+    1|1|1|1|0.000|1.000
+    2|2|1|1|0.000|1.000
+    3|-|1|1|0.000|1.000
+    4|1 1|1 1|1 1|0.000 0.000|1.000 1.000
+    5|1 2|1 2|1 2|0.000 1.000|0.500 1.000
+    6|1 -|1 2|1 2|0.000 1.000|0.500 1.000
+    7|2 2|1 1|1 1|0.000 0.000|1.000 1.000
+    8|2 -|1 2|1 2|0.000 1.000|0.500 1.000
+    9|- -|1 1|1 1|0.000 0.000|1.000 1.000
+    10|1 1 1|1 1 1|1 1 1|0.000 0.000 0.000|1.000 1.000 1.000
+    11|1 1 2|1 1 3|1 1 2|0.000 0.000 1.000|0.667 0.667 1.000
+    12|1 1 -|1 1 3|1 1 2|0.000 0.000 1.000|0.667 0.667 1.000
+    13|1 2 2|1 2 2|1 2 2|0.000 0.500 0.500|0.333 1.000 1.000
+    14|1 2 -|1 2 3|1 2 3|0.000 0.500 1.000|0.333 0.667 1.000
+    15|1 - -|1 2 2|1 2 2|0.000 0.500 0.500|0.333 1.000 1.000
+    16|2 2 2|1 1 1|1 1 1|0.000 0.000 0.000|1.000 1.000 1.000
+    17|2 2 -|1 1 3|1 1 2|0.000 0.000 1.000|0.667 0.667 1.000
+    18|2 - -|1 2 2|1 2 2|0.000 0.500 0.500|0.333 1.000 1.000
+    19|- - -|1 1 1|1 1 1|0.000 0.000 0.000|1.000 1.000 1.000
+    20|1 1 1 1|1 1 1 1|1 1 1 1|0.000 0.000 0.000 0.000|1.000 1.000 1.000 1.000
+    21|1 1 1 2|1 1 1 4|1 1 1 2|0.000 0.000 0.000 1.000|0.750 0.750 0.750 1.000
+    22|1 1 1 -|1 1 1 4|1 1 1 2|0.000 0.000 0.000 1.000|0.750 0.750 0.750 1.000
+    23|1 1 2 2|1 1 3 3|1 1 2 2|0.000 0.000 0.667 0.667|0.500 0.500 1.000 1.000
+    24|1 1 2 -|1 1 3 4|1 1 2 3|0.000 0.000 0.667 1.000|0.500 0.500 0.750 1.000
+    25|1 1 - -|1 1 3 3|1 1 2 2|0.000 0.000 0.667 0.667|0.500 0.500 1.000 1.000
+    26|1 2 2 2|1 2 2 2|1 2 2 2|0.000 0.333 0.333 0.333|0.250 1.000 1.000 1.000
+    27|1 2 2 -|1 2 2 4|1 2 2 3|0.000 0.333 0.333 1.000|0.250 0.750 0.750 1.000
+    28|1 2 - -|1 2 3 3|1 2 3 3|0.000 0.333 0.667 0.667|0.250 0.500 1.000 1.000
+    29|1 - - -|1 2 2 2|1 2 2 2|0.000 0.333 0.333 0.333|0.250 1.000 1.000 1.000
+    30|2 2 2 2|1 1 1 1|1 1 1 1|0.000 0.000 0.000 0.000|1.000 1.000 1.000 1.000
+    31|2 2 2 -|1 1 1 4|1 1 1 2|0.000 0.000 0.000 1.000|0.750 0.750 0.750 1.000
+    32|2 2 - -|1 1 3 3|1 1 2 2|0.000 0.000 0.667 0.667|0.500 0.500 1.000 1.000
+    33|2 - - -|1 2 2 2|1 2 2 2|0.000 0.333 0.333 0.333|0.250 1.000 1.000 1.000
+    34|- - - -|1 1 1 1|1 1 1 1|0.000 0.000 0.000 0.000|1.000 1.000 1.000 1.000
+}
+
+@setup parts
+test window-matrix-row-number-and-ntile {
+    SELECT p, string_agg(coalesce((c0)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c1)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c2)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c3)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c4)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c5)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c6)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c7)::text, '-'), ' ' ORDER BY id) FROM (SELECT p, id, row_number() OVER w AS c0, ntile(1) OVER w AS c1, ntile(2) OVER w AS c2, ntile(3) OVER w AS c3, ntile(4) OVER w AS c4, ntile(5) OVER w AS c5, ntile(NULL) OVER w AS c6, ntile(k) OVER w AS c7 FROM wm WINDOW w AS (PARTITION BY p ORDER BY k, id)) q GROUP BY p ORDER BY p;
+}
+expect {
+    1|1|1|1|1|1|1|-|1
+    2|1|1|1|1|1|1|-|1
+    3|1|1|1|1|1|1|-|-
+    4|1 2|1 1|1 2|1 2|1 2|1 2|- -|1 1
+    5|1 2|1 1|1 2|1 2|1 2|1 2|- -|1 1
+    6|1 2|1 1|1 2|1 2|1 2|1 2|- -|1 1
+    7|1 2|1 1|1 2|1 2|1 2|1 2|- -|1 2
+    8|1 2|1 1|1 2|1 2|1 2|1 2|- -|1 2
+    9|1 2|1 1|1 2|1 2|1 2|1 2|- -|- -
+    10|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 1
+    11|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 1
+    12|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 1
+    13|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 1
+    14|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 1
+    15|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 1
+    16|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 2
+    17|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 2
+    18|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|1 1 2
+    19|1 2 3|1 1 1|1 1 2|1 2 3|1 2 3|1 2 3|- - -|- - -
+    20|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    21|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    22|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    23|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    24|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    25|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    26|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    27|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    28|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    29|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 1 1
+    30|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 2 2
+    31|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 2 2
+    32|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 2 2
+    33|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|1 1 2 2
+    34|1 2 3 4|1 1 1 1|1 1 2 2|1 1 2 3|1 2 3 4|1 2 3 4|- - - -|- - - -
+}
+
+@setup parts
+test window-matrix-lag {
+    SELECT p, string_agg(coalesce((c0)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c1)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c2)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c3)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c4)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c5)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c6)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c7)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c8)::text, '-'), ' ' ORDER BY id) FROM (SELECT p, id, lag(x, -4) OVER w AS c0, lag(x, -3) OVER w AS c1, lag(x, -2) OVER w AS c2, lag(x, -1) OVER w AS c3, lag(x, 0) OVER w AS c4, lag(x, 1) OVER w AS c5, lag(x, 2) OVER w AS c6, lag(x, 3) OVER w AS c7, lag(x, 4) OVER w AS c8 FROM wm WINDOW w AS (PARTITION BY p ORDER BY k, id)) q GROUP BY p ORDER BY p;
+}
+expect {
+    1|-|-|-|-|1|-|-|-|-
+    2|-|-|-|-|2|-|-|-|-
+    3|-|-|-|-|3|-|-|-|-
+    4|- -|- -|- -|5 -|- 5|- -|- -|- -|- -
+    5|- -|- -|- -|7 -|6 7|- 6|- -|- -|- -
+    6|- -|- -|- -|9 -|- 9|- -|- -|- -|- -
+    7|- -|- -|- -|11 -|10 11|- 10|- -|- -|- -
+    8|- -|- -|- -|13 -|- 13|- -|- -|- -|- -
+    9|- -|- -|- -|15 -|14 15|- 14|- -|- -|- -
+    10|- - -|- - -|18 - -|17 18 -|- 17 18|- - 17|- - -|- - -|- - -
+    11|- - -|- - -|21 - -|- 21 -|19 - 21|- 19 -|- - 19|- - -|- - -
+    12|- - -|- - -|- - -|23 - -|22 23 -|- 22 23|- - 22|- - -|- - -
+    13|- - -|- - -|27 - -|26 27 -|25 26 27|- 25 26|- - 25|- - -|- - -
+    14|- - -|- - -|30 - -|29 30 -|- 29 30|- - 29|- - -|- - -|- - -
+    15|- - -|- - -|33 - -|- 33 -|31 - 33|- 31 -|- - 31|- - -|- - -
+    16|- - -|- - -|- - -|35 - -|34 35 -|- 34 35|- - 34|- - -|- - -
+    17|- - -|- - -|39 - -|38 39 -|37 38 39|- 37 38|- - 37|- - -|- - -
+    18|- - -|- - -|42 - -|41 42 -|- 41 42|- - 41|- - -|- - -|- - -
+    19|- - -|- - -|45 - -|- 45 -|43 - 45|- 43 -|- - 43|- - -|- - -
+    20|- - - -|49 - - -|- 49 - -|47 - 49 -|46 47 - 49|- 46 47 -|- - 46 47|- - - 46|- - - -
+    21|- - - -|53 - - -|- 53 - -|51 - 53 -|50 51 - 53|- 50 51 -|- - 50 51|- - - 50|- - - -
+    22|- - - -|57 - - -|- 57 - -|55 - 57 -|54 55 - 57|- 54 55 -|- - 54 55|- - - 54|- - - -
+    23|- - - -|61 - - -|- 61 - -|59 - 61 -|58 59 - 61|- 58 59 -|- - 58 59|- - - 58|- - - -
+    24|- - - -|65 - - -|- 65 - -|63 - 65 -|62 63 - 65|- 62 63 -|- - 62 63|- - - 62|- - - -
+    25|- - - -|69 - - -|- 69 - -|67 - 69 -|66 67 - 69|- 66 67 -|- - 66 67|- - - 66|- - - -
+    26|- - - -|73 - - -|- 73 - -|71 - 73 -|70 71 - 73|- 70 71 -|- - 70 71|- - - 70|- - - -
+    27|- - - -|77 - - -|- 77 - -|75 - 77 -|74 75 - 77|- 74 75 -|- - 74 75|- - - 74|- - - -
+    28|- - - -|81 - - -|- 81 - -|79 - 81 -|78 79 - 81|- 78 79 -|- - 78 79|- - - 78|- - - -
+    29|- - - -|85 - - -|- 85 - -|83 - 85 -|82 83 - 85|- 82 83 -|- - 82 83|- - - 82|- - - -
+    30|- - - -|89 - - -|- 89 - -|87 - 89 -|86 87 - 89|- 86 87 -|- - 86 87|- - - 86|- - - -
+    31|- - - -|93 - - -|- 93 - -|91 - 93 -|90 91 - 93|- 90 91 -|- - 90 91|- - - 90|- - - -
+    32|- - - -|97 - - -|- 97 - -|95 - 97 -|94 95 - 97|- 94 95 -|- - 94 95|- - - 94|- - - -
+    33|- - - -|101 - - -|- 101 - -|99 - 101 -|98 99 - 101|- 98 99 -|- - 98 99|- - - 98|- - - -
+    34|- - - -|105 - - -|- 105 - -|103 - 105 -|102 103 - 105|- 102 103 -|- - 102 103|- - - 102|- - - -
+}
+
+@setup parts
+test window-matrix-lag-with-default {
+    SELECT p, string_agg(coalesce((c0)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c1)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c2)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c3)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c4)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c5)::text, '-'), ' ' ORDER BY id) FROM (SELECT p, id, lag(x, -1, -id) OVER w AS c0, lag(x, 0, -id) OVER w AS c1, lag(x, 1, -id) OVER w AS c2, lag(x, 4, -id) OVER w AS c3, lag(x, NULL, -id) OVER w AS c4, lag(x, k, -id) OVER w AS c5 FROM wm WINDOW w AS (PARTITION BY p ORDER BY k, id)) q GROUP BY p ORDER BY p;
+}
+expect {
+    1|-1|1|-1|-1|-|-1
+    2|-2|2|-2|-2|-|-2
+    3|-3|3|-3|-3|-|-
+    4|5 -5|- 5|-4 -|-4 -5|- -|-4 -
+    5|7 -7|6 7|-6 6|-6 -7|- -|-6 -7
+    6|9 -9|- 9|-8 -|-8 -9|- -|-8 -
+    7|11 -11|10 11|-10 10|-10 -11|- -|-10 -11
+    8|13 -13|- 13|-12 -|-12 -13|- -|-12 -
+    9|15 -15|14 15|-14 14|-14 -15|- -|- -
+    10|17 18 -18|- 17 18|-16 - 17|-16 -17 -18|- - -|-16 - 17
+    11|- 21 -21|19 - 21|-19 19 -|-19 -20 -21|- - -|-19 19 19
+    12|23 - -24|22 23 -|-22 22 23|-22 -23 -24|- - -|-22 22 -
+    13|26 27 -27|25 26 27|-25 25 26|-25 -26 -27|- - -|-25 -26 25
+    14|29 30 -30|- 29 30|-28 - 29|-28 -29 -30|- - -|-28 -29 -
+    15|- 33 -33|31 - 33|-31 31 -|-31 -32 -33|- - -|-31 - -
+    16|35 - -36|34 35 -|-34 34 35|-34 -35 -36|- - -|-34 -35 34
+    17|38 39 -39|37 38 39|-37 37 38|-37 -38 -39|- - -|-37 -38 -
+    18|41 42 -42|- 41 42|-40 - 41|-40 -41 -42|- - -|-40 - -
+    19|- 45 -45|43 - 45|-43 43 -|-43 -44 -45|- - -|- - -
+    20|47 - 49 -49|46 47 - 49|-46 46 47 -|-46 -47 -48 -49|- - - -|-46 46 47 -
+    21|51 - 53 -53|50 51 - 53|-50 50 51 -|-50 -51 -52 -53|- - - -|-50 50 51 51
+    22|55 - 57 -57|54 55 - 57|-54 54 55 -|-54 -55 -56 -57|- - - -|-54 54 55 -
+    23|59 - 61 -61|58 59 - 61|-58 58 59 -|-58 -59 -60 -61|- - - -|-58 58 58 59
+    24|63 - 65 -65|62 63 - 65|-62 62 63 -|-62 -63 -64 -65|- - - -|-62 62 62 -
+    25|67 - 69 -69|66 67 - 69|-66 66 67 -|-66 -67 -68 -69|- - - -|-66 66 - -
+    26|71 - 73 -73|70 71 - 73|-70 70 71 -|-70 -71 -72 -73|- - - -|-70 -71 70 71
+    27|75 - 77 -77|74 75 - 77|-74 74 75 -|-74 -75 -76 -77|- - - -|-74 -75 74 -
+    28|79 - 81 -81|78 79 - 81|-78 78 79 -|-78 -79 -80 -81|- - - -|-78 -79 - -
+    29|83 - 85 -85|82 83 - 85|-82 82 83 -|-82 -83 -84 -85|- - - -|-82 - - -
+    30|87 - 89 -89|86 87 - 89|-86 86 87 -|-86 -87 -88 -89|- - - -|-86 -87 86 87
+    31|91 - 93 -93|90 91 - 93|-90 90 91 -|-90 -91 -92 -93|- - - -|-90 -91 90 -
+    32|95 - 97 -97|94 95 - 97|-94 94 95 -|-94 -95 -96 -97|- - - -|-94 -95 - -
+    33|99 - 101 -101|98 99 - 101|-98 98 99 -|-98 -99 -100 -101|- - - -|-98 - - -
+    34|103 - 105 -105|102 103 - 105|-102 102 103 -|-102 -103 -104 -105|- - - -|- - - -
+}
+
+@setup parts
+test window-matrix-lead {
+    SELECT p, string_agg(coalesce((c0)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c1)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c2)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c3)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c4)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c5)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c6)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c7)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c8)::text, '-'), ' ' ORDER BY id) FROM (SELECT p, id, lead(x, -4) OVER w AS c0, lead(x, -3) OVER w AS c1, lead(x, -2) OVER w AS c2, lead(x, -1) OVER w AS c3, lead(x, 0) OVER w AS c4, lead(x, 1) OVER w AS c5, lead(x, 2) OVER w AS c6, lead(x, 3) OVER w AS c7, lead(x, 4) OVER w AS c8 FROM wm WINDOW w AS (PARTITION BY p ORDER BY k, id)) q GROUP BY p ORDER BY p;
+}
+expect {
+    1|-|-|-|-|1|-|-|-|-
+    2|-|-|-|-|2|-|-|-|-
+    3|-|-|-|-|3|-|-|-|-
+    4|- -|- -|- -|- -|- 5|5 -|- -|- -|- -
+    5|- -|- -|- -|- 6|6 7|7 -|- -|- -|- -
+    6|- -|- -|- -|- -|- 9|9 -|- -|- -|- -
+    7|- -|- -|- -|- 10|10 11|11 -|- -|- -|- -
+    8|- -|- -|- -|- -|- 13|13 -|- -|- -|- -
+    9|- -|- -|- -|- 14|14 15|15 -|- -|- -|- -
+    10|- - -|- - -|- - -|- - 17|- 17 18|17 18 -|18 - -|- - -|- - -
+    11|- - -|- - -|- - 19|- 19 -|19 - 21|- 21 -|21 - -|- - -|- - -
+    12|- - -|- - -|- - 22|- 22 23|22 23 -|23 - -|- - -|- - -|- - -
+    13|- - -|- - -|- - 25|- 25 26|25 26 27|26 27 -|27 - -|- - -|- - -
+    14|- - -|- - -|- - -|- - 29|- 29 30|29 30 -|30 - -|- - -|- - -
+    15|- - -|- - -|- - 31|- 31 -|31 - 33|- 33 -|33 - -|- - -|- - -
+    16|- - -|- - -|- - 34|- 34 35|34 35 -|35 - -|- - -|- - -|- - -
+    17|- - -|- - -|- - 37|- 37 38|37 38 39|38 39 -|39 - -|- - -|- - -
+    18|- - -|- - -|- - -|- - 41|- 41 42|41 42 -|42 - -|- - -|- - -
+    19|- - -|- - -|- - 43|- 43 -|43 - 45|- 45 -|45 - -|- - -|- - -
+    20|- - - -|- - - 46|- - 46 47|- 46 47 -|46 47 - 49|47 - 49 -|- 49 - -|49 - - -|- - - -
+    21|- - - -|- - - 50|- - 50 51|- 50 51 -|50 51 - 53|51 - 53 -|- 53 - -|53 - - -|- - - -
+    22|- - - -|- - - 54|- - 54 55|- 54 55 -|54 55 - 57|55 - 57 -|- 57 - -|57 - - -|- - - -
+    23|- - - -|- - - 58|- - 58 59|- 58 59 -|58 59 - 61|59 - 61 -|- 61 - -|61 - - -|- - - -
+    24|- - - -|- - - 62|- - 62 63|- 62 63 -|62 63 - 65|63 - 65 -|- 65 - -|65 - - -|- - - -
+    25|- - - -|- - - 66|- - 66 67|- 66 67 -|66 67 - 69|67 - 69 -|- 69 - -|69 - - -|- - - -
+    26|- - - -|- - - 70|- - 70 71|- 70 71 -|70 71 - 73|71 - 73 -|- 73 - -|73 - - -|- - - -
+    27|- - - -|- - - 74|- - 74 75|- 74 75 -|74 75 - 77|75 - 77 -|- 77 - -|77 - - -|- - - -
+    28|- - - -|- - - 78|- - 78 79|- 78 79 -|78 79 - 81|79 - 81 -|- 81 - -|81 - - -|- - - -
+    29|- - - -|- - - 82|- - 82 83|- 82 83 -|82 83 - 85|83 - 85 -|- 85 - -|85 - - -|- - - -
+    30|- - - -|- - - 86|- - 86 87|- 86 87 -|86 87 - 89|87 - 89 -|- 89 - -|89 - - -|- - - -
+    31|- - - -|- - - 90|- - 90 91|- 90 91 -|90 91 - 93|91 - 93 -|- 93 - -|93 - - -|- - - -
+    32|- - - -|- - - 94|- - 94 95|- 94 95 -|94 95 - 97|95 - 97 -|- 97 - -|97 - - -|- - - -
+    33|- - - -|- - - 98|- - 98 99|- 98 99 -|98 99 - 101|99 - 101 -|- 101 - -|101 - - -|- - - -
+    34|- - - -|- - - 102|- - 102 103|- 102 103 -|102 103 - 105|103 - 105 -|- 105 - -|105 - - -|- - - -
+}
+
+@setup parts
+test window-matrix-lead-with-default {
+    SELECT p, string_agg(coalesce((c0)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c1)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c2)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c3)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c4)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((c5)::text, '-'), ' ' ORDER BY id) FROM (SELECT p, id, lead(x, -1, -id) OVER w AS c0, lead(x, 0, -id) OVER w AS c1, lead(x, 1, -id) OVER w AS c2, lead(x, 4, -id) OVER w AS c3, lead(x, NULL, -id) OVER w AS c4, lead(x, k, -id) OVER w AS c5 FROM wm WINDOW w AS (PARTITION BY p ORDER BY k, id)) q GROUP BY p ORDER BY p;
+}
+expect {
+    1|-1|1|-1|-1|-|-1
+    2|-2|2|-2|-2|-|-2
+    3|-3|3|-3|-3|-|-
+    4|-4 -|- 5|5 -5|-4 -5|- -|5 -5
+    5|-6 6|6 7|7 -7|-6 -7|- -|7 -7
+    6|-8 -|- 9|9 -9|-8 -9|- -|9 -
+    7|-10 10|10 11|11 -11|-10 -11|- -|-10 -11
+    8|-12 -|- 13|13 -13|-12 -13|- -|-12 -
+    9|-14 14|14 15|15 -15|-14 -15|- -|- -
+    10|-16 - 17|- 17 18|17 18 -18|-16 -17 -18|- - -|17 18 -18
+    11|-19 19 -|19 - 21|- 21 -21|-19 -20 -21|- - -|- 21 -21
+    12|-22 22 23|22 23 -|23 - -24|-22 -23 -24|- - -|23 - -
+    13|-25 25 26|25 26 27|26 27 -27|-25 -26 -27|- - -|26 -26 -27
+    14|-28 - 29|- 29 30|29 30 -30|-28 -29 -30|- - -|29 -29 -
+    15|-31 31 -|31 - 33|- 33 -33|-31 -32 -33|- - -|- - -
+    16|-34 34 35|34 35 -|35 - -36|-34 -35 -36|- - -|- -35 -36
+    17|-37 37 38|37 38 39|38 39 -39|-37 -38 -39|- - -|39 -38 -
+    18|-40 - 41|- 41 42|41 42 -42|-40 -41 -42|- - -|42 - -
+    19|-43 43 -|43 - 45|- 45 -45|-43 -44 -45|- - -|- - -
+    20|-46 46 47 -|46 47 - 49|47 - 49 -49|-46 -47 -48 -49|- - - -|47 - 49 -49
+    21|-50 50 51 -|50 51 - 53|51 - 53 -53|-50 -51 -52 -53|- - - -|51 - 53 -53
+    22|-54 54 55 -|54 55 - 57|55 - 57 -57|-54 -55 -56 -57|- - - -|55 - 57 -
+    23|-58 58 59 -|58 59 - 61|59 - 61 -61|-58 -59 -60 -61|- - - -|59 - -60 -61
+    24|-62 62 63 -|62 63 - 65|63 - 65 -65|-62 -63 -64 -65|- - - -|63 - -64 -
+    25|-66 66 67 -|66 67 - 69|67 - 69 -69|-66 -67 -68 -69|- - - -|67 - - -
+    26|-70 70 71 -|70 71 - 73|71 - 73 -73|-70 -71 -72 -73|- - - -|71 73 -72 -73
+    27|-74 74 75 -|74 75 - 77|75 - 77 -77|-74 -75 -76 -77|- - - -|75 77 -76 -
+    28|-78 78 79 -|78 79 - 81|79 - 81 -81|-78 -79 -80 -81|- - - -|79 81 - -
+    29|-82 82 83 -|82 83 - 85|83 - 85 -85|-82 -83 -84 -85|- - - -|83 - - -
+    30|-86 86 87 -|86 87 - 89|87 - 89 -89|-86 -87 -88 -89|- - - -|- 89 -88 -89
+    31|-90 90 91 -|90 91 - 93|91 - 93 -93|-90 -91 -92 -93|- - - -|- 93 -92 -
+    32|-94 94 95 -|94 95 - 97|95 - 97 -97|-94 -95 -96 -97|- - - -|- 97 - -
+    33|-98 98 99 -|98 99 - 101|99 - 101 -101|-98 -99 -100 -101|- - - -|- - - -
+    34|-102 102 103 -|102 103 - 105|103 - 105 -105|-102 -103 -104 -105|- - - -|- - - -
+}
+
+@setup frames
+test window-matrix-rows {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - 1 1 1 1|- - 1 - 3 4|- - - - - -|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- 1 1 1 1 1|- 1 - 3 4 5|- - - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 - 3 4 5 6|- - - - - -|1 1 - - 4 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|- 3 4 5 6 6|- - - - - -|1 1 - - 4 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|3 4 5 6 6 6|- - - - - -|1 1 - - 4 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|6 6 6 6 6 6|- - - - - -|1 1 - - 4 -
+    2 PRECEDING, 2 PRECEDING|- - 1 - 3 4|- - 1 - 3 4|- - - - - -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- 1 1 - 3 4|- 1 - 3 4 5|- - - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, CURRENT ROW|1 1 1 - 3 4|1 - 3 4 5 6|- - - 3 4 5|1 1 - 3 - -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 - 3 4|- 3 4 5 6 6|- - - 3 4 5|1 1 - 3 6 -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 - 3 4|3 4 5 6 6 6|- - - 3 4 5|1 1 - 3 6 -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 - 3 4|6 6 6 6 6 6|- - - 3 4 5|1 1 - 3 6 -
+    1 PRECEDING, 1 PRECEDING|- 1 - 3 4 5|- 1 - 3 4 5|- - - - - -|- 1 - - - -
+    1 PRECEDING, CURRENT ROW|1 1 - 3 4 5|1 - 3 4 5 6|- - 3 4 5 6|1 1 3 4 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 - 3 4 5|- 3 4 5 6 6|- - 3 4 5 6|1 1 3 4 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 - 3 4 5|3 4 5 6 6 6|- - 3 4 5 6|1 1 3 4 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 - 3 4 5|6 6 6 6 6 6|- - 3 4 5 6|1 1 3 4 - -
+    CURRENT ROW, CURRENT ROW|1 - 3 4 5 6|1 - 3 4 5 6|- - - - - -|1 - - - - -
+    CURRENT ROW, 1 FOLLOWING|1 - 3 4 5 6|- 3 4 5 6 6|- 3 4 5 6 -|1 - 4 5 - -
+    CURRENT ROW, 2 FOLLOWING|1 - 3 4 5 6|3 4 5 6 6 6|- 3 4 5 6 -|1 - 4 5 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 - 3 4 5 6|6 6 6 6 6 6|- 3 4 5 6 -|1 - 4 5 - -
+    1 FOLLOWING, 1 FOLLOWING|- 3 4 5 6 -|- 3 4 5 6 -|- - - - - -|- 3 - - - -
+    1 FOLLOWING, 2 FOLLOWING|- 3 4 5 6 -|3 4 5 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|- 3 4 5 6 -|6 6 6 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    2 FOLLOWING, 2 FOLLOWING|3 4 5 6 - -|3 4 5 6 - -|- - - - - -|3 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|3 4 5 6 - -|6 6 6 6 - -|4 5 6 - - -|3 4 6 - - -
+}
+
+@setup frames
+test window-matrix-rows-exclude-current-row {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - 1 1 1 1|- - 1 - 3 4|- - - - - -|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- 1 1 1 1 1|- 1 - 3 4 5|- - - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, CURRENT ROW|- 1 1 1 1 1|- 1 - 3 4 5|- - - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|- 1 1 1 1 1|- 3 4 5 6 5|- 3 - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|- 1 1 1 1 1|3 4 5 6 6 5|3 3 - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|- 1 1 1 1 1|6 6 6 6 6 5|3 3 - - - -|- 1 - - 4 -
+    2 PRECEDING, 2 PRECEDING|- - 1 - 3 4|- - 1 - 3 4|- - - - - -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- 1 1 - 3 4|- 1 - 3 4 5|- - - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, CURRENT ROW|- 1 1 - 3 4|- 1 - 3 4 5|- - - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, 1 FOLLOWING|- 1 1 - 3 4|- 3 4 5 6 5|- 3 - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, 2 FOLLOWING|- 1 1 - 3 4|3 4 5 6 6 5|3 3 - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, UNBOUNDED FOLLOWING|- 1 1 - 3 4|6 6 6 6 6 5|3 3 - 3 4 5|- 1 - 3 - -
+    1 PRECEDING, 1 PRECEDING|- 1 - 3 4 5|- 1 - 3 4 5|- - - - - -|- 1 - - - -
+    1 PRECEDING, CURRENT ROW|- 1 - 3 4 5|- 1 - 3 4 5|- - - - - -|- 1 - - - -
+    1 PRECEDING, 1 FOLLOWING|- 1 - 3 4 5|- 3 4 5 6 5|- 3 4 5 6 -|- 1 4 5 - -
+    1 PRECEDING, 2 FOLLOWING|- 1 - 3 4 5|3 4 5 6 6 5|3 3 4 5 6 -|- 1 4 5 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|- 1 - 3 4 5|6 6 6 6 6 5|3 3 4 5 6 -|- 1 4 5 - -
+    CURRENT ROW, CURRENT ROW|- - - - - -|- - - - - -|- - - - - -|- - - - - -
+    CURRENT ROW, 1 FOLLOWING|- 3 4 5 6 -|- 3 4 5 6 -|- - - - - -|- 3 - - - -
+    CURRENT ROW, 2 FOLLOWING|- 3 4 5 6 -|3 4 5 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|- 3 4 5 6 -|6 6 6 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    1 FOLLOWING, 1 FOLLOWING|- 3 4 5 6 -|- 3 4 5 6 -|- - - - - -|- 3 - - - -
+    1 FOLLOWING, 2 FOLLOWING|- 3 4 5 6 -|3 4 5 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|- 3 4 5 6 -|6 6 6 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    2 FOLLOWING, 2 FOLLOWING|3 4 5 6 - -|3 4 5 6 - -|- - - - - -|3 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|3 4 5 6 - -|6 6 6 6 - -|4 5 6 - - -|3 4 6 - - -
+}
+
+@setup frames
+test window-matrix-rows-exclude-group {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - 1 1 1 1|- - 1 - 3 4|- - - - - -|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- 1 1 1 1 1|- 1 - 3 4 5|- - - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, CURRENT ROW|- 1 1 1 1 1|- 1 - 3 4 5|- - - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|- 1 1 1 1 1|- 3 4 5 6 5|- 3 - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|- 1 1 1 1 1|3 4 5 6 6 5|3 3 - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|- 1 1 1 1 1|6 6 6 6 6 5|3 3 - - - -|- 1 - - 4 -
+    2 PRECEDING, 2 PRECEDING|- - 1 - 3 4|- - 1 - 3 4|- - - - - -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- 1 1 - 3 4|- 1 - 3 4 5|- - - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, CURRENT ROW|- 1 1 - 3 4|- 1 - 3 4 5|- - - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, 1 FOLLOWING|- 1 1 - 3 4|- 3 4 5 6 5|- 3 - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, 2 FOLLOWING|- 1 1 - 3 4|3 4 5 6 6 5|3 3 - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, UNBOUNDED FOLLOWING|- 1 1 - 3 4|6 6 6 6 6 5|3 3 - 3 4 5|- 1 - 3 - -
+    1 PRECEDING, 1 PRECEDING|- 1 - 3 4 5|- 1 - 3 4 5|- - - - - -|- 1 - - - -
+    1 PRECEDING, CURRENT ROW|- 1 - 3 4 5|- 1 - 3 4 5|- - - - - -|- 1 - - - -
+    1 PRECEDING, 1 FOLLOWING|- 1 - 3 4 5|- 3 4 5 6 5|- 3 4 5 6 -|- 1 4 5 - -
+    1 PRECEDING, 2 FOLLOWING|- 1 - 3 4 5|3 4 5 6 6 5|3 3 4 5 6 -|- 1 4 5 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|- 1 - 3 4 5|6 6 6 6 6 5|3 3 4 5 6 -|- 1 4 5 - -
+    CURRENT ROW, CURRENT ROW|- - - - - -|- - - - - -|- - - - - -|- - - - - -
+    CURRENT ROW, 1 FOLLOWING|- 3 4 5 6 -|- 3 4 5 6 -|- - - - - -|- 3 - - - -
+    CURRENT ROW, 2 FOLLOWING|- 3 4 5 6 -|3 4 5 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|- 3 4 5 6 -|6 6 6 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    1 FOLLOWING, 1 FOLLOWING|- 3 4 5 6 -|- 3 4 5 6 -|- - - - - -|- 3 - - - -
+    1 FOLLOWING, 2 FOLLOWING|- 3 4 5 6 -|3 4 5 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|- 3 4 5 6 -|6 6 6 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    2 FOLLOWING, 2 FOLLOWING|3 4 5 6 - -|3 4 5 6 - -|- - - - - -|3 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|3 4 5 6 - -|6 6 6 6 - -|4 5 6 - - -|3 4 6 - - -
+}
+
+@setup frames
+test window-matrix-rows-exclude-ties {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS s, nth_value(x, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k, id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - 1 1 1 1|- - 1 - 3 4|- - - - - -|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- 1 1 1 1 1|- 1 - 3 4 5|- - - - - -|- 1 - - 4 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 - 3 4 5 6|- - - - - -|1 1 - - 4 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|- 3 4 5 6 6|- - - - - -|1 1 - - 4 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|3 4 5 6 6 6|- - - - - -|1 1 - - 4 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|6 6 6 6 6 6|- - - - - -|1 1 - - 4 -
+    2 PRECEDING, 2 PRECEDING|- - 1 - 3 4|- - 1 - 3 4|- - - - - -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- 1 1 - 3 4|- 1 - 3 4 5|- - - 3 4 5|- 1 - 3 - -
+    2 PRECEDING, CURRENT ROW|1 1 1 - 3 4|1 - 3 4 5 6|- - - 3 4 5|1 1 - 3 - -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 - 3 4|- 3 4 5 6 6|- - - 3 4 5|1 1 - 3 6 -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 - 3 4|3 4 5 6 6 6|- - - 3 4 5|1 1 - 3 6 -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 - 3 4|6 6 6 6 6 6|- - - 3 4 5|1 1 - 3 6 -
+    1 PRECEDING, 1 PRECEDING|- 1 - 3 4 5|- 1 - 3 4 5|- - - - - -|- 1 - - - -
+    1 PRECEDING, CURRENT ROW|1 1 - 3 4 5|1 - 3 4 5 6|- - 3 4 5 6|1 1 3 4 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 - 3 4 5|- 3 4 5 6 6|- - 3 4 5 6|1 1 3 4 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 - 3 4 5|3 4 5 6 6 6|- - 3 4 5 6|1 1 3 4 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 - 3 4 5|6 6 6 6 6 6|- - 3 4 5 6|1 1 3 4 - -
+    CURRENT ROW, CURRENT ROW|1 - 3 4 5 6|1 - 3 4 5 6|- - - - - -|1 - - - - -
+    CURRENT ROW, 1 FOLLOWING|1 - 3 4 5 6|- 3 4 5 6 6|- 3 4 5 6 -|1 - 4 5 - -
+    CURRENT ROW, 2 FOLLOWING|1 - 3 4 5 6|3 4 5 6 6 6|- 3 4 5 6 -|1 - 4 5 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 - 3 4 5 6|6 6 6 6 6 6|- 3 4 5 6 -|1 - 4 5 - -
+    1 FOLLOWING, 1 FOLLOWING|- 3 4 5 6 -|- 3 4 5 6 -|- - - - - -|- 3 - - - -
+    1 FOLLOWING, 2 FOLLOWING|- 3 4 5 6 -|3 4 5 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|- 3 4 5 6 -|6 6 6 6 6 -|3 4 5 6 - -|- 3 5 6 - -
+    2 FOLLOWING, 2 FOLLOWING|3 4 5 6 - -|3 4 5 6 - -|- - - - - -|3 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|3 4 5 6 - -|6 6 6 6 - -|4 5 6 - - -|3 4 6 - - -
+}
+
+@setup frames
+test window-matrix-groups {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 PRECEDING)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 2 FOLLOWING)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND 2 FOLLOWING)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 1 2|- - - - 1 1|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 1 2 2 4 -|1 1 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|2 2 4 4 - -|1 1 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|4 4 - - - -|1 1 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|- - - - - -|1 1 1 1 1 1|1 1 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 1 2|- - - - 1 2|- - - - 1 2|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 1 2|- - 1 1 2 4|- - 1 1 1 2|- - 1 1 2 -
+    2 PRECEDING, CURRENT ROW|1 1 1 1 1 2|1 1 2 2 4 -|1 1 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 1 1 2|2 2 4 4 - -|1 1 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 1 1 2|4 4 - - - -|1 1 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 2|- - - - - -|1 1 1 1 1 2|1 1 1 1 2 -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 2 4|- - 1 1 2 4|- - 1 1 2 -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|1 1 1 1 2 4|1 1 2 2 4 -|1 1 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 1 1 2 4|2 2 4 4 - -|1 1 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 1 1 2 4|4 4 - - - -|1 1 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 2 4|- - - - - -|1 1 1 1 2 -|1 1 1 1 - -
+    CURRENT ROW, CURRENT ROW|1 1 2 2 4 -|1 1 2 2 4 -|1 1 2 2 - -|1 1 2 2 - -
+    CURRENT ROW, 1 FOLLOWING|1 1 2 2 4 -|2 2 4 4 - -|1 1 2 2 - -|1 1 2 2 - -
+    CURRENT ROW, 2 FOLLOWING|1 1 2 2 4 -|4 4 - - - -|1 1 2 2 - -|1 1 2 2 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 1 2 2 4 -|- - - - - -|1 1 2 2 - -|1 1 2 2 - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|4 4 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|4 4 - - - -|4 4 - - - -|- - - - - -|4 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 - - - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-groups-exclude-current-row {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 1 2|- - - - 1 1|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 1 2 2 2 4|- - 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|2 2 4 4 - 4|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|4 4 - - - 4|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|- - - - - 4|2 2 1 1 1 1|1 1 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 1 2|- - - - 1 2|- - - - 1 2|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 1 2|- - 1 1 2 4|- - 1 1 1 2|- - 1 1 2 -
+    2 PRECEDING, CURRENT ROW|1 1 1 1 1 2|1 1 2 2 2 4|- - 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 1 1 2|2 2 4 4 - 4|2 2 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 1 1 2|4 4 - - - 4|2 2 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 2|- - - - - 4|2 2 1 1 1 2|1 1 1 1 2 -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 2 4|- - 1 1 2 4|- - 1 1 2 -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|1 1 1 1 2 4|1 1 2 2 2 4|- - 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 1 1 2 4|2 2 4 4 - 4|2 2 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 1 1 2 4|4 4 - - - 4|2 2 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 2 4|- - - - - 4|2 2 1 1 2 -|1 1 1 1 - -
+    CURRENT ROW, CURRENT ROW|1 1 2 2 - -|1 1 2 2 - -|- - - - - -|1 1 - - - -
+    CURRENT ROW, 1 FOLLOWING|1 1 2 2 - -|2 2 4 4 - -|2 2 4 4 - -|1 1 4 4 - -
+    CURRENT ROW, 2 FOLLOWING|1 1 2 2 - -|4 4 - - - -|2 2 4 4 - -|1 1 4 4 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 1 2 2 - -|- - - - - -|2 2 4 4 - -|1 1 4 4 - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|4 4 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|4 4 - - - -|4 4 - - - -|- - - - - -|4 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 - - - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-groups-exclude-group {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 1 2|- - - - 1 1|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|2 2 1 1 1 1|2 2 4 4 - 4|2 2 1 1 1 1|2 2 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|2 2 1 1 1 1|4 4 - - - 4|2 2 1 1 1 1|2 2 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|2 2 1 1 1 1|- - - - - 4|2 2 1 1 1 1|2 2 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 1 2|- - - - 1 2|- - - - 1 2|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 1 2|- - 1 1 2 4|- - 1 1 1 2|- - 1 1 2 -
+    2 PRECEDING, CURRENT ROW|- - 1 1 1 2|- - 1 1 2 4|- - 1 1 1 2|- - 1 1 2 -
+    2 PRECEDING, 1 FOLLOWING|2 2 1 1 1 2|2 2 4 4 - 4|2 2 1 1 1 2|2 2 1 1 2 -
+    2 PRECEDING, 2 FOLLOWING|2 2 1 1 1 2|4 4 - - - 4|2 2 1 1 1 2|2 2 1 1 2 -
+    2 PRECEDING, UNBOUNDED FOLLOWING|2 2 1 1 1 2|- - - - - 4|2 2 1 1 1 2|2 2 1 1 2 -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 2 4|- - 1 1 2 4|- - 1 1 2 -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|- - 1 1 2 4|- - 1 1 2 4|- - 1 1 2 -|- - 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|2 2 1 1 2 4|2 2 4 4 - 4|2 2 1 1 2 -|2 2 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|2 2 1 1 2 4|4 4 - - - 4|2 2 1 1 2 -|2 2 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|2 2 1 1 2 4|- - - - - 4|2 2 1 1 2 -|2 2 1 1 - -
+    CURRENT ROW, CURRENT ROW|- - - - - -|- - - - - -|- - - - - -|- - - - - -
+    CURRENT ROW, 1 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    CURRENT ROW, 2 FOLLOWING|2 2 4 4 - -|4 4 - - - -|2 2 - - - -|2 2 - - - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|4 4 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|4 4 - - - -|4 4 - - - -|- - - - - -|4 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 - - - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-groups-exclude-ties {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 1 2|- - - - 1 1|- - - - - -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 1 2 2 4 -|- - 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|2 2 4 4 - -|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|4 4 - - - -|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|- - - - - -|2 2 1 1 1 1|1 1 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 1 2|- - - - 1 2|- - - - 1 2|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 1 2|- - 1 1 2 4|- - 1 1 1 2|- - 1 1 2 -
+    2 PRECEDING, CURRENT ROW|1 1 1 1 1 2|1 1 2 2 4 -|- - 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 1 1 2|2 2 4 4 - -|2 2 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 1 1 2|4 4 - - - -|2 2 1 1 1 2|1 1 1 1 2 -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 2|- - - - - -|2 2 1 1 1 2|1 1 1 1 2 -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 2 4|- - 1 1 2 4|- - 1 1 2 -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|1 1 1 1 2 4|1 1 2 2 4 -|- - 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 1 1 2 4|2 2 4 4 - -|2 2 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 1 1 2 4|4 4 - - - -|2 2 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 2 4|- - - - - -|2 2 1 1 2 -|1 1 1 1 - -
+    CURRENT ROW, CURRENT ROW|1 1 2 2 4 -|1 1 2 2 4 -|- - - - - -|1 1 - - - -
+    CURRENT ROW, 1 FOLLOWING|1 1 2 2 4 -|2 2 4 4 - -|2 2 4 4 - -|1 1 4 4 - -
+    CURRENT ROW, 2 FOLLOWING|1 1 2 2 4 -|4 4 - - - -|2 2 4 4 - -|1 1 4 4 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 1 2 2 4 -|- - - - - -|2 2 4 4 - -|1 1 4 4 - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|4 4 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|4 4 - - - -|4 4 - - - -|- - - - - -|4 4 - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 - - - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-range {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 PRECEDING)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 1 FOLLOWING)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND 2 FOLLOWING)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 2 -|- - - - 1 1|- - - - 2 -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 -|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 1 2 2 4 -|1 1 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|2 2 2 2 4 -|1 1 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|2 2 4 4 4 -|1 1 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|- - - - - -|1 1 1 1 1 1|1 1 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 2 -|- - - - 2 -|- - - - 2 -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 - -
+    2 PRECEDING, CURRENT ROW|1 1 1 1 2 -|1 1 2 2 4 -|1 1 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 1 2 -|2 2 2 2 4 -|1 1 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 1 2 -|2 2 4 4 4 -|1 1 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 2 -|- - - - - -|1 1 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|1 1 1 1 4 -|1 1 2 2 4 -|1 1 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 1 1 4 -|2 2 2 2 4 -|1 1 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 1 1 4 -|2 2 4 4 4 -|1 1 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 4 -|- - - - - -|1 1 1 1 - -|1 1 1 1 - -
+    CURRENT ROW, CURRENT ROW|1 1 2 2 4 -|1 1 2 2 4 -|1 1 2 2 - -|1 1 2 2 - -
+    CURRENT ROW, 1 FOLLOWING|1 1 2 2 4 -|2 2 2 2 4 -|1 1 2 2 - -|1 1 2 2 - -
+    CURRENT ROW, 2 FOLLOWING|1 1 2 2 4 -|2 2 4 4 4 -|1 1 2 2 - -|1 1 2 2 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 1 2 2 4 -|- - - - - -|1 1 2 2 - -|1 1 2 2 - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 - - - -|2 2 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|- - 4 4 - -|- - 4 4 - -|- - - - - -|- - - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 4 4 - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-range-exclude-current-row {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 2 4|- - - - 1 1|- - - - 2 -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 1 2 2 2 4|- - 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|2 2 2 2 2 4|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|2 2 4 4 2 4|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|- - - - - 4|2 2 1 1 1 1|1 1 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 2 -|- - - - 2 -|- - - - 2 -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 - -
+    2 PRECEDING, CURRENT ROW|1 1 1 1 2 -|1 1 2 2 2 -|- - 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 1 2 -|2 2 2 2 2 -|2 2 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 1 2 -|2 2 4 4 2 -|2 2 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 2 -|- - - - - -|2 2 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|1 1 1 1 - -|1 1 2 2 - -|- - 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 1 1 - -|2 2 2 2 - -|2 2 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 1 1 - -|2 2 4 4 - -|2 2 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 - -|- - - - - -|2 2 1 1 - -|1 1 1 1 - -
+    CURRENT ROW, CURRENT ROW|1 1 2 2 - -|1 1 2 2 - -|- - - - - -|1 1 - - - -
+    CURRENT ROW, 1 FOLLOWING|1 1 2 2 - -|2 2 2 2 - -|2 2 - - - -|1 1 - - - -
+    CURRENT ROW, 2 FOLLOWING|1 1 2 2 - -|2 2 4 4 - -|2 2 4 4 - -|1 1 4 4 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 1 2 2 - -|- - - - - -|2 2 4 4 - -|1 1 4 4 - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 - - - -|2 2 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|- - 4 4 - -|- - 4 4 - -|- - - - - -|- - - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 4 4 - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-range-exclude-group {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE GROUP)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE GROUP)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 2 4|- - - - 1 1|- - - - 2 -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|- - 1 1 1 1|- - 1 1 2 4|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|2 2 1 1 1 1|2 2 1 1 2 4|2 2 1 1 1 1|2 2 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|2 2 1 1 1 1|2 2 4 4 2 4|2 2 1 1 1 1|2 2 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|2 2 1 1 1 1|- - - - - 4|2 2 1 1 1 1|2 2 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 2 -|- - - - 2 -|- - - - 2 -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 - -
+    2 PRECEDING, CURRENT ROW|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 - -
+    2 PRECEDING, 1 FOLLOWING|2 2 1 1 2 -|2 2 1 1 2 -|2 2 1 1 2 -|2 2 1 1 - -
+    2 PRECEDING, 2 FOLLOWING|2 2 1 1 2 -|2 2 4 4 2 -|2 2 1 1 2 -|2 2 1 1 - -
+    2 PRECEDING, UNBOUNDED FOLLOWING|2 2 1 1 2 -|- - - - - -|2 2 1 1 2 -|2 2 1 1 - -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|2 2 1 1 - -|2 2 1 1 - -|2 2 1 1 - -|2 2 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|2 2 1 1 - -|2 2 4 4 - -|2 2 1 1 - -|2 2 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|2 2 1 1 - -|- - - - - -|2 2 1 1 - -|2 2 1 1 - -
+    CURRENT ROW, CURRENT ROW|- - - - - -|- - - - - -|- - - - - -|- - - - - -
+    CURRENT ROW, 1 FOLLOWING|2 2 - - - -|2 2 - - - -|2 2 - - - -|2 2 - - - -
+    CURRENT ROW, 2 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 - - - -|2 2 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|- - 4 4 - -|- - 4 4 - -|- - - - - -|- - - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 4 4 - -|- - - - - -|- - - - - -|4 4 - - - -
+}
+
+@setup frames
+test window-matrix-range-exclude-ties {
+    SELECT frame, string_agg(coalesce((f)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((l)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((s)::text, '-'), ' ' ORDER BY id), string_agg(coalesce((n_k)::text, '-'), ' ' ORDER BY id) FROM (
+        SELECT 1 AS n, 'UNBOUNDED PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 2 AS n, 'UNBOUNDED PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 3 AS n, 'UNBOUNDED PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 4 AS n, 'UNBOUNDED PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 5 AS n, 'UNBOUNDED PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 6 AS n, 'UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 7 AS n, '2 PRECEDING, 2 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 8 AS n, '2 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 9 AS n, '2 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 10 AS n, '2 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 11 AS n, '2 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 12 AS n, '2 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 13 AS n, '1 PRECEDING, 1 PRECEDING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE TIES)
+        UNION ALL SELECT 14 AS n, '1 PRECEDING, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 15 AS n, '1 PRECEDING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 16 AS n, '1 PRECEDING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 17 AS n, '1 PRECEDING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 18 AS n, 'CURRENT ROW, CURRENT ROW' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES)
+        UNION ALL SELECT 19 AS n, 'CURRENT ROW, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 20 AS n, 'CURRENT ROW, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 21 AS n, 'CURRENT ROW, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 22 AS n, '1 FOLLOWING, 1 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 1 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 23 AS n, '1 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 24 AS n, '1 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 25 AS n, '2 FOLLOWING, 2 FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES)
+        UNION ALL SELECT 26 AS n, '2 FOLLOWING, UNBOUNDED FOLLOWING' AS frame, id, first_value(k) OVER w AS f, last_value(k) OVER w AS l, nth_value(k, 2) OVER w AS s, nth_value(k, k) OVER w AS n_k FROM wf WINDOW w AS (ORDER BY k RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+    ) q GROUP BY n, frame ORDER BY n;
+}
+expect {
+    UNBOUNDED PRECEDING, 2 PRECEDING|- - - - 1 1|- - - - 2 -|- - - - 1 1|- - - - 2 -
+    UNBOUNDED PRECEDING, 1 PRECEDING|- - 1 1 1 1|- - 1 1 2 -|- - 1 1 1 1|- - 1 1 2 -
+    UNBOUNDED PRECEDING, CURRENT ROW|1 1 1 1 1 1|1 1 2 2 4 -|- - 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 1 FOLLOWING|1 1 1 1 1 1|2 2 2 2 4 -|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, 2 FOLLOWING|1 1 1 1 1 1|2 2 4 4 4 -|2 2 1 1 1 1|1 1 1 1 2 -
+    UNBOUNDED PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 1 1|- - - - - -|2 2 1 1 1 1|1 1 1 1 2 -
+    2 PRECEDING, 2 PRECEDING|- - - - 2 -|- - - - 2 -|- - - - 2 -|- - - - - -
+    2 PRECEDING, 1 PRECEDING|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 2 -|- - 1 1 - -
+    2 PRECEDING, CURRENT ROW|1 1 1 1 2 -|1 1 2 2 4 -|- - 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, 1 FOLLOWING|1 1 1 1 2 -|2 2 2 2 4 -|2 2 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, 2 FOLLOWING|1 1 1 1 2 -|2 2 4 4 4 -|2 2 1 1 2 -|1 1 1 1 - -
+    2 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 2 -|- - - - - -|2 2 1 1 2 -|1 1 1 1 - -
+    1 PRECEDING, 1 PRECEDING|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -|- - 1 1 - -
+    1 PRECEDING, CURRENT ROW|1 1 1 1 4 -|1 1 2 2 4 -|- - 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, 1 FOLLOWING|1 1 1 1 4 -|2 2 2 2 4 -|2 2 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, 2 FOLLOWING|1 1 1 1 4 -|2 2 4 4 4 -|2 2 1 1 - -|1 1 1 1 - -
+    1 PRECEDING, UNBOUNDED FOLLOWING|1 1 1 1 4 -|- - - - - -|2 2 1 1 - -|1 1 1 1 - -
+    CURRENT ROW, CURRENT ROW|1 1 2 2 4 -|1 1 2 2 4 -|- - - - - -|1 1 - - - -
+    CURRENT ROW, 1 FOLLOWING|1 1 2 2 4 -|2 2 2 2 4 -|2 2 - - - -|1 1 - - - -
+    CURRENT ROW, 2 FOLLOWING|1 1 2 2 4 -|2 2 4 4 4 -|2 2 4 4 - -|1 1 4 4 - -
+    CURRENT ROW, UNBOUNDED FOLLOWING|1 1 2 2 4 -|- - - - - -|2 2 4 4 - -|1 1 4 4 - -
+    1 FOLLOWING, 1 FOLLOWING|2 2 - - - -|2 2 - - - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, 2 FOLLOWING|2 2 4 4 - -|2 2 4 4 - -|2 2 - - - -|2 2 - - - -
+    1 FOLLOWING, UNBOUNDED FOLLOWING|2 2 4 4 - -|- - - - - -|2 2 - - - -|2 2 - - - -
+    2 FOLLOWING, 2 FOLLOWING|- - 4 4 - -|- - 4 4 - -|- - - - - -|- - - - - -
+    2 FOLLOWING, UNBOUNDED FOLLOWING|4 4 4 4 - -|- - - - - -|- - - - - -|4 4 - - - -
+}

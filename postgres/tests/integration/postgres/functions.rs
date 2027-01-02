@@ -427,7 +427,7 @@ fn test_pg_setting_change_stays_when_its_statement_is_reset_after_a_row(db: Temp
 }
 
 /// The SQLSTATE of the error of `sql`, from its prepare or from its run.
-fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
+pub(super) fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
     let error = match conn.prepare(sql) {
         Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql),
         Err(error) => error,
@@ -676,13 +676,6 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         let stmt = conn.prepare(sql).unwrap();
         assert_eq!(stmt.get_column_name(0), expected, "{sql}");
     }
-}
-
-/// tursopg has no pg_backend_pid. PostgreSQL 18.7 gives the backend's process id.
-#[turso_macros::test(mvcc)]
-fn test_pg_backend_pid_is_refused(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    assert_eq!(sqlstate_of(&conn, "SELECT pg_backend_pid()"), "0A000");
 }
 
 /// `pg_get_expr` of `indexprs` names the columns of the given relation. PostgreSQL 18.7
@@ -1197,4 +1190,18 @@ fn test_pg_percentile_fraction_is_a_parameter(db: TempDatabase) {
             .contains("percentile value 1.5 is not between 0 and 1"),
         "{error}"
     );
+}
+
+/// Two sessions on one thread each have their own random generator.
+#[turso_macros::test(mvcc)]
+fn setseed_does_not_change_random_of_another_session(db: TempDatabase) {
+    let random = |conn: &PgConnection| {
+        let mut stmt = conn.prepare("SELECT random()").unwrap();
+        stmt.run_collect_rows().unwrap()
+    };
+    let [a, b] = [db.connect_postgres(), db.connect_postgres()];
+    a.execute("SELECT setseed(0.5)").unwrap();
+    random(&b);
+    // PostgreSQL gives this number first after setseed(0.5).
+    assert_eq!(random(&a), [[Value::from_f64(0.9851677175347999)]]);
 }

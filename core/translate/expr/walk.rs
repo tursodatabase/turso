@@ -144,6 +144,8 @@ macro_rules! define_walk_expr {
                                 }
                             }
                             ast::Expr::InList { lhs, rhs, .. } => {
+                                // The list can be long, so the stack grows only one time.
+                                stack.reserve_exact(rhs.len() + 1);
                                 for expr in rhs.$iter().rev() {
                                     stack.push(WalkItem::Expr(expr));
                                 }
@@ -465,6 +467,7 @@ pub fn expr_references_any_subquery(expr: &ast::Expr) -> bool {
 pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableReferences) -> bool {
     let mut has_outer_ref = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
+        has_outer_ref |= expr.is_aggregate_of_enclosing_query();
         if let ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } = expr {
             has_outer_ref |= table_references
                 .find_outer_query_ref_by_internal_id(*table)
@@ -494,7 +497,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, ctx: &ExprContext) 
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         if let ast::Expr::Typed(typed) = expr {
-            can_fail |= typed_node_can_fail(typed, ctx.catalog().typer());
+            can_fail |= ctx.catalog().typer().node_properties(typed).can_fail;
         }
         if let ast::Expr::Column { table, column, .. } = expr {
             can_fail |= virtual_column_read_can_fail(*table, *column, ctx);
@@ -549,50 +552,6 @@ fn virtual_column_read_can_fail(
     .unwrap_or(false)
 }
 
-/// Whether a typed node can fail for some values. Its sub-expressions are checked separately.
-fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTyper) -> bool {
-    match typed {
-        // The input function refuses text that is not a valid value.
-        ast::Typed::CoerceViaIo { .. } | ast::Typed::ArrayCoerce { .. } => true,
-        // The constraints of the domain refuse some values.
-        ast::Typed::CoerceToDomain { .. } => true,
-        // The sub-arrays must have the same dimensions.
-        ast::Typed::Array { multidims, .. } => *multidims,
-        // The rows that are arrays must have the same dimensions.
-        ast::Typed::ArraySubLink { .. } => true,
-        // The body can be any expression. Inlining replaces this node before the planner asks.
-        ast::Typed::InlinableCall { .. } => true,
-        // A call fails for some values when its function is not leakproof.
-        ast::Typed::Func { .. }
-        | ast::Typed::Op { .. }
-        | ast::Typed::DistinctFrom { .. }
-        | ast::Typed::NullIf { .. }
-        | ast::Typed::ScalarArrayOp { .. }
-        | ast::Typed::Aggregate { .. }
-        | ast::Typed::MinMax { .. }
-        | ast::Typed::RowCompare { .. } => typed
-            .functions()
-            .iter()
-            .any(|function| !typer.function_info(*function).leakproof),
-        // These nodes call no function.
-        ast::Typed::Const { .. }
-        | ast::Typed::Param { .. }
-        | ast::Typed::ExecParam { .. }
-        | ast::Typed::Relabel { .. }
-        | ast::Typed::Collate { .. }
-        | ast::Typed::Case { .. }
-        | ast::Typed::CaseTest { .. }
-        | ast::Typed::CoerceToDomainValue { .. }
-        | ast::Typed::Row { .. }
-        | ast::Typed::WholeRow { .. }
-        | ast::Typed::Coalesce { .. }
-        | ast::Typed::BooleanTest { .. }
-        | ast::Typed::RowNullTest { .. }
-        | ast::Typed::SqlValueFunction { .. }
-        | ast::Typed::SubscriptingRef { .. } => false,
-    }
-}
-
 /// Whether `expr` is nondeterministic: it calls a scalar function that is not
 /// deterministic, so two evaluations of `expr` can give different values, in
 /// one statement or in two. A stable function counts here, and does not for
@@ -610,7 +569,7 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
         &resolver.catalog,
         is_nondeterministic_scalar_like_function,
         |typed| {
-            typed_node_volatility(typed, resolver.catalog.typer())
+            resolver.catalog.typer().node_properties(typed).volatility
                 != crate::dialect::FunctionVolatility::Immutable
         },
     )
@@ -626,7 +585,7 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
     expr_contains_function(expr, &resolver.catalog, is_volatile_function, |typed| {
-        typed_node_volatility(typed, resolver.catalog.typer())
+        resolver.catalog.typer().node_properties(typed).volatility
             == crate::dialect::FunctionVolatility::Volatile
     })
 }
@@ -660,6 +619,17 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 
         _ => !func.is_deterministic(),
     }
+}
+
+/// Whether `part` is equivalent to `expr` or to an expression in it.
+pub(in crate::translate) fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= exprs_are_equivalent(e, part);
+        Ok(WalkControl::Continue)
+    })
+    .expect("walking an expression cannot fail");
+    found
 }
 
 /// Whether the expression calls a function that `matches_function` accepts, or has a typed node
@@ -711,75 +681,6 @@ pub(super) fn expr_contains_function(
     })?;
 
     Ok(found)
-}
-
-/// The volatility of the functions that a typed node runs itself. Its sub-expressions are checked
-/// separately.
-pub(crate) fn typed_node_volatility(
-    typed: &ast::Typed,
-    typer: &dyn crate::dialect::DialectTyper,
-) -> crate::dialect::FunctionVolatility {
-    use crate::dialect::FunctionVolatility;
-    match typed {
-        // These read the clock or the session and keep one value per statement, so they are
-        // stable.
-        ast::Typed::SqlValueFunction { .. } => FunctionVolatility::Stable,
-        // A CoerceViaIO is as volatile as the less constant of its two functions.
-        ast::Typed::CoerceViaIo { source, ty, .. } => {
-            let io = typer.io_coercion(*source, *ty);
-            max_volatility(
-                typer.function_info(io.output).volatility,
-                typer.function_info(io.input).volatility,
-            )
-        }
-        ast::Typed::Func { function, .. }
-        | ast::Typed::Op { function, .. }
-        | ast::Typed::DistinctFrom { function, .. }
-        | ast::Typed::NullIf { function, .. }
-        | ast::Typed::Aggregate { function, .. }
-        | ast::Typed::ScalarArrayOp { function, .. }
-        | ast::Typed::MinMax {
-            compare: function, ..
-        } => typer.function_info(*function).volatility,
-        ast::Typed::RowCompare { compares, .. } => compares
-            .iter()
-            .map(|function| typer.function_info(*function).volatility)
-            .fold(FunctionVolatility::Immutable, max_volatility),
-        // These nodes run no function of their own. PostgreSQL also ignores domain checks here.
-        ast::Typed::Const { .. }
-        | ast::Typed::CoerceToDomain { .. }
-        | ast::Typed::CoerceToDomainValue { .. }
-        | ast::Typed::Param { .. }
-        | ast::Typed::ExecParam { .. }
-        | ast::Typed::Relabel { .. }
-        | ast::Typed::ArrayCoerce { .. }
-        | ast::Typed::Collate { .. }
-        | ast::Typed::Case { .. }
-        | ast::Typed::CaseTest { .. }
-        | ast::Typed::Array { .. }
-        | ast::Typed::Row { .. }
-        | ast::Typed::WholeRow { .. }
-        | ast::Typed::Coalesce { .. }
-        | ast::Typed::BooleanTest { .. }
-        | ast::Typed::RowNullTest { .. }
-        | ast::Typed::SubscriptingRef { .. }
-        | ast::Typed::ArraySubLink { .. }
-        // The body, a sub-expression of the node, runs the code.
-        | ast::Typed::InlinableCall { .. } => FunctionVolatility::Immutable,
-    }
-}
-
-/// The volatility of an expression that runs functions of volatility `left` and `right`.
-fn max_volatility(
-    left: crate::dialect::FunctionVolatility,
-    right: crate::dialect::FunctionVolatility,
-) -> crate::dialect::FunctionVolatility {
-    use crate::dialect::FunctionVolatility::*;
-    match (left, right) {
-        (Volatile, _) | (_, Volatile) => Volatile,
-        (Stable, _) | (_, Stable) => Stable,
-        (Immutable, Immutable) => Immutable,
-    }
 }
 
 #[cfg(test)]
@@ -852,16 +753,5 @@ mod tests {
         pre.sort();
         post.sort();
         assert_eq!(pre, post);
-    }
-
-    /// A cast through text is as constant as the less constant of its output and input functions.
-    #[test]
-    fn a_cast_through_text_is_as_constant_as_its_functions() {
-        use crate::dialect::FunctionVolatility::*;
-        assert_eq!(max_volatility(Immutable, Immutable), Immutable);
-        assert_eq!(max_volatility(Stable, Immutable), Stable);
-        assert_eq!(max_volatility(Immutable, Stable), Stable);
-        assert_eq!(max_volatility(Stable, Volatile), Volatile);
-        assert_eq!(max_volatility(Volatile, Immutable), Volatile);
     }
 }

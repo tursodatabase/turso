@@ -40,7 +40,7 @@ use crate::{
             bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
             walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
-        optimizer::optimize_select_plan,
+        optimizer::{debug_assert_no_untyped_nodes, optimize_select_plan},
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
             JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
@@ -263,6 +263,7 @@ pub(super) fn plan_select_arm(
         non_from_clause_subqueries,
         aggregates,
         values,
+        window,
         ..
     } = plan;
     let exprs = where_clause
@@ -278,6 +279,7 @@ pub(super) fn plan_select_arm(
         .chain(limit.iter_mut().map(|e| &mut **e))
         .chain(offset.iter_mut().map(|e| &mut **e))
         .chain(values.iter_mut().flatten().map(|e| &mut **e))
+        .chain(window.iter_mut().flat_map(|w| w.frame.offsets_mut()))
         // The aggregates of enclosing queries are not in this query's
         // expressions, and the copies in the list must get the same
         // registers as the expressions they were copied from.
@@ -295,6 +297,7 @@ pub(super) fn plan_select_arm(
         table_references,
         resolver,
     )?;
+    share_offset_subqueries_with_inner_windows(plan)?;
 
     assign_select_subquery_eval_phases(plan)?;
     save_group_values_of_direct_arguments(plan)?;
@@ -307,6 +310,43 @@ pub(super) fn plan_select_arm(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
     )?;
+    Ok(())
+}
+
+/// A query with several windows has one plan for each window, one inside the other. When two
+/// windows read the same subquery in a frame offset, the outer plan computes it. Tells the inner
+/// plans where the result is. Example: `lag(a) OVER w, sum(a) OVER w` with
+/// `w AS (ORDER BY a ROWS (SELECT 1) PRECEDING)`.
+fn share_offset_subqueries_with_inner_windows(plan: &mut SelectPlan) -> Result<()> {
+    let planned = &plan.non_from_clause_subqueries;
+    if plan.window.is_none() || planned.is_empty() {
+        return Ok(());
+    }
+    let mut tables = &mut plan.table_references;
+    while let Some(Table::FromClauseSubquery(inner)) =
+        tables.joined_tables_mut().first_mut().map(|t| &mut t.table)
+    {
+        let Plan::Select(inner) = Arc::make_mut(inner).plan.as_mut() else {
+            break;
+        };
+        let Some(window) = &mut inner.window else {
+            break;
+        };
+        for offset in window.frame.offsets_mut() {
+            walk_expr_mut(offset, &mut |e: &mut ast::Expr| {
+                if let ast::Expr::SubqueryResult {
+                    subquery_id,
+                    query_type,
+                    ..
+                } = e
+                {
+                    read_planned_subquery(*subquery_id, query_type, planned);
+                }
+                Ok(WalkControl::Continue)
+            })?;
+        }
+        tables = &mut inner.table_references;
+    }
     Ok(())
 }
 
@@ -383,12 +423,17 @@ fn plan_subquery_result(
     }
     if let Some(index) = bound.iter().position(|s| s.internal_id == *subquery_id) {
         let mut subquery = bound.remove(index);
-        // The typer wrote the IN comparison into the node after name binding listed the subquery.
-        if let (SubqueryType::In { tests, .. }, SubqueryType::In { tests: bound, .. }) =
-            (&mut *query_type, &mut subquery.query_type)
-        {
-            *bound = std::mem::take(tests);
-        }
+        turso_assert!(
+            std::mem::discriminant(query_type) == std::mem::discriminant(&subquery.query_type)
+                || matches!(
+                    (&subquery.query_type, &*query_type),
+                    (SubqueryType::RowValue { .. }, SubqueryType::In { .. })
+                ),
+            "the typer changes the kind of a subquery only from a row value to an IN"
+        );
+        // Name binding lists the subquery before the typer changes the node: the typer writes the
+        // tests of an IN, and makes the row value of `x < ANY (SELECT ..)` an IN.
+        subquery.query_type = query_type.clone();
         plan_bound_subquery(
             program,
             &mut subquery,
@@ -398,10 +443,20 @@ fn plan_subquery_result(
         )?;
         planned.push(subquery);
     }
-    if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
+    read_planned_subquery(*subquery_id, query_type, planned);
+    Ok(WalkControl::SkipChildren)
+}
+
+/// Gives `query_type` the registers or the cursor of the subquery `subquery_id`, if it is in
+/// `planned`.
+fn read_planned_subquery(
+    subquery_id: TableInternalId,
+    query_type: &mut SubqueryType,
+    planned: &[NonFromClauseSubquery],
+) {
+    if let Some(subquery) = planned.iter().find(|s| s.internal_id == subquery_id) {
         read_subquery_output(query_type, &subquery.query_type);
     }
-    Ok(WalkControl::SkipChildren)
 }
 
 /// Makes `query_type`, the type of a node that reads a subquery, read the registers or the cursor
@@ -478,12 +533,16 @@ fn plan_bound_subquery(
         }
         SubqueryType::RowValue { .. } => finish_row_value_subquery_plan(program, plan, resolver)?,
         SubqueryType::Array { .. } => finish_array_subquery_plan(program, plan, resolver)?,
-        SubqueryType::In { ref mut tests, .. } => finish_in_subquery_plan(
+        SubqueryType::In {
+            ref mut tests,
+            row_test,
+            ..
+        } => finish_in_subquery_plan(
             program,
             plan,
             subquery.internal_id,
             lhs.expect("an IN subquery has a left side"),
-            std::mem::take(tests),
+            (std::mem::take(tests), row_test),
             referenced_tables,
             resolver,
         )?,
@@ -590,12 +649,10 @@ fn finish_row_value_subquery_plan(
         if !plan.aggregates.is_empty()
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
-    let row_count_reg = (resolver
-        .facts()
-        .queries
-        .rejects_scalar_subquery_with_several_rows
-        && !is_single_row_aggregate)
-        .then(|| program.alloc_register());
+    let checks = resolver.catalog.dialect.checks();
+    let counts_rows =
+        !is_single_row_aggregate && checks.check_second_row_of_scalar_subquery().is_err();
+    let row_count_reg = counts_rows.then(|| program.alloc_register());
     set_select_plan_destination(
         plan,
         &QueryDestination::RowValueSubqueryResult {
@@ -704,12 +761,13 @@ fn finish_array_subquery_plan(
 /// Gives a planned IN subquery the ephemeral index that its rows go into.
 /// Before that, a typed dialect checks the comparison.
 /// - `tests`: the comparison for each column. Empty without a typer.
+/// - `row_test`: how the tests give the result.
 fn finish_in_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     subquery_id: TableInternalId,
     lhs: &mut ast::Expr,
-    tests: Vec<ast::InSubqueryColumnTest>,
+    (tests, row_test): (Vec<ast::InSubqueryColumnTest>, ast::SubqueryRowTest),
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
@@ -721,12 +779,12 @@ fn finish_in_subquery_plan(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(typed_in_subquery_collations(
-                lhs,
-                referenced_tables,
-                &tests,
-                resolver,
-            )?)
+            // A search of the ephemeral index finds only the rows whose column tests are all true.
+            Some(if row_test == ast::SubqueryRowTest::default() {
+                typed_in_subquery_collations(lhs, referenced_tables, &tests, resolver)?
+            } else {
+                None
+            })
         }
         None => {
             resolver
@@ -813,7 +871,7 @@ fn finish_in_subquery_plan(
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     });
 
@@ -830,6 +888,7 @@ fn finish_in_subquery_plan(
         affinity_str: in_affinity_str,
         tests,
         scan: matches!(typed_key_collations, Some(None)),
+        row_test,
     })
 }
 
@@ -1077,7 +1136,7 @@ pub(super) fn plan_subqueries_in_expr_without_from_clause(
 /// Optimize each SELECT of a subquery plan.
 fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
     match plan {
-        Plan::Select(select_plan) => optimize_select_plan(select_plan, resolver),
+        Plan::Select(select_plan) => optimize_select_plan(select_plan, resolver)?,
         Plan::CompoundSelect {
             left, right_most, ..
         } => {
@@ -1085,10 +1144,11 @@ fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
             for (select_plan, _) in left.iter_mut() {
                 optimize_select_plan(select_plan, resolver)?;
             }
-            Ok(())
         }
         _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
+    Ok(())
 }
 
 /// We make decisions about when to evaluate expressions or whether to use covering indexes based on
@@ -1543,7 +1603,7 @@ fn emit_from_clause_table(
 
     if let Some(execution_mode) = &execution_mode {
         if let Some((from_clause_subquery, internal_id)) =
-            subquery_rows_to_emit(program, table_reference, execution_mode)
+            subquery_rows_to_emit(program, table_reference, execution_mode, &t_ctx.resolver)
         {
             emit_from_clause_subquery_rows(
                 program,
@@ -1616,6 +1676,7 @@ fn subquery_rows_to_emit<'a>(
     program: &mut ProgramBuilder,
     table_reference: &'a mut JoinedTable,
     execution_mode: &FromClauseSubqueryExecutionMode,
+    resolver: &Resolver,
 ) -> Option<(&'a mut FromClauseSubquery, TableInternalId)> {
     let JoinedTable {
         table: Table::FromClauseSubquery(from_clause_subquery),
@@ -1631,7 +1692,19 @@ fn subquery_rows_to_emit<'a>(
     if from_clause_subquery.parenthesized_join_columns.is_some() {
         keep_used_join_group_columns(from_clause_subquery, col_used_mask, execution_mode);
     }
-    if reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id) {
+    let reuses_rows =
+        reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id);
+    // The code of a later LATERAL subquery that reads the row comes before the loop that writes
+    // the register. With a direct index, that code reads the index cursor instead.
+    let reads_index_only = !reuses_rows
+        && matches!(
+            execution_mode,
+            FromClauseSubqueryExecutionMode::DirectMaterializedIndex(_)
+        );
+    if !reads_index_only && resolver.typing.whole_row_columns(*internal_id).is_some() {
+        program.alloc_subquery_row_register(*internal_id);
+    }
+    if reuses_rows {
         None
     } else {
         Some((from_clause_subquery, *internal_id))

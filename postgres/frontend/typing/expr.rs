@@ -11,16 +11,18 @@ use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
-    UnaryOperator, Unresolved, ValueType,
+    UnaryOperator, Unresolved,
 };
-use turso_pg_catalog::errcodes;
+use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+use turso_pg_parser::errcodes;
 
 use crate::functions::anytime_typmod_check;
 use crate::functions::anytimestamp_typmod_check;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
-    type_is_array, type_is_rowtype, BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    builtin_relation_attributes, existing_type_row, format_type_be, get_array_type,
+    get_base_type_and_typmod, get_element_type, lookup_type_cache, type_is_array, type_is_rowtype,
+    BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
     BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
     TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
@@ -28,6 +30,7 @@ use crate::functions::lsyscache::{
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
 use crate::typing::coerce::CoercionContext;
+use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
     as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
@@ -35,7 +38,8 @@ use crate::typing::nodes::{
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
-use turso_core::Result;
+use turso_core::dialect::FunctionVolatility;
+use turso_core::{LimboError, Result};
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,6 +50,20 @@ enum CompareType {
     Ge = 4,
     Gt = 5,
     Ne = 6,
+}
+
+impl CompareType {
+    /// The order that a row comparison with this meaning tests, such as `Less` for `<`.
+    /// None for `=` and `<>`, which test each pair of fields.
+    fn row_order(self) -> Option<Strategy> {
+        match self {
+            CompareType::Lt => Some(Strategy::Less),
+            CompareType::Le => Some(Strategy::LessEqual),
+            CompareType::Ge => Some(Strategy::GreaterEqual),
+            CompareType::Gt => Some(Strategy::Greater),
+            CompareType::Eq | CompareType::Ne => None,
+        }
+    }
 }
 
 /// What an operator means in one btree family (`OpIndexInterpretation`).
@@ -77,6 +95,11 @@ type RowComparisonColumns = (
     Option<(CompareType, Vec<Vec<OpIndexInterpretation>>)>,
 );
 
+/// The result of [ParseState::sublink_comparisons]: the test of each pair of a field and a
+/// subquery column, and how these tests give the test of the row. With
+/// [ast::SubqueryColumnTests::Order], each test comes with the comparison function of its pair.
+type SublinkComparisons = (Vec<(Expr, Option<FunctionId>)>, ast::SubqueryColumnTests);
+
 impl ParseState<'_> {
     /// Port of `transformExprRecurse` for one node whose children are typed.
     pub(super) fn transform_expr(&mut self, node: &mut Expr) -> Result<()> {
@@ -97,34 +120,26 @@ impl ParseState<'_> {
             Expr::Literal(literal) => self.make_const(&literal),
             Expr::Parameter(parameter) => self.make_param(&parameter),
             // DEFAULT gets its type later, from the column that it is assigned to.
-            Expr::Column { .. } | Expr::Typed(_) | Expr::Default => Ok(expr),
+            Expr::Column { .. } | Expr::RowId { .. } | Expr::Typed(_) | Expr::Default => Ok(expr),
             Expr::SubqueryResult {
                 subquery_id,
                 lhs: Some(lhs),
                 not_in,
-                query_type,
+                query_type: SubqueryType::In { tests, .. },
             } => {
-                let SubqueryType::In {
-                    cursor_id,
-                    affinity_str,
-                    tests: _tests,
-                    scan,
-                } = query_type
-                else {
-                    unreachable!("only an IN subquery has a left side");
-                };
-                let (lhs, tests) = self.transform_in_subquery(subquery_id, *lhs)?;
+                assert!(tests.is_empty(), "a subquery comparison is typed once");
+                let equals = OperatorName::unqualified("=");
+                let (lhs, query_type) =
+                    self.transform_any_all_sublink(&equals, false, *lhs, subquery_id)?;
                 Ok(Expr::SubqueryResult {
                     subquery_id,
                     lhs: Some(Box::new(lhs)),
                     not_in,
-                    query_type: SubqueryType::In {
-                        cursor_id,
-                        affinity_str,
-                        tests,
-                        scan,
-                    },
+                    query_type,
                 })
+            }
+            Expr::SubqueryResult { lhs: Some(_), .. } => {
+                unreachable!("only an IN subquery has a left side")
             }
             Expr::SubqueryResult {
                 subquery_id,
@@ -200,17 +215,13 @@ impl ParseState<'_> {
                 all,
                 left,
                 right,
-            } => {
-                if matches!(right, Expr::SubqueryResult { .. } | Expr::Subquery(_)) {
-                    // FIXME(pg-typer-hooks): `op ANY (subquery)` compares each column.
-                    // Core's subquery node has no place for that. Such a node replaces this.
-                    return Err(Report::unsupported(
-                        "a comparison with ANY or ALL of a subquery is not supported",
-                    )
-                    .into());
-                }
-                self.make_scalar_array_op(&name, !all, left, right)
-            }
+            } => self.make_scalar_array_op(&name, !all, left, right),
+            Unresolved::QuantifiedSubLink {
+                name,
+                all,
+                left,
+                subquery,
+            } => self.transform_quantified_sublink(&name, all, left, subquery),
             Unresolved::BooleanTest { arg, test } => {
                 let clausename = match test {
                     BooleanTest::IsTrue => "IS TRUE",
@@ -259,17 +270,13 @@ impl ParseState<'_> {
                     format: CoercionForm::ImplicitCast,
                 }))
             }
-            Unresolved::WholeRow {
-                table,
-                stored,
-                row_id,
-                fields,
-            } => self.transform_whole_row_ref(table, stored, row_id, fields),
+            Unresolved::WholeRow(row) => self.transform_whole_row_ref(row),
             Unresolved::BitString(text) => self.make_bit_string_const(&text),
             Unresolved::SqlValueFunction {
                 function,
                 precision,
             } => transform_sql_value_function(function, precision),
+            Unresolved::FieldSelect { base, field } => self.transform_field_selection(base, &field),
             Unresolved::Subscript { base, indices } => {
                 self.transform_container_subscripts(base, indices)
             }
@@ -289,61 +296,188 @@ impl ParseState<'_> {
         }
     }
 
-    /// `transformWholeRowRef` with `makeWholeRowVar`: the row of table `table` of the query as
-    /// one value of the row type of the table. Example: `t` in `SELECT to_json(t) FROM t`.
-    /// - `stored`: the table that the engine stores for `table`.
-    /// - `fields`: the columns of the table.
-    fn transform_whole_row_ref(
-        &mut self,
-        table: ast::TableInternalId,
-        stored: Option<ast::StoredTable>,
-        row_id: Option<Expr>,
-        fields: Vec<Expr>,
-    ) -> Result<Expr> {
-        // FIXME(pg-composite): makeWholeRowVar gives the row of a subquery, a join, VALUES and a
-        // CTE the type record, whose fields a registry of record types holds
-        // (assign_record_type_typmod). The typer has no such registry. The row of a catalog has
-        // the row type of the catalog, and the engine reads a catalog as a table with other
-        // columns. A registry of record types, and catalogs with the columns of pg_attribute,
-        // replace this refusal. Example: `SELECT s FROM (SELECT 1 AS a) s`.
-        let Some(stored) = stored else {
-            return Err(Report::unsupported(
-                "a reference to the row of a FROM item that is not a table of a user is not supported",
-            )
-            .into());
+    /// `transformWholeRowRef` with `makeWholeRowVar`: the row of a table of the query as one
+    /// value. Example: `t` in `SELECT to_json(t) FROM t`.
+    fn transform_whole_row_ref(&mut self, mut row: ast::WholeRow) -> Result<Expr> {
+        refuse_row_in_stored_expression(&row)?;
+        let mut colnames = None;
+        let ty = match &row.source {
+            // FIXME(pg-composite): the catalog of the typer has the relations of the main database
+            // only, so a table that the engine stores for itself has no row type. A pg_class row
+            // for each stored table replaces this refusal.
+            ast::RowSource::Stored(stored) => {
+                // The engine sees a row that an outer join left out by its row id.
+                assert!(
+                    row.row_id.is_some(),
+                    "each table of a user has a row id: the frontend refuses a table without one"
+                );
+                self.catalog
+                    .reltype_of_stored_table(stored)
+                    .ok_or_else(|| {
+                        Report::unsupported(format!(
+                            "a reference to the row of \"{}\" is not supported",
+                            stored.name
+                        ))
+                    })?
+            }
+            // The value of a function that returns no row type is the value of its one column.
+            ast::RowSource::Function(TypeId(ty)) if !type_is_rowtype(self, *ty)? => {
+                assert_eq!(
+                    row.fields.len(),
+                    1,
+                    "a function gives a scalar in one column"
+                );
+                return Ok(row.fields.remove(0));
+            }
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a view the row type of the view.
+            // No statement of tursopg makes a view. CREATE VIEW needs a pg_type row for the view,
+            // and a RowSource that tells the view from a subquery.
+            ast::RowSource::Function(TypeId(RECORDOID)) | ast::RowSource::Query => {
+                colnames = Some(row.colnames);
+                RECORDOID
+            }
+            ast::RowSource::Virtual(name) => {
+                let (reltype, fields) = self.row_of_catalog(name, &row.fields, &row.colnames)?;
+                row.fields = fields;
+                reltype
+            }
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a function with a named row
+            // type that type. The session has the columns of the row type of a table only
+            // (CatalogLookup::relation_attributes). A catalog with the pg_attribute rows of each
+            // relation replaces this refusal.
+            ast::RowSource::Function(_) => {
+                return Err(Report::unsupported(
+                    "a reference to the row of a function that returns a named row type is not supported",
+                )
+                .into());
+            }
         };
-        // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint, a
-        // policy or an index expression. The printer of stored expressions writes no whole-row Var
-        // (get_variable), and a stored row needs the dropped columns of the row type. Both
-        // replace this refusal. Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
-        if table.is_self_table() {
+        Ok(typed(Typed::WholeRow {
+            table: row.table,
+            row_id: row.row_id,
+            fields: row.fields,
+            colnames,
+            ty: TypeId(ty),
+        }))
+    }
+
+    /// `makeWholeRowVar` for the catalog `name`, such as `pg_class`: the row type of the catalog,
+    /// and those of `fields`, with the names `colnames`, that are its columns.
+    fn row_of_catalog(
+        &self,
+        name: &str,
+        fields: &[Expr],
+        colnames: &[String],
+    ) -> Result<(Oid, Vec<Expr>)> {
+        // FIXME(pg-composite): the built-in rows of pg_type have no row type for a view of
+        // information_schema, and a catalog can have fewer columns here than in PostgreSQL. A
+        // pg_type row and a pg_attribute row for each relation and column replace this refusal.
+        // Example: `SELECT to_json(x) FROM information_schema.tables x`.
+        let refused = || {
+            LimboError::from(Report::unsupported(format!(
+                "a reference to the row of the catalog {name} is not supported"
+            )))
+        };
+        let reltype = self
+            .catalog
+            .type_by_name(name, PG_CATALOG_NAMESPACE)
+            .ok_or_else(refused)?;
+        let relid = existing_type_row(self, reltype)?.typrelid;
+        let attributes = builtin_relation_attributes(relid);
+        if attributes.is_empty() {
+            return Err(refused());
+        }
+        let mut row = Vec::with_capacity(attributes.len());
+        for attribute in &attributes {
+            let index = colnames
+                .iter()
+                .position(|column| *column == attribute.attname)
+                .ok_or_else(refused)?;
+            if self.expr_type(&fields[index])? != attribute.atttypid {
+                return Err(refused());
+            }
+            row.push(fields[index].clone());
+        }
+        Ok((reltype, row))
+    }
+
+    /// Port of the column case of `ParseFuncOrColumn`, with `ParseComplexProjection` and
+    /// `unknown_attribute`: `(base).field`. PostgreSQL makes a field of the row of a table of the
+    /// query the plain column, so `(t).a` is `t.a`.
+    fn transform_field_selection(&mut self, base: Expr, field: &str) -> Result<Expr> {
+        let mut row_name = None;
+        let base = if let Expr::Unresolved(node) = base {
+            let Unresolved::WholeRow(mut row) = *node else {
+                unreachable!("the binder typed the value {node:?}");
+            };
+            refuse_row_in_stored_expression(&row)?;
+            let has_fields = match row.source {
+                ast::RowSource::Function(TypeId(ty)) => type_is_rowtype(self, ty)?,
+                ast::RowSource::Stored(_) | ast::RowSource::Query | ast::RowSource::Virtual(_) => {
+                    true
+                }
+            };
+            if has_fields {
+                let mut found = (0..row.colnames.len()).filter(|&i| row.colnames[i] == field);
+                match (found.next(), found.next()) {
+                    (Some(_), Some(_)) => {
+                        return Err(Report::new(
+                            errcodes::ERRCODE_AMBIGUOUS_COLUMN,
+                            format!("column reference \"{field}\" is ambiguous"),
+                        )
+                        .into())
+                    }
+                    (Some(index), None) => return Ok(row.fields.swap_remove(index)),
+                    (None, _) => row_name = Some(row.refname.clone()),
+                }
+            }
+            self.transform_whole_row_ref(row)?
+        } else {
+            base
+        };
+        let base_type = self.expr_type(&base)?;
+        // FIXME(pg-field-select): PostgreSQL calls the function `field` with the value, so
+        // `(t).row_to_json` is `row_to_json(t)`. The binder resolves only a call node, so the
+        // typer cannot return a call here. A binder that types a call which the typer writes
+        // replaces this refusal.
+        let function = self.func_get_detail(
+            QualifiedName::unqualified(field),
+            Some(&base),
+            &[base_type],
+            true,
+        )?;
+        if !matches!(
+            function.code,
+            FuncDetailCode::NotFound | FuncDetailCode::Multiple
+        ) {
             return Err(Report::unsupported(format!(
-                "a reference to the row of table \"{}\" in a stored expression is not supported",
-                stored.name
+                "a call of the function {field} that is written as the field of a value is not supported"
             ))
             .into());
         }
-        // FIXME(pg-composite): the catalog of the typer has the relations of the main database
-        // only, so a table that the engine stores for itself has no row type. A pg_class row for
-        // each stored table replaces this refusal.
-        let Some(reltype) = self.catalog.reltype_of_stored_table(&stored) else {
-            return Err(Report::unsupported(format!(
-                "a reference to the row of \"{}\" is not supported",
-                stored.name
-            ))
+        if let Some(table) = row_name {
+            return Err(Report::new(
+                errcodes::ERRCODE_UNDEFINED_COLUMN,
+                format!("column {table}.{field} does not exist"),
+            )
             .into());
-        };
-        // The engine sees a row that an outer join left out by its row id.
-        assert!(
-            row_id.is_some(),
-            "each table of a user has a row id: the frontend refuses a table without one"
-        );
-        Ok(typed(Typed::WholeRow {
-            table,
-            row_id,
-            fields,
-            ty: TypeId(reltype),
-        }))
+        }
+        if type_is_rowtype(self, base_type)? {
+            // FIXME(pg-field-select): PostgreSQL reads the field of a computed row with a
+            // FieldSelect node. The typed tree has none. Example: `(ROW(1, 2)).f1`.
+            return Err(Report::unsupported(
+                "the selection of a field of a composite value is not supported",
+            )
+            .into());
+        }
+        Err(Report::new(
+            errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+            format!(
+                "column notation .{field} applied to type {}, which is not a composite type",
+                format_type_be(self, base_type)?
+            ),
+        )
+        .into())
     }
 
     /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Returns an array of the column's
@@ -398,24 +532,75 @@ impl ParseState<'_> {
         self.make_op(name, lexpr, rexpr)
     }
 
-    /// Port of the `lhs IN (subquery)` part of `transformSubLink`.
-    /// Returns `lhs` converted for `=`, and the comparison of each column.
-    fn transform_in_subquery(
+    /// `left name ANY (subquery)` or `left name ALL (subquery)`, except `= ANY` with no schema on
+    /// the operator, which is an IN.
+    fn transform_quantified_sublink(
         &mut self,
-        subquery_id: ast::TableInternalId,
+        name: &OperatorName,
+        all: bool,
+        left: Expr,
+        subquery: Expr,
+    ) -> Result<Expr> {
+        let Expr::SubqueryResult { subquery_id, .. } = subquery else {
+            // In the condition of a policy, the one value of `(SELECT value)` is here. ANY and ALL
+            // of one row are the comparison with that row.
+            let (mut comparisons, _) = self.sublink_comparisons(name, left, vec![subquery])?;
+            return Ok(comparisons.remove(0).0);
+        };
+        let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
+        if self.can_change_between_subquery_rows(&lhs)? {
+            // FIXME(pg-subplan): PostgreSQL computes the left side again for each row that it
+            // compares. Core computes it once and compares it with each different row. A scan of
+            // all rows that computes the left side for each one would replace this.
+            return Err(Report::unsupported(
+                "a volatile function on the left of ANY or ALL of a subquery is not supported, except with = ANY",
+            )
+            .into());
+        }
+        Ok(Expr::SubqueryResult {
+            subquery_id,
+            lhs: Some(Box::new(lhs)),
+            // When the subquery has no row, ALL is true, as NOT IN is.
+            not_in: all,
+            query_type,
+        })
+    }
+
+    /// Port of the ANY_SUBLINK and ALL_SUBLINK part of `transformSubLink`, for `lhs opname ANY
+    /// (subquery)`, or ALL with `all`. IN and NOT IN use the tests of `= ANY`.
+    /// Returns `lhs` converted for the operator, and the [SubqueryType::In] with the tests.
+    fn transform_any_all_sublink(
+        &mut self,
+        opname: &OperatorName,
+        all: bool,
         lhs: Expr,
-    ) -> Result<(Expr, Vec<InSubqueryColumnTest>)> {
-        let columns = self.cx.subquery_columns(subquery_id);
+        subquery_id: ast::TableInternalId,
+    ) -> Result<(Expr, SubqueryType)> {
+        // PostgreSQL reads each column as a PARAM_SUBLINK Param. Core reads it as this CaseTest,
+        // and a cast can wrap it. Example: in `1.5 IN (SELECT int4col ..)`, numeric(CaseTest).
+        let columns = self
+            .cx
+            .subquery_columns(subquery_id)
+            .into_iter()
+            .map(|column| {
+                typed(Typed::CaseTest {
+                    ty: column.ty,
+                    collation: column.collation,
+                })
+            })
+            .collect();
         let is_row = is_row_expr(&lhs);
-        let comparisons = self.in_subquery_comparisons(lhs, &columns)?;
+        let (comparisons, column_tests) = self.sublink_comparisons(opname, lhs, columns)?;
         let mut lefts = Vec::with_capacity(comparisons.len());
         let mut tests = Vec::with_capacity(comparisons.len());
-        for comparison in comparisons {
+        for (mut comparison, compare) in comparisons {
+            self.assign_expr_collations(&mut comparison)?;
             let (operator, function, left, value, _, input_collation) = op_parts(comparison);
             lefts.push(left);
             tests.push(InSubqueryColumnTest {
                 operator,
-                function,
+                // A test of the order calls the comparison function of the pair.
+                function: compare.unwrap_or(function),
                 input_collation,
                 value,
             });
@@ -431,7 +616,56 @@ impl ParseState<'_> {
                 .pop()
                 .expect("one comparison for a left side that is not a row")
         };
-        Ok((lhs, tests))
+        let query_type = SubqueryType::In {
+            cursor_id: 0,
+            affinity_str: Default::default(),
+            tests,
+            scan: false,
+            row_test: ast::SubqueryRowTest {
+                columns: column_tests,
+                all_rows: all,
+            },
+        };
+        Ok((lhs, query_type))
+    }
+
+    /// Whether `expr`, on the left of ANY or ALL of a subquery, can have different values for two
+    /// rows of the subquery in PostgreSQL, as `nextval('s')` has. Unlike
+    /// `contain_volatile_functions`, this skips what is computed once before the comparison:
+    /// aggregates, and a subquery that reads no column of the queries around it.
+    fn can_change_between_subquery_rows(&self, expr: &Expr) -> Result<bool> {
+        match expr {
+            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => {
+                unreachable!("name binding types or refuses each call before the node around it")
+            }
+            Expr::SubqueryResult { subquery_id, .. }
+                if !self.cx.subquery_outer_tables(*subquery_id).is_empty()
+                    && self.cx.subquery_calls_volatile_function(*subquery_id) =>
+            {
+                return Ok(true);
+            }
+            Expr::Typed(node) => match node.as_ref() {
+                Typed::Aggregate { .. } => return Ok(false),
+                // A CoerceViaIo names no function. The input and output functions of its types
+                // are stable or immutable.
+                node => {
+                    for function in node.functions() {
+                        if self.function_info(*function)?.volatility == FunctionVolatility::Volatile
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+        let mut found = Ok(false);
+        for_each_child(expr, &mut |child| {
+            if matches!(found, Ok(false)) {
+                found = self.can_change_between_subquery_rows(child);
+            }
+        });
+        found
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
@@ -519,48 +753,22 @@ impl ParseState<'_> {
         let Some((cmptype, opinfo_lists)) = interpretation else {
             return Ok(opexprs.remove(0));
         };
-        // `=` needs every pair equal. `<>` needs one pair not equal.
-        let (or, strategy) = match cmptype {
-            CompareType::Eq => (false, None),
-            CompareType::Ne => (true, None),
-            CompareType::Lt => (false, Some(Strategy::Less)),
-            CompareType::Le => (false, Some(Strategy::LessEqual)),
-            CompareType::Ge => (false, Some(Strategy::GreaterEqual)),
-            CompareType::Gt => (false, Some(Strategy::Greater)),
-        };
-        let Some(strategy) = strategy else {
+        let Some(strategy) = cmptype.row_order() else {
+            // `=` needs every pair equal. `<>` needs one pair not equal.
+            let or = cmptype == CompareType::Ne;
             let mut opexprs = opexprs.into_iter();
             let first = opexprs.next().expect("more than one comparison");
             return Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)));
         };
-        // For each pair, uses the first btree family that lists the operator with the shared
-        // meaning, and that family's comparison function, as PostgreSQL does (ExecInitExprRec).
         let nopers = opexprs.len();
         let mut operators = Vec::with_capacity(nopers);
         let mut compares = Vec::with_capacity(nopers);
         let mut left = Vec::with_capacity(nopers);
         let mut right = Vec::with_capacity(nopers);
         for (opexpr, opinfos) in opexprs.into_iter().zip(opinfo_lists) {
-            let opinfo = opinfos
-                .into_iter()
-                .find(|opinfo| opinfo.cmptype == cmptype)
-                .expect("each operator has the common meaning");
-            let proc = self.get_opfamily_proc(
-                opinfo.opfamily_id,
-                opinfo.oplefttype,
-                opinfo.oprighttype,
-                BTORDER_PROC,
-            );
-            if !oid_is_valid(proc) {
-                return Err(Report::internal(format!(
-                    "missing support function {BTORDER_PROC}({},{}) in opfamily {}",
-                    opinfo.oplefttype, opinfo.oprighttype, opinfo.opfamily_id
-                ))
-                .into());
-            }
+            compares.push(self.row_compare_function(cmptype, opinfos)?);
             let (operator, _, larg, rarg, _, _) = op_parts(opexpr);
             operators.push(operator);
-            compares.push(FunctionId(proc));
             left.push(larg);
             right.push(rarg);
         }
@@ -573,6 +781,35 @@ impl ParseState<'_> {
             left,
             right,
         }))
+    }
+
+    /// The comparison function of one pair of fields of a row comparison that tests an order,
+    /// such as `<`. It is the comparison function of the first btree family that lists the
+    /// operator of the pair with the meaning `cmptype`, as in PostgreSQL (ExecInitExprRec).
+    /// - `opinfos`: what the operator of the pair means in each btree family.
+    fn row_compare_function(
+        &self,
+        cmptype: CompareType,
+        opinfos: Vec<OpIndexInterpretation>,
+    ) -> Result<FunctionId> {
+        let opinfo = opinfos
+            .into_iter()
+            .find(|opinfo| opinfo.cmptype == cmptype)
+            .expect("each operator has the common meaning");
+        let proc = self.get_opfamily_proc(
+            opinfo.opfamily_id,
+            opinfo.oplefttype,
+            opinfo.oprighttype,
+            BTORDER_PROC,
+        );
+        if !oid_is_valid(proc) {
+            return Err(Report::internal(format!(
+                "missing support function {BTORDER_PROC}({},{}) in opfamily {}",
+                opinfo.oplefttype, opinfo.oprighttype, opinfo.opfamily_id
+            ))
+            .into());
+        }
+        Ok(FunctionId(proc))
     }
 
     /// Types the comparison of each pair of fields (the first part of `make_row_comparison_op`).
@@ -868,14 +1105,6 @@ impl ParseState<'_> {
         let opname = if or { "OR" } else { "AND" };
         let left = self.coerce_to_boolean(left, opname)?;
         let right = self.coerce_to_boolean(right, opname)?;
-        // Core computes both arms, so `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's parse
-        // analysis keeps both arms, and its planner drops the right one and returns true.
-        // FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for
-        // a written TRUE or FALSE. Constant folding in the planner replaces this, and also
-        // folds `1 = 1 OR x`.
-        if constant_bool(&left) == Some(or) && can_drop_arm(&right) {
-            return Ok(left);
-        }
         Ok(make_bool_expr(or, left, right))
     }
 
@@ -1199,45 +1428,53 @@ impl ParseState<'_> {
         }))
     }
 
-    /// The IN part of `transformSubLink`: the `=` comparison of `lefthand` with each of the
-    /// subquery's columns. A row compares each field with one column.
-    fn in_subquery_comparisons(
+    /// The test of an ANY or ALL sublink for one row of the subquery: `lefthand opname column` for
+    /// each of `right_list`, the subquery's columns. A row compares each field with one column.
+    /// Also returns how the tests of the fields give the test of the row. For a test of the order,
+    /// such as `(a, b) < ANY (SELECT x, y ..)`, each test comes with the comparison function of its
+    /// pair, as PostgreSQL's RowCompareExpr has it. Else each test comes with `None`.
+    fn sublink_comparisons(
         &mut self,
+        opname: &OperatorName,
         lefthand: Expr,
-        columns: &[ValueType],
-    ) -> Result<Vec<Expr>> {
+        right_list: Vec<Expr>,
+    ) -> Result<SublinkComparisons> {
         let left_list = if is_row_expr(&lefthand) {
             row_args(lefthand)
         } else {
             vec![lefthand]
         };
-        // PostgreSQL reads each column as a PARAM_SUBLINK Param. Core reads it as this CaseTest,
-        // and a cast can wrap it. Example: in `1.5 IN (SELECT int4col ..)`, numeric(CaseTest).
-        let right_list: Vec<Expr> = columns
-            .iter()
-            .map(|column| {
-                typed(Typed::CaseTest {
-                    ty: column.ty,
-                    collation: column.collation,
-                })
-            })
-            .collect();
         check_sublink_column_count(left_list.len(), right_list.len())?;
-        let (mut comparisons, interpretation) =
-            self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
-        if interpretation.is_some_and(|(cmptype, _)| cmptype != CompareType::Eq) {
-            // FIXME(pg-row-compare): `(a, b) IN (SELECT ..)` with an `=` operator that a btree
-            // family lists as `<>` or `<` fails with 0A000. PostgreSQL tests such rows with OR or
-            // with a RowCompareExpr. An IN probe that runs the test on each row would replace this.
-            return Err(Report::unsupported(
-                "IN of a row with a subquery by an operator that is not a btree equality is not supported",
-            )
-            .into());
-        }
-        for comparison in &mut comparisons {
-            self.assign_expr_collations(comparison)?;
-        }
-        Ok(comparisons)
+        let (comparisons, interpretation) =
+            self.row_comparison_columns(opname, left_list, right_list)?;
+        let pairs = comparisons.len();
+        let (column_tests, compares) = match interpretation {
+            None => (ast::SubqueryColumnTests::All, vec![None; pairs]),
+            Some((cmptype, opinfo_lists)) => match cmptype.row_order() {
+                // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is
+                // `a <> x OR b <> y`.
+                None if cmptype == CompareType::Ne => {
+                    (ast::SubqueryColumnTests::Any, vec![None; pairs])
+                }
+                None => (ast::SubqueryColumnTests::All, vec![None; pairs]),
+                Some(strategy) => {
+                    assert_eq!(
+                        opinfo_lists.len(),
+                        pairs,
+                        "a row comparison has the btree families of each pair"
+                    );
+                    let compares = opinfo_lists
+                        .into_iter()
+                        .map(|opinfos| self.row_compare_function(cmptype, opinfos).map(Some))
+                        .collect::<Result<_>>()?;
+                    (ast::SubqueryColumnTests::Order(strategy), compares)
+                }
+            },
+        };
+        Ok((
+            comparisons.into_iter().zip(compares).collect(),
+            column_tests,
+        ))
     }
 }
 
@@ -1249,6 +1486,23 @@ fn check_sublink_column_count(left: usize, columns: usize) -> Result<()> {
         Ordering::Greater => "subquery has too few columns",
     };
     Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into())
+}
+
+/// Refuses the row of the table of a stored expression, such as a CHECK constraint.
+fn refuse_row_in_stored_expression(row: &ast::WholeRow) -> Result<()> {
+    // FIXME(pg-stored-text): PostgreSQL accepts the row in a CHECK constraint, a policy,
+    // an index expression and a generated column of `(t).a`. It stores the expression as a tree.
+    // The engine stores the text, where a later column with the name of the table hides the row,
+    // and a rename of the table does not change the name. A stored tree replaces this refusal.
+    // Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
+    if row.table.is_self_table() {
+        return Err(Report::unsupported(format!(
+            "a reference to the row of table \"{}\" in a stored expression is not supported",
+            row.refname
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Port of `transformSQLValueFunction`.
@@ -1347,7 +1601,7 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid, CollationId
 
 /// Port of `contain_vars_of_level(node, 0)`: whether `expr` reads a column of its own query.
 /// A subquery reads it when the subquery or a subquery in it does.
-fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
+pub(super) fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
     match expr {
         Expr::Column { table, .. } if cx.column_level(*table) == 0 => return true,
         Expr::SubqueryResult { subquery_id, .. }
@@ -1365,6 +1619,40 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
         found = found || contain_vars_of_level(cx, child)
     });
     found
+}
+
+/// The part of PostgreSQL's planner that core needs before it runs a typed expression
+/// (`eval_const_expressions`). Core always computes an arm that has a constant that can fail, so
+/// `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's planner drops the right arm and returns
+/// true. PostgreSQL's parse analysis keeps both arms: pg_depend has the columns of the right
+/// arm, and pg_get_expr prints it.
+// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
+// written TRUE or FALSE. Constant folding in the planner replaces this, and also folds
+// `1 = 1 OR x`.
+pub(super) fn simplify_bool_arms(expr: &mut Expr) {
+    if let Expr::Typed(node) = expr {
+        match &mut **node {
+            // Core ran this step on an aggregate call, a window call and the body of an SQL
+            // function when it bound them, and then it inlined the SQL function calls in them.
+            // PostgreSQL computes a constant argument before it inlines a body, so an arm that
+            // has an argument in the place of a `$n` must stay.
+            Typed::Aggregate { .. } | Typed::WindowFunc { .. } => return,
+            Typed::InlinableCall { call, body: _ } => return simplify_bool_arms(call),
+            _ => {}
+        }
+    }
+    let mut visit = |child: &mut Expr| -> Result<()> {
+        simplify_bool_arms(child);
+        Ok(())
+    };
+    for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
+    let Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) = expr else {
+        return;
+    };
+    let or = matches!(operator, Operator::Or);
+    if constant_bool(left) == Some(or) && can_drop_arm(right) {
+        *expr = std::mem::take(&mut **left);
+    }
 }
 
 /// Returns the value of a non-NULL boolean constant.

@@ -1,12 +1,16 @@
-//! Bytecode that writes rows of `sqlite_schema`.
+//! Bytecode that writes rows of `sqlite_schema`, and the schema that its rows describe.
 
 use crate::ast;
+use crate::dialect::catalog::{SchemaExpression, StateRows, StoredSchema, StoredSchemaRow};
 use crate::dialect::{
-    AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
-    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
-    DropSequence, DropTable, DropTrigger, DropView, TableText,
+    AutomaticIndex, Catalog, CatalogCmd, CatalogEffect, CmdContext, ConstraintIndexName,
+    CreateIndex, CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView,
+    CreateVirtualTable, Dialect, DropIndex, DropSequence, DropTable, DropTrigger, DropView,
+    SchemaStateRow, TableChange, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::{BTreeTable, Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
+use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
     emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
@@ -15,7 +19,7 @@ use crate::translate::emitter::{
 use crate::translate::index::canonical_create_index_sql;
 use crate::translate::schema::sqlite_schema_alter_rows::{
     emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
-    emit_rename_column_rows, emit_rename_table_rows,
+    emit_rename_column_rows, emit_rename_table_rows, emit_update_of_table_sql,
 };
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
@@ -23,7 +27,7 @@ use crate::translate::ProgramBuilder;
 use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
-use crate::{CaptureDataChangesExt, Result};
+use crate::{turso_assert, CaptureDataChangesExt, Connection, Result, SymbolTable};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
 /// with the SQL text that creates it.
@@ -54,6 +58,9 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::RenameTable(table) => emit_rename_table_rows(program, ctx, table),
             CatalogCmd::RenameColumn(column) => emit_rename_column_rows(program, ctx, column),
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
+            CatalogCmd::ChangeColumn(c) => {
+                emit_update_of_table_sql(program, ctx, c.namespace, c.name, c.table, c.statement)
+            }
             CatalogCmd::AddColumn(column) => emit_add_column_rows(program, ctx, column),
             CatalogCmd::DropColumn(column) => emit_drop_column_rows(program, ctx, column),
             CatalogCmd::AddConstraint(constraint) => {
@@ -72,20 +79,212 @@ impl Catalog for SqliteCatalog {
                     "this catalog does not store namespaces".to_string(),
                 ))
             }
-            // A SQLite database has no functions that users define in SQL.
-            CatalogCmd::CreateFunction(_) => {
-                crate::bail_parse_error!("CREATE FUNCTION is not supported")
-            }
-            CatalogCmd::DropFunction(_) => {
-                crate::bail_parse_error!("DROP FUNCTION is not supported")
-            }
-            CatalogCmd::DialectCatalog(statement) => {
-                unreachable!(
-                    "SQLite writes no statement that only a dialect knows: {}",
-                    statement.sql
-                )
-            }
         }
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        _program: &mut ProgramBuilder,
+        _ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> Result<CatalogEffect> {
+        unreachable!(
+            "SQLite writes no statement that only a dialect knows: {}",
+            statement.sql()
+        )
+    }
+
+    fn state_tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn apply_state_rows(&self, _schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()> {
+        assert!(rows.is_empty(), "the catalog of SQLite has no state table");
+        Ok(())
+    }
+
+    /// Builds the object from the text of `row`, which `dialect` reads.
+    fn add_stored_row(
+        &self,
+        schema: &mut Schema,
+        row: &StoredSchemaRow<'_>,
+        syms: &SymbolTable,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()> {
+        match row.kind {
+            // In the SQLite file format a `type='table'` row is a virtual table iff its
+            // root page is 0. Every other table row has a B-tree (MVCC uses negative
+            // logical ids, which are still B-tree tables), and its text is the
+            // definition of the table.
+            "table" => {
+                let sql = row.definition.expect("sql should be present for table");
+                if row.root_page == 0 {
+                    return schema.add_stored_virtual_table(row.name, sql, syms, dialect);
+                }
+                let table = dialect
+                    .stored_sql()
+                    .parse_table_sql(schema, sql, row.root_page)?;
+                schema.add_stored_table(table, row.name, row.root_page, unbuilt)
+            }
+            "index" => {
+                unbuilt.add_stored_index(row.name, row.table_name, row.root_page, row.definition);
+                Ok(())
+            }
+            "trigger" => {
+                let sql = row.definition.expect("sql should be present for trigger");
+                // The schema refuses a row whose text gives no CREATE TRIGGER statement.
+                let statement = match crate::dialect::parse_statement(dialect, sql) {
+                    Ok(Some(ast::Cmd::Stmt(statement))) => Some(statement),
+                    _ => None,
+                };
+                schema.add_stored_trigger(row.name, sql, statement, resolve_attached_db)
+            }
+            "view" => {
+                let sql = row.definition.expect("sql should be present for view");
+                // A view whose text gives no statement stays in the schema as a broken
+                // view, so the parse error is not an error of the load.
+                let statement = match crate::dialect::parse_statement(dialect, sql) {
+                    Ok(Some(ast::Cmd::Stmt(statement))) => Some(statement),
+                    _ => None,
+                };
+                schema.add_stored_view(row.name, row.root_page, sql, statement, unbuilt)
+            }
+            // The schema has no object for any other kind of row.
+            _ => Ok(()),
+        }
+    }
+
+    /// Builds each index from the text of its row, which `dialect` reads.
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut Schema,
+        dialect: &Arc<dyn Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()> {
+        schema.populate_views_then_indices(
+            dialect,
+            syms,
+            unbuilt,
+            &|sql| dialect.stored_sql().parse_index_sql(sql),
+            mvcc_enabled,
+            bind,
+        )
+    }
+
+    /// SQLite saves only the SQL text of an expression, and never a tree. So the answer
+    /// is always None.
+    fn stored_analysis(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _expression: SchemaExpression<'_>,
+    ) -> Option<ast::Expr> {
+        None
+    }
+
+    /// The definition is the text that `dialect` wrote, and `dialect` changes it.
+    fn change_table_definition(
+        &self,
+        dialect: &dyn Dialect,
+        table: &mut BTreeTable,
+        change: &TableChange<'_>,
+    ) -> Result<()> {
+        table.rewrite_dialect_sql(dialect, change)
+    }
+
+    /// Parses the text that `dialect` wrote for the table.
+    fn own_definition_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+    ) -> Result<Option<BTreeTable>> {
+        table.read_dialect_sql(dialect, schema)
+    }
+
+    /// Parses the text of the row of the table.
+    fn table_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored_name: &str,
+    ) -> Result<BTreeTable> {
+        dialect.stored_sql().parse_table_sql(
+            schema,
+            &table.stored_sql_as(stored_name),
+            table.root_page,
+        )
+    }
+
+    /// Builds each object from the text of its row, which the dialect of `connection`
+    /// reads.
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &StoredSchema<'_>,
+    ) -> Result<Arc<Schema>> {
+        let mut fresh = connection.db.new_schema()?;
+        fresh.schema_version = stored.schema_cookie;
+        fresh.add_table_valued_functions(stored.table_valued_functions);
+        // The dialect state comes before the tables, because a table can have a column of
+        // a type that only the dialect state has.
+        let dialect = connection.dialect();
+        // The catalog of the dialect has the state. It is not `self` when another catalog
+        // calls this function to build its tables from their text.
+        let catalog = dialect.catalog();
+        match stored.state_rows {
+            StateRows::Applied(dialect_schema) => fresh.dialect_schema = dialect_schema.cloned(),
+            // A dialect without state tables has no state that rows give.
+            StateRows::All(rows) if catalog.state_tables().is_empty() => {
+                turso_assert!(
+                    rows.is_empty(),
+                    "a dialect without state tables has no state rows"
+                );
+                fresh
+                    .dialect_schema
+                    .clone_from(&connection.schema.read().dialect_schema);
+            }
+            StateRows::All(rows) => catalog.apply_state_rows(&mut fresh, rows)?,
+        }
+        let mut unbuilt = UnbuiltViewsAndIndexes::default();
+        let syms = connection.syms.read();
+        let mv_store = connection.db.get_mv_store().clone();
+        let attached_resolver = |alias: &str| -> Option<usize> {
+            connection
+                .current_qualifiers()
+                .database_id(&crate::util::normalize_ident(
+                    connection.ident_rules(),
+                    alias,
+                ))
+        };
+        for row in stored.rows {
+            catalog.add_stored_row(
+                &mut fresh,
+                row,
+                &syms,
+                &mut unbuilt,
+                &attached_resolver,
+                dialect.as_ref(),
+            )?;
+        }
+        catalog.build_views_and_indexes(
+            &mut fresh,
+            &dialect,
+            &syms,
+            unbuilt,
+            mv_store.is_some(),
+            // Recovery is part of an open, and the open's load steps run after it.
+            StoredBindFailure::of_load(dialect.as_ref()),
+        )?;
+
+        Ok(Arc::new(fresh))
     }
 }
 
@@ -126,29 +325,41 @@ fn emit_create_table_rows(
     emit_automatic_index_rows(
         program,
         resolver,
+        namespace,
         sqlite_schema_cursor_id,
         &stored_name,
         &resolver.mangle_name(namespace, table.name),
+        table.table.constraint_index_name,
         table.automatic_indexes,
     )
 }
 
 /// Writes the sqlite_schema row of each automatic index in `indexes`. Each row
 /// names the table `stored_name`, with the letter case of its CREATE statement.
-/// The index names in `indexes` contain `normalized_stored_name`, and the rows
-/// have `stored_name` in its place.
+/// `naming` says how the table names these indexes. When their names follow
+/// the table, the index names in `indexes` contain `normalized_stored_name`,
+/// and the rows have `stored_name` in its place. When they have the names of
+/// their constraints, the rows have the names with the id of `namespace`, as
+/// the row of each object of a namespace has.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_automatic_index_rows(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
+    namespace: NamespaceRef,
     sqlite_schema_cursor_id: usize,
     stored_name: &str,
     normalized_stored_name: &str,
+    naming: ConstraintIndexName,
     indexes: &[AutomaticIndex],
 ) -> Result<()> {
     for index in indexes {
-        let index_name =
-            renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
-                .expect("an automatic index name starts with the name of its table");
+        let index_name = match naming {
+            ConstraintIndexName::TableAndNumber => {
+                renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
+                    .expect("an automatic index name starts with the name of its table")
+            }
+            ConstraintIndexName::OfConstraint => resolver.mangle_name(namespace, &index.name),
+        };
         emit_schema_entry(
             program,
             resolver,
@@ -182,13 +393,21 @@ fn table_sql(
     };
     match table.text {
         TableText::FromSelect(sql) => Ok(sql.to_string()),
-        TableText::Rewritten => dialect.format_rewritten_table_sql(&ast::Stmt::CreateTable {
-            temporary: table.temporary,
-            if_not_exists: table.if_not_exists,
-            tbl_name: name_in_sql,
-            body: table.body.clone(),
-        }),
-        TableText::Statement(input) => dialect.format_table_sql(input, &name_in_sql, table.body),
+        TableText::Rewritten => {
+            dialect
+                .stored_sql()
+                .format_rewritten_table_sql(&ast::Stmt::CreateTable {
+                    temporary: table.temporary,
+                    if_not_exists: table.if_not_exists,
+                    tbl_name: name_in_sql,
+                    body: table.body.clone(),
+                })
+        }
+        TableText::Statement(input) => {
+            dialect
+                .stored_sql()
+                .format_table_sql(input, &name_in_sql, table.body)
+        }
     }
 }
 
@@ -213,6 +432,7 @@ fn emit_create_index_row(
     let sql = resolver
         .catalog
         .dialect
+        .stored_sql()
         .format_index_sql(index, sql, &idx_name, &tbl_name)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
@@ -1017,6 +1237,52 @@ fn emit_create_virtual_table_row(
         0,
         Some(table.sql.to_string()),
     )
+}
+
+/// Writes the row of the new table `sqlite_stat1`, whose root page is in `root_reg`.
+/// Returns the table for a cursor that the statement opens on `root_reg`: the root page
+/// of the returned table is 0, because no page has a number at this time.
+///
+/// `sqlite_stat1` is a table of SQLite in a database of each dialect, and sqlite3 reads
+/// its row. So the row has the text that SQLite writes for it.
+pub(crate) fn emit_create_sqlite_stat1_row(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    database_id: usize,
+    root_reg: usize,
+) -> Result<BTreeTable> {
+    let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
+    let table = engine_table_before_load(resolver, database_id, sql)?;
+    let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
+    emit_schema_entry(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        None,
+        SchemaEntryType::Table,
+        "sqlite_stat1",
+        "sqlite_stat1",
+        root_reg,
+        Some(sql.to_string()),
+    )?;
+    Ok(table)
+}
+
+/// A table that the engine makes for itself, built from the text `sql` of the row that
+/// the same statement writes for it. The statement needs the table for a cursor before
+/// a load reads the row. The root page of the table is 0.
+fn engine_table_before_load(
+    resolver: &Resolver,
+    database_id: usize,
+    sql: &str,
+) -> Result<BTreeTable> {
+    resolver.with_schema(database_id, |schema| {
+        resolver
+            .catalog
+            .dialect
+            .stored_sql()
+            .parse_table_sql(schema, sql, 0)
+    })
 }
 
 /// Opens `sqlite_schema` of the given database for writing and returns the

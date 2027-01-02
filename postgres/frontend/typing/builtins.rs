@@ -24,6 +24,10 @@ impl Catalog for Builtins {
         None
     }
 
+    fn relation_is_composite_type(&self, _relid: Oid) -> bool {
+        false
+    }
+
     fn namespace_by_name(&self, name: &str) -> Option<Oid> {
         PG_NAMESPACE
             .iter()
@@ -171,7 +175,7 @@ pub(crate) fn type_row<S: Clone + Into<Cow<'static, str>>>(row: &PgType<S>) -> T
     }
 }
 
-fn proc_row(row: &'static PgProc) -> ProcRow {
+pub(crate) fn proc_row(row: &'static PgProc) -> ProcRow {
     let default_count =
         usize::try_from(row.pronargdefaults).expect("a count in pg_proc is not negative");
     ProcRow {

@@ -12,12 +12,14 @@ use crate::types::IOResult;
 use crate::types::IOResultOr;
 use crate::IO;
 use crate::{
-    schema::{Column, Index, Schema, Table, Trigger, Type},
+    schema::{Column, Index, Schema, SqliteTriggerData, Table, Trigger, Type},
     types::{Value, ValueType},
     EncryptionOpts, LimboError, OpenFlags, Result,
 };
+use compact_str::CompactString;
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::future::Future;
 use turso_macros::match_ignore_ascii_case;
@@ -160,10 +162,10 @@ pub(crate) fn identifier_token_for_error(name: &crate::ast::Name) -> String {
 /// `sqlite3AddColumn` does: a name that starts with a quote and has no other
 /// quote characters before its last character loses its first and last
 /// characters, so `[x] INT` becomes `x] IN`. Other names go through [dequote].
-pub(crate) fn column_declared_type(type_name: &str) -> String {
+pub(crate) fn column_declared_type(type_name: &str) -> CompactString {
     match strip_type_name_quotes(type_name) {
-        Some(stripped) => stripped.to_string(),
-        None => dequote(type_name),
+        Some(stripped) => stripped.into(),
+        None => dequote(type_name).into(),
     }
 }
 
@@ -189,12 +191,12 @@ pub(crate) fn is_builtin_strict_type(written_type_name: &str) -> bool {
 /// Removes the quotes around the start of `source` the way SQLite's
 /// `sqlite3Dequote` does: when it starts with a quote character, only the
 /// first quoted token survives, so `"x" < +5` becomes just `x`.
-pub(crate) fn dequote(source: &str) -> String {
+pub(crate) fn dequote(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let close = match bytes.first() {
         Some(&c @ (b'"' | b'\'' | b'`')) => c,
         Some(b'[') => b']',
-        _ => return source.to_string(),
+        _ => return Cow::Borrowed(source),
     };
     let mut i = 1;
     while i < bytes.len() {
@@ -210,10 +212,10 @@ pub(crate) fn dequote(source: &str) -> String {
     }
     let inner = &source[1..i.min(source.len())];
     if close == b']' {
-        inner.to_string()
+        Cow::Borrowed(inner)
     } else {
         let quote = (close as char).to_string();
-        inner.replace(&format!("{quote}{quote}"), &quote)
+        Cow::Owned(inner.replace(&format!("{quote}{quote}"), &quote))
     }
 }
 
@@ -587,8 +589,10 @@ pub(crate) fn try_capture_parameters_column_agnostic(
 /// This function is used to determine whether two expressions are logically
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
+#[inline]
 pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, true, None)
+    // The check of the kinds answers most lookups in the cache of expressions without a call.
+    kinds_can_match(expr1, expr2) && exprs_match(expr1, expr2, true, None)
 }
 
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
@@ -610,6 +614,7 @@ pub(crate) fn schema_expr_is_equivalent(
 
 /// When `self_table` is set, the columns of SELF_TABLE in `expr1` are columns
 /// of `self_table`, as in `bound_to_table(expr1, self_table)`.
+#[turso_macros::spec(ensures: |matches| !*matches || kinds_can_match(expr1, expr2))]
 fn exprs_match(
     expr1: &Expr,
     expr2: &Expr,
@@ -918,6 +923,15 @@ fn exprs_match(
             expr1 == expr2
         }
     }
+}
+
+/// Whether [exprs_match] can match two expressions of these kinds. Different kinds match only
+/// through parentheses.
+#[inline]
+fn kinds_can_match(expr1: &Expr, expr2: &Expr) -> bool {
+    std::mem::discriminant(expr1) == std::mem::discriminant(expr2)
+        || matches!(expr1, Expr::Parenthesized(_))
+        || matches!(expr2, Expr::Parenthesized(_))
 }
 
 /// Whether `typed1` and `typed2` are the same node and their sub-expressions match
@@ -1660,22 +1674,6 @@ pub enum SchemaExprOwner<'a> {
     Trigger(&'a Trigger),
 }
 
-impl<'a> SchemaExprOwner<'a> {
-    /// The name of the table or view that the expression belongs to,
-    /// directly or through one of its indexes, triggers or policies.
-    pub(crate) fn relation_name(&self) -> &'a str {
-        match *self {
-            Self::ColumnDefault { table, .. }
-            | Self::GeneratedColumn { table, .. }
-            | Self::CheckConstraint { table, .. }
-            | Self::Policy { table, .. } => table.name(),
-            Self::Index(index) => &index.table_name,
-            Self::View(name) | Self::MaterializedView(name) => name,
-            Self::Trigger(trigger) => &trigger.table_name,
-        }
-    }
-}
-
 impl std::fmt::Display for SchemaExprOwner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let column_name = |column: &Column| column.name.clone();
@@ -1894,9 +1892,7 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
         | ast::Stmt::CreateSchema { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
-        | ast::Stmt::CreateFunction { .. }
-        | ast::Stmt::DropFunction { .. }
-        | ast::Stmt::DialectCatalog { .. }
+        | ast::Stmt::DialectCatalog(_)
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::DropPolicy { .. }
@@ -2019,9 +2015,7 @@ mod visit_mut {
             | ast::Stmt::CreateSchema { .. }
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
-            | ast::Stmt::CreateFunction { .. }
-            | ast::Stmt::DropFunction { .. }
-            | ast::Stmt::DialectCatalog { .. }
+            | ast::Stmt::DialectCatalog(_)
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
@@ -2114,11 +2108,16 @@ mod visit_mut {
         V: FnMut(&mut ast::Expr) -> Result<()>,
     {
         visitor(expr)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            visit_select_mut(select, visitor)?;
+        match expr {
+            ast::Expr::Subquery(select)
+            | ast::Expr::Exists(select)
+            | ast::Expr::InSelect { rhs: select, .. } => visit_select_mut(select, visitor)?,
+            ast::Expr::Unresolved(node) => {
+                if let ast::Unresolved::ArraySubLink(select) = &mut **node {
+                    visit_select_mut(select, visitor)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2130,10 +2129,11 @@ pub(crate) fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -
     if visitor.report_target_tables() {
         visitor.trigger_table(trigger)?;
     }
-    if let Some(when_clause) = &trigger.when_clause {
+    let data = SqliteTriggerData::of(trigger);
+    if let Some(when_clause) = &data.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
     }
-    for command in &trigger.commands {
+    for command in &data.commands {
         visit_trigger_cmd(command, visitor)?;
     }
     Ok(())
@@ -2761,35 +2761,6 @@ fn reject_cross_db_qualified_name(
         }
     }
     Ok(())
-}
-
-/// Returns true if the expression tree references a column whose name equals
-/// `col_name` without the case of its ASCII letters.
-pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> bool {
-    let mut found = false;
-    // The closure is infallible, so walk_expr cannot fail.
-    let _ = walk_expr(expr, &mut |e| {
-        if found {
-            return Ok(WalkControl::SkipChildren);
-        }
-        match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-    found
 }
 
 /// The expression of `SELECT <expr>` without FROM or any other clause.

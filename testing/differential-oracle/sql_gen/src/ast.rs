@@ -2590,7 +2590,7 @@ pub struct WindowFunctionExpr {
     /// Optional list of partition expressions.
     partition_by: Vec<Expr>,
     /// Optional list of order-by expressions with direction.
-    order_by: Vec<(Expr, OrderDirection)>,
+    pub(crate) order_by: Vec<(Expr, OrderDirection)>,
     /// Optional explicit frame clause.
     pub(crate) frame: Option<WindowFrame>,
 }

@@ -616,7 +616,8 @@ impl EncryptionContext {
         })
     }
 
-    pub(crate) fn cipher_mode(&self) -> CipherMode {
+    #[turso_macros::keep_visibility("turso-server uses this")]
+    pub fn cipher_mode(&self) -> CipherMode {
         self.cipher_mode
     }
 
@@ -654,7 +655,8 @@ impl EncryptionContext {
         self.decrypt_raw_with_ad(ciphertext, nonce, aad)
     }
 
-    pub(crate) fn decrypt_chunk_into(
+    #[turso_macros::keep_visibility("turso-server uses this")]
+    pub fn decrypt_chunk_into(
         &self,
         ciphertext: &[u8],
         nonce: &[u8],

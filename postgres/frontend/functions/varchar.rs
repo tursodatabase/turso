@@ -464,6 +464,7 @@ fn bpchar_hash_key<'a>(call: &Call<'a>) -> Result<std::borrow::Cow<'a, [u8]>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use crate::functions::arrayutils::tests::{refused_typmod_arrays, typmod_array};
     use crate::functions::varlena::testing::*;
 
@@ -1792,9 +1793,7 @@ mod tests {
     fn char_bpchar_refuses_a_byte_that_is_not_a_character() {
         for byte in [0, 128, 255] {
             let result = call("char_bpchar", DEFAULT, &[i(byte)]);
-            assert!(
-                matches!(result, Err(turso_core::LimboError::Dialect(error)) if error.code == "0A000")
-            );
+            assert_eq!(PgError::expect(&result.unwrap_err()).code, "0A000");
         }
     }
 
@@ -1824,9 +1823,7 @@ mod tests {
             "bpchar_smaller",
         ] {
             let result = call(symbol, EN_US, &[t("a"), t("B")]);
-            assert!(
-                matches!(result, Err(turso_core::LimboError::Dialect(error)) if error.code == "0A000")
-            );
+            assert_eq!(PgError::expect(&result.unwrap_err()).code, "0A000");
         }
     }
 

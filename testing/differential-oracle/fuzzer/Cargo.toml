@@ -30,7 +30,7 @@ turso_pg_client = { workspace = true }
 sql_gen_prop = { path = "../sql_gen_prop" }
 sql_gen = { path = "../sql_gen", features = ["serde"] }
 query-result-oracle = { path = "../../query-result-oracle" }
-rusqlite = { workspace = true, features = ["column_metadata"] }
+rusqlite = { workspace = true, features = ["column_metadata", "hooks"] }
 rand.workspace = true
 rand_chacha.workspace = true
 anyhow.workspace = true
@@ -43,6 +43,9 @@ parking_lot.workspace = true
 comfy-table = "7"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

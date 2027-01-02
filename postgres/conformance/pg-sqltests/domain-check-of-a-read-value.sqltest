@@ -1,0 +1,339 @@
+@database :memory:
+
+# The input function of a domain evaluates the CHECK constraints of the domain. array_in calls it
+# for each element, and json_to_record calls it for each field.
+
+setup pos {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+}
+
+@setup pos
+test array-constant-with-a-valid-value {
+    SELECT '{1,2}'::pos[], ('{ {1,2},{3,4} }'::pos[])[2][1], '{NULL,1}'::pos[];
+}
+expect {
+    {1,2}|3|{NULL,1}
+}
+
+# PostgreSQL calls the input function of a constant during parse analysis, before execution.
+@setup pos
+test array-constant-fails-when-no-row-needs-it {
+    SELECT '{-1}'::pos[] WHERE false;
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+@setup pos
+test array-constant-in-a-prepared-statement-fails-at-prepare {
+    PREPARE p AS SELECT '{-1}'::pos[];
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+# The elements are parsed from left to right, and the first error is reported.
+@setup pos
+test failed-check-before-an-element-that-is-not-a-number {
+    CREATE TABLE t (a pos[]);
+    INSERT INTO t VALUES ('{-1,x}');
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+@setup pos
+test element-that-is-not-a-number-before-a-failed-check {
+    CREATE TABLE t (a pos[]);
+    INSERT INTO t VALUES ('{x,-1}');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+@setup pos
+test array-text-of-each-row {
+    CREATE TABLE t (id integer, a pos[]);
+    INSERT INTO t SELECT id, v::pos[] FROM (VALUES (1, '{4,5}'), (2, '{6}')) AS s(id, v);
+    UPDATE t SET a = ('{' || id + 10 || '}')::pos[] WHERE id = 2;
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|{4,5}
+    2|{12}
+}
+
+@setup pos
+test array-text-of-a-later-row-fails {
+    SELECT v::pos[] FROM (VALUES ('{4,5}'), ('{-6}')) AS s(v);
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+test not-null-is-checked-before-check {
+    CREATE DOMAIN filled AS integer NOT NULL CHECK (value IS NOT NULL);
+    SELECT '{NULL}'::filled[];
+}
+@sqlstate 23502
+expect error {
+    domain filled does not allow null values
+}
+
+test check-sees-a-null-element {
+    CREATE DOMAIN filled AS integer CHECK (value IS NOT NULL);
+    SELECT '{NULL}'::filled[];
+}
+@sqlstate 23514
+expect error {
+    value for domain filled violates check constraint "filled_check"
+}
+
+test checks-run-in-the-order-of-their-names {
+    CREATE DOMAIN two AS integer
+        CONSTRAINT b CHECK (value > 0) CONSTRAINT a CHECK (value > 5);
+    SELECT '{-1}'::two[];
+}
+@sqlstate 23514
+expect error {
+    value for domain two violates check constraint "a"
+}
+
+# The type modifier is applied before the CHECK: the value is rounded to 9.99, and 9.999 to 10.00.
+test check-sees-the-value-with-the-type-modifier {
+    CREATE DOMAIN price AS numeric(5,2) CHECK (value < 10);
+    SELECT '{9.994}'::price[];
+}
+expect {
+    {9.99}
+}
+
+test check-fails-for-the-value-with-the-type-modifier {
+    CREATE DOMAIN price AS numeric(5,2) CHECK (value < 10);
+    SELECT '{9.999}'::price[];
+}
+@sqlstate 23514
+expect error {
+    value for domain price violates check constraint "price_check"
+}
+
+test check-reads-the-time-of-the-transaction {
+    CREATE DOMAIN clock AS timestamptz CHECK (value = now());
+    SELECT '{now}'::clock[] IS NOT NULL;
+}
+expect {
+    t
+}
+
+# The CHECK appends the date to a setting. If the CHECK runs twice, the setting has the date twice.
+test check-of-a-constant-that-reads-the-clock-runs-once {
+    CREATE DOMAIN logged AS date CHECK (set_config('application_name', current_setting('application_name') || value::text, false) <> '');
+    SET application_name = '';
+    SELECT ('{today}'::logged[])[1] = current_date;
+    SELECT current_setting('application_name') = current_date::text;
+}
+expect {
+    t
+    t
+}
+
+test check-that-fails-with-an-error {
+    CREATE DOMAIN divisor AS integer CHECK (10 / value > 1);
+    SELECT '{0}'::divisor[];
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# The CHECK of `few` contains an array of `pos`, so one domain CHECK evaluates another.
+@setup pos
+test check-that-reads-an-array-of-another-domain {
+    CREATE DOMAIN few AS text CHECK (cardinality(value::pos[]) < 3);
+    SELECT '{"{1,2}"}'::few[];
+}
+expect {
+    {"{1,2}"}
+}
+
+@setup pos
+test check-of-another-domain-fails-in-a-check {
+    CREATE DOMAIN few AS text CHECK (cardinality(value::pos[]) < 3);
+    SELECT '{"{1,-2}"}'::few[];
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+test record-column-of-a-domain-without-a-check {
+    CREATE DOMAIN d AS integer;
+    SELECT * FROM json_to_recordset('[{"a":1},{"a":null},{}]') AS x(a d);
+}
+expect {
+    1
+
+
+}
+
+@setup pos
+test record-column-of-a-domain {
+    SELECT * FROM jsonb_to_recordset('[{"a":5,"b":"{1}"},{"a":6,"b":"{2,3}"}]')
+        AS x(a pos, b pos[]);
+}
+expect {
+    5|{1}
+    6|{2,3}
+}
+
+@setup pos
+test record-column-of-a-domain-with-a-wrong-value {
+    SELECT * FROM json_to_recordset('[{"a":1},{"a":-1}]') AS x(a pos);
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+test record-without-the-key-of-a-not-null-domain {
+    CREATE DOMAIN filled AS integer NOT NULL;
+    SELECT * FROM json_to_record('{}') AS x(a filled);
+}
+@sqlstate 23502
+expect error {
+    domain filled does not allow null values
+}
+
+@compat-gap "function:domain_in"
+@setup pos
+test array-of-a-domain-as-a-column-default {
+    CREATE TABLE t (id integer, a pos[] DEFAULT '{1}');
+    INSERT INTO t (id) VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    {1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a value of a domain with a CHECK constraint is not supported in a constant of a stored definition
+}
+
+# Infinite recursion: the CHECK calls f, and f casts to the same domain. PostgreSQL stops at
+# max_stack_depth.
+@compat-gap "function:domain_in"
+test check-that-reads-an-array-of-its-own-domain {
+    CREATE FUNCTION f(int) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+    CREATE DOMAIN d AS integer CHECK (public.f(value));
+    CREATE OR REPLACE FUNCTION f(int) RETURNS boolean LANGUAGE sql
+        AS 'SELECT cardinality((''{'' || $1 || ''}'')::public.d[]) = 1';
+    SELECT '{1}'::d[];
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a check of a domain that reads a value of the same domain is not supported
+}
+
+# tursopg cannot evaluate the CHECK of a built-in domain, so it rejects the value.
+@compat-gap "function:domain_in"
+test array-of-a-built-in-domain-with-a-wrong-value {
+    SELECT '{5,-5}'::information_schema.cardinal_number[];
+}
+@sqlstate 23514
+expect error {
+    value for domain information_schema.cardinal_number violates check constraint "cardinal_number_domain_check"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a value of the domain cardinal_number is not supported
+}
+
+@compat-gap "function:json_to_record"
+test record-column-of-a-built-in-domain-with-a-wrong-value {
+    SELECT * FROM json_to_record('{"a":-5}') AS x(a information_schema.cardinal_number);
+}
+@sqlstate 23514
+expect error {
+    value for domain information_schema.cardinal_number violates check constraint "cardinal_number_domain_check"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a value of the domain cardinal_number is not supported
+}
+
+# tursopg cannot evaluate nextval in a CHECK that an input function evaluates. It can in a scalar
+# cast such as `5::small`, because that CHECK is compiled into the statement.
+@compat-gap "function:domain_in"
+test array-of-a-domain-whose-check-calls-nextval {
+    CREATE SEQUENCE s;
+    CREATE DOMAIN small AS integer CHECK (value < nextval('s') + 100);
+    SELECT 5::small;
+    SELECT '{5}'::small[];
+}
+expect {
+    5
+    {5}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a sequence function in an expression that a function runs is not supported
+}
+
+# In the tests below, the catalog changes after the session has cached the compiled CHECK.
+
+setup above-limit {
+    CREATE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 0';
+    CREATE DOMAIN above AS integer CHECK (value > public.lower_limit());
+    SELECT '{5}'::above[];
+}
+
+# PostgreSQL uses the old function, because its type cache has the CHECK with that function.
+@setup above-limit
+@compat-gap "function:domain_in"
+test check-after-its-function-is-replaced {
+    CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
+    SELECT '{5}'::above[];
+}
+expect {
+    {5}
+}
+@sqlstate 23514
+expect @tursopg error {
+    value for domain above violates check constraint "above_check"
+}
+
+@setup above-limit
+test check-after-a-rollback-of-the-replaced-function {
+    BEGIN;
+    CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
+    SELECT '{11}'::above[];
+    ROLLBACK;
+    SELECT '{5}'::above[];
+}
+expect {
+    {11}
+    {5}
+}
+
+test check-of-a-new-domain-after-a-rollback-of-the-old-one {
+    BEGIN;
+    CREATE DOMAIN d AS integer CHECK (value > 0);
+    SELECT '{1}'::d[];
+    ROLLBACK;
+    CREATE DOMAIN d AS integer CHECK (value < 0);
+    SELECT '{-1}'::d[];
+    SELECT '{1}'::d[];
+}
+@sqlstate 23514
+expect error {
+    value for domain d violates check constraint "d_check"
+}

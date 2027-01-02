@@ -4,13 +4,12 @@
 //! A place in the text is an index into the text, where C has a pointer.
 
 use super::regc_locale::equal_chrs;
-use super::regguts::{
-    stack_address, Cnfa, Color, Guts, RegResult, BACKR, DUPINF, MAX_STACK_DEPTH, NIL, SHORTER,
-};
+use super::regguts::{Cnfa, Color, Guts, RegResult, BACKR, DUPINF, NIL, SHORTER};
 use super::{
     Chr, RegMatch, RmDetail, REG_ASSERT, REG_ETOOBIG, REG_EXPECT, REG_ICASE, REG_INVARG,
     REG_NOMATCH, REG_NOSUB, REG_OKAY, REG_UBACKREF, REG_UIMPOSSIBLE,
 };
+use crate::functions::stack_depth::{stack_address, STACK_DEPTH_LIMIT};
 
 /// No set of states: the null pointer of C in a link between sets.
 pub(super) const NOSS: u32 = u32::MAX;
@@ -191,7 +190,7 @@ impl<'a> Vars<'a> {
 
     /// `STACK_TOO_DEEP`: whether the recursion must stop.
     pub(super) fn stack_too_deep(&self) -> bool {
-        self.stack_base.abs_diff(stack_address()) > MAX_STACK_DEPTH
+        self.stack_base.abs_diff(stack_address()) > STACK_DEPTH_LIMIT
     }
 
     /// Runs `f` with the DFA of the tree node `t`.

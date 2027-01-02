@@ -27,7 +27,7 @@ use super::{
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
         JoinType as PlanJoinType, JoinedTable, NameSource, Operation, OuterQueryReference,
         OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
-        TableReferences, WhereTerm, WhereTermOrigin,
+        SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
     },
     planner::{break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select, bind_select_arms},
@@ -1153,7 +1153,10 @@ fn reject_aggregates_and_windows_in_recursive_query(
         })
     });
     if has_windows {
-        crate::bail_parse_error!("cannot use window functions in recursive queries");
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::WindowInRecursiveTerm));
     }
     Ok(())
 }
@@ -1306,7 +1309,13 @@ fn parse_function_table(
     let argument_scope = BindScope {
         query: Some(&arguments_query),
         completion: crate::translate::expr::FinishMode::ByCaller,
-        ..*from_scope
+        // An argument can call an aggregate that an enclosing query computes, as in
+        // `SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM t`. Binding refuses
+        // an aggregate of this FROM clause's own query, because `computes_aggregates` is false.
+        allows_aggregates: true,
+        clause: SubqueryOrigin::FromFunction,
+        // `from_scope` is the clause that encloses the query of this FROM clause.
+        ..from_scope.nested()
     };
     let mut call = Expr::FunctionCall {
         name: qualified_name.name.clone(),
@@ -1356,6 +1365,7 @@ fn parse_function_table(
         qualified_name.name.as_str(),
         alias_name,
         columns.as_deref(),
+        crate::dialect::ExprClauseKind::FromFunction,
         resolver,
         binder,
         table_references,
@@ -1366,6 +1376,7 @@ fn parse_function_table(
 
 /// The scan table for the function call `call`, whose arguments are bound and typed.
 /// - `chosen`: the function that the typer chose.
+/// - `clause`: where the statement has the call, in FROM or in the select list.
 /// - `table_references`: the names that the arguments can read.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
@@ -1374,6 +1385,7 @@ pub(super) fn function_scan_table(
     name: &str,
     alias_name: Option<String>,
     columns: Option<&ast::TableCallColumns>,
+    clause: crate::dialect::ExprClauseKind,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
@@ -1384,7 +1396,7 @@ pub(super) fn function_scan_table(
         crate::dialect::CallKind::SetReturning => true,
         // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
-        crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
+        crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window { .. } => {
             unreachable!("FROM refuses an aggregate, and a window function needs OVER")
         }
     };
@@ -1422,7 +1434,7 @@ pub(super) fn function_scan_table(
         tables,
     )?;
     let (table_name, named_columns) =
-        typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
+        typing.function_columns(&call, name, alias_name.as_deref(), columns, clause, tables)?;
     let Expr::Typed(call) = call else {
         unreachable!("finish keeps the node of a call");
     };
@@ -1891,18 +1903,13 @@ fn parenthesized_join_output_columns(
             used_columns.push((source_table.internal_id, column_index));
         }
 
-        let has_rowid = match &source_table.table {
-            Table::BTree(btree) => btree.has_rowid,
-            Table::Virtual(_) => true,
-            Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
-        };
-        // A typed dialect has no rowid column.
-        if !has_rowid || resolver.typing.has_typer() {
+        if !source_table.table.has_rowid() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
-        if let Some(rowid_name) = ["_ROWID_", "ROWID", "OID"]
-            .into_iter()
+        let row_id_names = resolver.facts().names.row_id_names;
+        if let Some(rowid_name) = row_id_names
+            .iter()
             .find(|name| source_table.table.get_column_by_name(name).is_none())
         {
             result_columns.push(parenthesized_join_result_column(
@@ -1916,6 +1923,7 @@ fn parenthesized_join_output_columns(
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
+                    names: row_id_names,
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
             });
@@ -1937,7 +1945,15 @@ fn parenthesized_join_output_columns(
 
     let mut columns = query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
+    let names_row_ids = resolver.facts().names.parenthesized_join_names_row_ids;
     for column_index in 0..columns.len() {
+        if join_columns[column_index].source.is_rowid() && !names_row_ids {
+            // USING does not match a column with an empty name, and NATURAL JOIN skips a hidden
+            // column.
+            columns[column_index].name = String::new();
+            columns[column_index].set_hidden(true);
+            continue;
+        }
         let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;

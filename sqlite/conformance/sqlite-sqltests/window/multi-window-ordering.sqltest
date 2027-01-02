@@ -158,3 +158,20 @@ expect @js {
     2|1.5|12|12
     3|2||20
 }
+
+# The query of the first window computes the keys of the second window, also
+# when a key is a subquery that reads the row.
+@setup multi_window_base
+test second-window-with-a-subquery-in-its-key {
+    SELECT g, v, sum(v) OVER (PARTITION BY g ORDER BY v), count(*) OVER w
+    FROM multi_window_items
+    WINDOW w AS (PARTITION BY (SELECT multi_window_items.g))
+    ORDER BY v;
+}
+expect {
+    a|10|10|2
+    a|20|30|2
+    b|30|30|2
+    b|40|70|2
+    c|50|50|1
+}

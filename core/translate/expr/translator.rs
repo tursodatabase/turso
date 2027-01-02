@@ -2,7 +2,7 @@ use super::*;
 use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum NoConstantOptReason {
     /// The expression translation involves reusing register(s),
     /// so hoisting those register assignments is not safe.
@@ -17,6 +17,12 @@ pub enum NoConstantOptReason {
     /// loads into that register one time keeps the value that the trigger set
     /// for an earlier row.
     TriggerAssignment,
+    /// The statement computes a generated column after its BEFORE triggers,
+    /// because the dialect computes it only then. In the triggers, the register
+    /// of the column held NULL, or the value that a trigger assigned. A
+    /// constant that the statement loads into that register one time does not
+    /// replace these values for each row.
+    GeneratedAfterTriggers,
 }
 
 /// Controls how binary expressions are emitted.
@@ -372,6 +378,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             tests,
             scan: true,
+            row_test,
             affinity_str: _,
         } => typed::emit_in_subquery_scan(
             program,
@@ -379,7 +386,7 @@ fn translate_subquery_result_expr(
             resolver,
             lhs.as_deref().expect("an IN subquery has a left side"),
             *not_in,
-            (*cursor_id, tests),
+            (*cursor_id, tests, *row_test),
             target_register,
         ),
         SubqueryType::In {
@@ -387,7 +394,12 @@ fn translate_subquery_result_expr(
             affinity_str,
             tests,
             scan: false,
+            row_test,
         } => {
+            turso_assert!(
+                *row_test == ast::SubqueryRowTest::default(),
+                "a search of the ephemeral index finds only the rows whose column tests are all true"
+            );
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
             // jump here when we can definitely include the row (result = 1/true)
@@ -608,15 +620,13 @@ fn translate_subquery_result_expr(
                 ));
             }
             if let Some(row_count_reg) = *row_count_reg {
-                program.emit_insn(Insn::HaltIfNull {
-                    constraint_info: None,
-                    target_reg: row_count_reg,
-                    err_code: SQLITE_ERROR,
-                    description: CompactString::const_new(
-                        "more than one row returned by a subquery used as an expression",
-                    ),
-                    on_error: crate::error::ErrorAction::Abort,
-                });
+                let error = resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_second_row_of_scalar_subquery()
+                    .expect_err("core counts the rows only if the dialect refuses a second one");
+                program.emit_halt_err_if_null(row_count_reg, error);
             }
             program.emit_insn(Insn::Copy {
                 src_reg: result_reg_start + column,
@@ -641,18 +651,29 @@ fn translate_binary_expr(
     };
     // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE specially.
     // These use truth semantics (only non-zero numbers are truthy) rather than equality.
-    if matches!(op, ast::Operator::Is | ast::Operator::IsNot) {
-        if let Some(is_true_literal) = truth_test_rhs(e2) {
-            return translate_truth_test_expr(
-                program,
-                referenced_tables,
-                e1,
-                *op == ast::Operator::IsNot,
-                is_true_literal,
-                target_register,
-                resolver,
-            );
-        }
+    if let Some(test) = truth_test(expr) {
+        return translate_truth_test_expr(
+            program,
+            referenced_tables,
+            &test,
+            target_register,
+            resolver,
+        );
+    }
+
+    if matches!(op, ast::Operator::And | ast::Operator::Or)
+        && resolver.facts().values.and_or_stop_only_at_deciding_operand
+        && !has_constant_that_can_fail(e2, &ExprContext::new(referenced_tables, resolver))
+    {
+        return translate_and_or_in_order(
+            program,
+            referenced_tables,
+            e1,
+            op,
+            e2,
+            target_register,
+            resolver,
+        );
     }
 
     binary_expr_shared(
@@ -668,25 +689,92 @@ fn translate_binary_expr(
     Ok(target_register)
 }
 
-#[inline(never)]
-fn translate_truth_test_expr(
+/// Computes `e1 AND e2` or `e1 OR e2`, and skips `e2` if `e1` decides the result. See
+/// [crate::dialect::ValueFacts::and_or_stop_only_at_deciding_operand].
+fn translate_and_or_in_order(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
-    operand: &ast::Expr,
-    is_not: bool,
-    is_true_literal: bool,
+    e1: &ast::Expr,
+    op: &ast::Operator,
+    e2: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let e1_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
+    let e1_decides = program.allocate_label();
+    let done = program.allocate_label();
+    let is_and = *op == ast::Operator::And;
+    program.emit_insn(if is_and {
+        Insn::IfNot {
+            reg: e1_reg,
+            target_pc: e1_decides,
+            jump_if_null: false,
+        }
+    } else {
+        Insn::If {
+            reg: e1_reg,
+            target_pc: e1_decides,
+            jump_if_null: false,
+        }
+    });
+    let e2_reg = resolve_expr(program, referenced_tables, e2, resolver)?;
+    program.emit_insn(if is_and {
+        Insn::And {
+            lhs: e1_reg,
+            rhs: e2_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::Or {
+            lhs: e1_reg,
+            rhs: e2_reg,
+            dest: target_register,
+        }
+    });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(e1_decides);
+    program.emit_bool(!is_and, target_register);
+    program.preassign_label_to_next_insn(done);
+    Ok(target_register)
+}
+
+/// Whether `expr` has a constant that can fail, such as `1 / 0`. PostgreSQL computes its constants
+/// when it plans the statement. So such a constant gives an error also in an operand that AND or OR
+/// does not need.
+// FIXME(pg-const-fold): constant folding in the planner replaces this function.
+pub(super) fn has_constant_that_can_fail(expr: &ast::Expr, ctx: &ExprContext) -> bool {
+    // This check visits each part one time, and the walk below visits the parts of each part.
+    if !expression_can_fail_on_input(expr, ctx) {
+        return false;
+    }
+    let mut found = false;
+    walk_expr(expr, &mut |part: &ast::Expr| -> Result<WalkControl> {
+        found |= part.is_constant(ctx.resolver()) && expression_can_fail_on_input(part, ctx);
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
+#[inline(never)]
+pub(super) fn translate_truth_test_expr(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    test: &TruthTest<'_>,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
     let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, operand, reg, resolver)?;
-    // For NULL: IS variants return 0, IS NOT variants return 1
-    // For non-NULL: IS TRUE/IS NOT FALSE return truthy, IS FALSE/IS NOT TRUE return !truthy
+    translate_expr(program, referenced_tables, test.operand, reg, resolver)?;
     program.emit_insn(Insn::IsTrue {
         reg,
         dest: target_register,
-        null_value: is_not,
-        invert: is_not == is_true_literal,
+        null_value: test.result_when_null,
+        invert: !test.result_when_true,
     });
     Ok(target_register)
 }
@@ -717,57 +805,51 @@ fn translate_case_expr(
     let return_label = program.allocate_label();
     let mut next_case_label = program.allocate_label();
     // Only allocate a reg to hold the base expression if one was provided.
-    // And base_reg then becomes the flag we check to see which sort of
-    // case statement we're processing.
-    let base_reg = base.as_ref().map(|_| program.alloc_register());
-    let expr_reg = program.alloc_register();
-    if let Some(base_expr) = base {
-        translate_expr(
-            program,
-            referenced_tables,
-            base_expr,
-            base_reg.unwrap(),
-            resolver,
-        )?;
+    let base = match base.as_deref() {
+        Some(base_expr) => {
+            let base_reg = program.alloc_register();
+            translate_expr(program, referenced_tables, base_expr, base_reg, resolver)?;
+            Some((base_expr, base_reg))
+        }
+        None => None,
     };
     for (when_expr, then_expr) in when_then_pairs {
-        let when_reg = translate_expr_no_constant_opt(
-            program,
-            referenced_tables,
-            when_expr,
-            expr_reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
-        match base_reg {
+        match base {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
-            Some(base_reg) => program.emit_insn(Insn::Ne {
-                lhs: base_reg,
-                rhs: when_reg,
-                target_pc: next_case_label,
-                // A NULL result is considered untrue when evaluating WHEN terms.
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(comparison_affinity(
-                        base.as_deref()
-                            .expect("base_reg is set only with a base expression"),
-                        when_expr.as_ref(),
+            Some((base_expr, base_reg)) => {
+                // As in SQLite, a constant is computed one time and not for each row.
+                let when_reg = resolve_expr(program, referenced_tables, when_expr, resolver)?;
+                program.emit_insn(Insn::Ne {
+                    lhs: base_reg,
+                    rhs: when_reg,
+                    target_pc: next_case_label,
+                    // A NULL result is considered untrue when evaluating WHEN terms.
+                    flags: CmpInsFlags::default().jump_if_null().with_affinity(
+                        comparison_affinity(
+                            base_expr,
+                            when_expr.as_ref(),
+                            &ExprContext::new(referenced_tables, resolver),
+                        ),
+                    ),
+                    collation: comparison_collation(
+                        base_expr,
+                        when_expr,
                         &ExprContext::new(referenced_tables, resolver),
-                    )),
-                collation: comparison_collation(
-                    base.as_deref()
-                        .expect("base_reg is set only with a base expression"),
-                    when_expr,
-                    &ExprContext::new(referenced_tables, resolver),
-                )?,
-            }),
+                    )?,
+                });
+            }
             // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
-            None => program.emit_insn(Insn::IfNot {
-                reg: when_reg,
-                target_pc: next_case_label,
-                jump_if_null: true,
-            }),
-        };
+            None => {
+                translate_jump_if_not_true(
+                    program,
+                    referenced_tables,
+                    when_expr,
+                    ConditionKind::Operand,
+                    next_case_label,
+                    resolver,
+                )?;
+            }
+        }
         // THEN...
         translate_expr_no_constant_opt(
             program,
@@ -1024,7 +1106,14 @@ fn translate_function_call_expr(
                     });
                     Ok(target_register)
                 }
-                ScalarFunc::Coalesce => {
+                // As in SQLite, ifnull() is coalesce() with two arguments.
+                ScalarFunc::Coalesce | ScalarFunc::IfNull => {
+                    if matches!(srf, ScalarFunc::IfNull) && args.len() != 2 {
+                        crate::bail_parse_error!(
+                            "{} function requires exactly 2 arguments",
+                            srf.to_string()
+                        );
+                    }
                     let args = expect_arguments_min!(args, 2, srf);
 
                     // coalesce function is implemented as a series of not null checks
@@ -1101,70 +1190,24 @@ fn translate_function_call_expr(
                     });
                     Ok(target_register)
                 }
-                ScalarFunc::IfNull => {
-                    if args.len() != 2 {
-                        crate::bail_parse_error!(
-                            "{} function requires exactly 2 arguments",
-                            srf.to_string()
-                        );
-                    }
-                    let temp_reg = program.alloc_register();
-                    translate_expr_no_constant_opt(
-                        program,
-                        referenced_tables,
-                        &args[0],
-                        temp_reg,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    let before_copy_label = program.allocate_label();
-                    program.emit_insn(Insn::NotNull {
-                        reg: temp_reg,
-                        target_pc: before_copy_label,
-                    });
-
-                    translate_expr_no_constant_opt(
-                        program,
-                        referenced_tables,
-                        &args[1],
-                        temp_reg,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.preassign_label_to_next_insn(before_copy_label);
-                    program.emit_insn(Insn::Copy {
-                        src_reg: temp_reg,
-                        dst_reg: target_register,
-                        extra_amount: 0,
-                    });
-
-                    Ok(target_register)
-                }
                 ScalarFunc::Iif => {
                     let args = expect_arguments_min!(args, 2, srf);
 
                     let iif_end_label = program.allocate_label();
-                    let condition_reg = program.alloc_register();
 
                     for pair in args.chunks_exact(2) {
                         let condition_expr = &pair[0];
                         let value_expr = &pair[1];
                         let next_check_label = program.allocate_label();
 
-                        translate_expr_no_constant_opt(
+                        translate_jump_if_not_true(
                             program,
                             referenced_tables,
                             condition_expr,
-                            condition_reg,
+                            ConditionKind::Operand,
+                            next_check_label,
                             resolver,
-                            NoConstantOptReason::RegisterReuse,
                         )?;
-
-                        program.emit_insn(Insn::IfNot {
-                            reg: condition_reg,
-                            target_pc: next_check_label,
-                            jump_if_null: true,
-                        });
 
                         translate_expr_no_constant_opt(
                             program,
@@ -1943,16 +1986,12 @@ fn translate_column_expr(
                                 .or(index_cursor_id)
                                 .expect("cursor should be opened")
                         };
-                        do_emit_table_column(
+                        emit_virtual_column(
                             program,
                             row_cursor_id,
-                            &SelfTableContext::ForSelect {
-                                table_ref_id: *table_ref_id,
-                                referenced_tables: referenced_tables.unwrap().clone(),
-                            },
-                            referenced_tables,
+                            *table_ref_id,
+                            referenced_tables.unwrap(),
                             table_column,
-                            *column,
                             target_register,
                             resolver,
                         )?;
@@ -2161,6 +2200,10 @@ fn translate_rowid_expr(
         });
         return Ok(target_register);
     }
+    if let Table::FromClauseSubquery(_) = table {
+        emit_subquery_row_read(program, *table_ref_id, target_register);
+        return Ok(target_register);
+    }
     let Table::BTree(btree) = table else {
         crate::bail_error!(UndefinedColumn, "no such column: rowid");
     };
@@ -2219,6 +2262,36 @@ fn translate_rowid_expr(
         });
     }
     Ok(target_register)
+}
+
+/// Writes to `target_register` a value that is NULL exactly when an outer join left out the row
+/// of the FROM subquery `table`, as the rowid of a table is.
+fn emit_subquery_row_read(
+    program: &mut ProgramBuilder,
+    table: ast::TableInternalId,
+    target_register: usize,
+) {
+    if let Some(row_register) = program.subquery_row_register(table) {
+        program.emit_insn(Insn::Copy {
+            src_reg: row_register,
+            dst_reg: target_register,
+            extra_amount: 0,
+        });
+        return;
+    }
+    // The rows of the subquery are in an index only, and expressions read its cursor.
+    let cursor_id = program.resolve_any_index_cursor_id_for_table(table);
+    let done = program.allocate_label();
+    program.emit_insn(Insn::Integer {
+        value: 1,
+        dest: target_register,
+    });
+    program.emit_insn(Insn::IfNullRow {
+        cursor_id,
+        target_pc: done,
+        dest: target_register,
+    });
+    program.preassign_label_to_next_insn(done);
 }
 
 #[inline(never)]
@@ -2420,46 +2493,31 @@ fn translate_raise_expr(
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
             // RAISE(IGNORE): halt the trigger subprogram and skip the triggering row
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 0,
-                description: CompactString::default(),
-                on_error: crate::vdbe::insn::HaltAction::Ignore,
-                description_reg: None,
-            });
+            program.emit_raise_ignore();
         }
         ResolveType::Fail | ResolveType::Abort | ResolveType::Rollback => {
             if !in_trigger && *resolve_type != ResolveType::Abort {
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
 
-            let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);
-            let err_code = if in_trigger {
-                SQLITE_CONSTRAINT_TRIGGER
-            } else {
-                SQLITE_ERROR
-            };
+            let action = ErrorAction::from_resolve_type(*resolve_type);
             match msg_expr {
                 Some(e) => match e.as_ref() {
                     ast::Expr::Literal(ast::Literal::String(s)) => {
-                        program.emit_insn(Insn::Halt {
-                            constraint_info: None,
-                            err_code,
-                            description: sanitize_string(s).into(),
-                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: None,
-                        });
+                        program.emit_halt_err(LimboError::raise(
+                            sanitize_string(s),
+                            action,
+                            in_trigger,
+                        ));
                     }
                     _ => {
                         // Expression-based error message: evaluate at runtime
                         let reg = program.alloc_register();
                         translate_expr(program, referenced_tables, e, reg, resolver)?;
-                        program.emit_insn(Insn::Halt {
-                            constraint_info: None,
-                            err_code,
-                            description: CompactString::default(),
-                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: Some(crate::vdbe::insn::to_u32(reg)),
+                        program.emit_halt_err(HaltError::Raise {
+                            message_reg: crate::vdbe::insn::to_u32(reg),
+                            action,
+                            in_trigger,
                         });
                     }
                 },

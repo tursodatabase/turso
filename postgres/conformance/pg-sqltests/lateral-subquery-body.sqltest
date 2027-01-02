@@ -1,9 +1,8 @@
 @database :memory:
 
 # Window functions over or inside a LATERAL subquery, through the PostgreSQL
-# frontend (tursopg). The expected rows are PostgreSQL 18.7's. tursopg refuses
-# window function calls with 0A000 (FIXME(pg-window)), so each test is a gap
-# test. The same SQL runs through the SQLite frontend in
+# frontend (tursopg). The expected rows are PostgreSQL 18.7's. The same SQL runs
+# through the SQLite frontend in
 # sqlite/conformance/turso-sqltests/lateral-subquery-body.sqltest.
 
 setup data {
@@ -16,7 +15,6 @@ setup data {
 }
 
 @setup data
-@compat-gap "syntax:window-function"
 test row-number-inside-lateral {
     SELECT t1.a, s.c, s.rn FROM t1, LATERAL (SELECT c, row_number() OVER (ORDER BY c) AS rn FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -28,13 +26,8 @@ expect {
     3|40|1
     3|40|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test rank-inside-lateral {
     SELECT t1.a, s.c, s.r FROM t1, LATERAL (SELECT c, rank() OVER (ORDER BY c) AS r FROM t2 WHERE t2.a <= t1.a) AS s WHERE t1.a = 3 ORDER BY 2, 3;
 }
@@ -46,13 +39,8 @@ expect {
     3|40|5
     3|40|5
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function rank\(\) is not supported
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-running-sum-inside-lateral {
     SELECT t1.a, s.c, s.running FROM t1, LATERAL (SELECT c, sum(c) OVER (ORDER BY c ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -64,13 +52,8 @@ expect {
     3|40|40
     3|40|80
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-reads-outer-column-in-argument {
     SELECT t1.a, s.c, s.v FROM t1, LATERAL (SELECT c, max(c + t1.a) OVER () AS v FROM t2 WHERE t2.a = 2) AS s WHERE t1.a < 3 ORDER BY 1, 2;
 }
@@ -82,13 +65,8 @@ expect {
     2|25|32
     2|30|32
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-result-filtered-outside {
     SELECT t1.a, s.c FROM t1, LATERAL (SELECT c, row_number() OVER (ORDER BY c DESC) AS rn FROM t2 WHERE t2.a = t1.a) AS s WHERE s.rn = 1 ORDER BY 1;
 }
@@ -97,13 +75,8 @@ expect {
     2|30
     3|40
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-partition-inside-lateral {
     SELECT t1.a, s.a, s.c, s.total FROM t1, LATERAL (SELECT a, c, sum(c) OVER (PARTITION BY a) AS total FROM t2 WHERE t2.a <= t1.a) AS s WHERE t1.a = 2 ORDER BY 2, 3;
 }
@@ -113,13 +86,8 @@ expect {
     2|2|25|75
     2|2|30|75
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-lag-inside-lateral {
     SELECT t1.a, s.c, s.prev FROM t1, LATERAL (SELECT c, lag(c) OVER (ORDER BY c) AS prev FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -130,8 +98,4 @@ expect {
     2|30|25
     3|40|
     3|40|40
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function lag\(anyelement\) is not supported
 }

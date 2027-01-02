@@ -90,6 +90,8 @@ A column rename fails if:
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
 
+Through the PostgreSQL frontend, a rename of a column that a row-level security policy uses fails with SQLSTATE `0A000` (feature not supported). PostgreSQL renames the column in the policy too.
+
 ### Example
 
 ```sql
@@ -217,6 +219,11 @@ When more than one view reads the column, the error names the first of them in t
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
+Through the PostgreSQL frontend, `DROP COLUMN` fails with these SQLSTATEs:
+
+- `2BP01` (dependent objects still exist), when an object that the statement does not drop uses the column: a generated column, a row-level security policy, or a foreign key of another table. The message is that of PostgreSQL, and the DETAIL names the objects.
+- `0A000` (feature not supported), when PostgreSQL drops the column but Turso cannot: the column is in the primary key or in a `UNIQUE` constraint, an index uses the column, a `CHECK` constraint of the table or of another column reads the column, the table has no other column, or each other column of the table is a generated column. The message gives the reason. `DROP COLUMN ... CASCADE` fails with `0A000` too.
+
 ### Examples
 
 #### Drop a column
@@ -318,6 +325,21 @@ ALTER TABLE pets ADD UNIQUE (name);                            -- pets_name_key
 ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners; -- pets_owner_id_fkey
 ALTER TABLE pets ADD CONSTRAINT name_not_empty CHECK (name <> '');
 ```
+
+## ALTER COLUMN SET/DROP DEFAULT and SET/DROP NOT NULL (PostgreSQL frontend)
+
+The PostgreSQL frontend accepts these forms of PostgreSQL's `ALTER COLUMN`:
+
+```sql
+ALTER TABLE table-name ALTER COLUMN column-name SET DEFAULT expression;
+ALTER TABLE table-name ALTER COLUMN column-name DROP DEFAULT;
+ALTER TABLE table-name ALTER COLUMN column-name SET NOT NULL;
+ALTER TABLE table-name ALTER COLUMN column-name DROP NOT NULL;
+```
+
+A new default follows the rules of a default of `CREATE TABLE`: it is converted to the type of the column, and a value that does not convert fails with the error that PostgreSQL gives, such as SQLSTATE `22P02` or `42804`. `SET DEFAULT` gives the default a new row in `pg_attrdef`, with a new oid. `DROP DEFAULT` deletes the row. The sequence of a `serial` column stays when its default is dropped.
+
+`SET NOT NULL` first reads the rows of the table. If a row has a NULL in the column, the statement fails with SQLSTATE `23502`, and the table does not change. `DROP NOT NULL` of a column of the primary key fails with SQLSTATE `42P16`. A change of the default of a generated column, a change of the default of an identity column, and `DROP NOT NULL` of an identity column fail with SQLSTATE `42601`, as in PostgreSQL.
 
 ## Examples
 

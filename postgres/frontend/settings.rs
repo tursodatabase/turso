@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
@@ -8,6 +9,10 @@ use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
 use crate::functions::bool::parse_bool;
+use crate::functions::pseudorandomfuncs::BackendPrng;
+use crate::functions::session::Attribute;
+use crate::typer::PgTyper;
+use turso_core::dialect::PreparedExpression;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -29,35 +34,131 @@ pub(crate) struct PgSessionState {
             ),
         >,
     >,
-    /// The text of the CREATE FUNCTION statement that the session translated
-    /// last, with what the statement defines. The engine gives only the
-    /// text back when it stores the function, and with this the frontend
-    /// does not parse the text a second time.
-    created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The stack of domains whose CHECK constraints are being evaluated by input functions. It
+    /// detects recursion.
+    checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+    domain_casts: Mutex<DomainCasts>,
+    backend_pid: BackendPid,
+    record_types: Mutex<RecordTypes>,
+    prng: Mutex<BackendPrng>,
+}
+
+/// The PostgreSQL backend process ID, as `pg_backend_pid()` returns it. tursopg runs all sessions
+/// in one process, so here it is a session number instead.
+struct BackendPid(i32);
+
+impl Default for BackendPid {
+    fn default() -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let earlier_sessions = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        // Counts from 1 to i32::MAX, then wraps around to 1.
+        Self((earlier_sessions % i32::MAX as u32) as i32 + 1)
+    }
+}
+
+/// The session's cache of compiled CHECK constraints. It holds one compiled cast for each domain,
+/// such as `$1::posint`. Running the cast runs the CHECK constraints.
+#[derive(Default)]
+struct DomainCasts {
+    /// The typer that the schema had when the casts were compiled. Each change of the catalog makes
+    /// a new typer, so the casts are out of date if the schema has a different one.
+    typer: Option<Arc<PgTyper>>,
+    by_domain: HashMap<turso_pg_catalog::Oid, PreparedExpression>,
+}
+
+/// The anonymous row types of a session: the record cache of `typcache.c`. The type modifier of
+/// a value of the type `record` is the position of its row type in `by_typmod`.
+#[derive(Default)]
+struct RecordTypes {
+    by_typmod: Vec<Arc<[Attribute]>>,
+    typmods: HashMap<Arc<[Attribute]>, i32>,
 }
 
 impl PgSessionState {
-    /// Keeps what the CREATE FUNCTION statement with the text `sql`
-    /// defines, for [`Self::take_created_function`].
-    pub(crate) fn keep_created_function(
-        &self,
-        sql: &str,
-        definition: crate::sql_functions::Definition,
-    ) {
-        *self.created_function.lock().unwrap() = Some((sql.to_string(), definition));
+    /// See [`crate::PgConnection::backend_pid`].
+    pub(crate) fn backend_pid(&self) -> i32 {
+        self.backend_pid.0
     }
 
-    /// What the CREATE FUNCTION statement with the text `sql` defines, when
-    /// it is the statement that the session translated last.
-    pub(crate) fn take_created_function(
+    /// See [`crate::functions::session::SessionState::backend_prng`].
+    pub(crate) fn prng(&self) -> &Mutex<BackendPrng> {
+        &self.prng
+    }
+
+    /// Runs `check` with `domain` on the stack of domains being checked. None when it is already on
+    /// the stack: the CHECK is recursive.
+    pub(crate) fn check_domain<T>(
         &self,
-        sql: &str,
-    ) -> Option<crate::sql_functions::Definition> {
-        let mut created = self.created_function.lock().unwrap();
-        match created.take() {
-            Some((kept, definition)) if kept == sql => Some(definition),
-            _ => None,
+        domain: turso_pg_catalog::Oid,
+        check: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut checked = self.checked_domains.lock().unwrap();
+        if checked.contains(&domain) {
+            return None;
         }
+        checked.push(domain);
+        drop(checked);
+        let result = check();
+        self.checked_domains.lock().unwrap().pop();
+        Some(result)
+    }
+
+    /// Returns the compiled cast of `$1` to `domain`. If the cache has no valid cast, calls
+    /// `compile` and caches the result.
+    pub(crate) fn domain_cast(
+        &self,
+        connection: &Connection,
+        domain: turso_pg_catalog::Oid,
+        compile: impl FnOnce() -> turso_core::Result<PreparedExpression>,
+    ) -> turso_core::Result<PreparedExpression> {
+        let typer = connection.with_schema(turso_core::MAIN_DB_ID, |schema| {
+            let state = crate::schema_state::schema_state(schema);
+            state
+                .expect("a domain is in the schema state")
+                .typer()
+                .clone()
+        });
+        let is_current = |casts: &DomainCasts| {
+            let kept = casts.typer.as_ref();
+            kept.is_some_and(|kept| Arc::ptr_eq(kept, &typer))
+        };
+        let casts = self.domain_casts.lock().unwrap();
+        if let Some(cast) = casts.by_domain.get(&domain) {
+            if is_current(&casts) && cast.matches_settings_of(connection) {
+                return Ok(cast.clone());
+            }
+        }
+        // The CHECK can contain a constant of another domain. Compiling that constant calls this
+        // function again, which locks `domain_casts`.
+        drop(casts);
+        let cast = compile()?;
+        let mut casts = self.domain_casts.lock().unwrap();
+        if !is_current(&casts) {
+            casts.by_domain.clear();
+            casts.typer = Some(typer);
+        }
+        casts.by_domain.insert(domain, cast.clone());
+        Ok(cast)
+    }
+
+    /// `assign_record_type_typmod` of `typcache.c`: the type modifier of the anonymous row type
+    /// with the columns `tupdesc`. Equal columns have the same type modifier.
+    pub(crate) fn assign_record_type_typmod(&self, tupdesc: Vec<Attribute>) -> i32 {
+        let mut types = self.record_types.lock().unwrap();
+        if let Some(typmod) = types.typmods.get(tupdesc.as_slice()) {
+            return *typmod;
+        }
+        let tupdesc: Arc<[Attribute]> = tupdesc.into();
+        let typmod = i32::try_from(types.by_typmod.len()).expect("a session has few row types");
+        types.by_typmod.push(tupdesc.clone());
+        types.typmods.insert(tupdesc, typmod);
+        typmod
+    }
+
+    /// The columns of the anonymous row type with the type modifier `typmod`, or None.
+    pub(crate) fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
+        let types = self.record_types.lock().unwrap();
+        types.by_typmod.get(usize::try_from(typmod).ok()?).cloned()
     }
 
     /// Keeps a statement of `PREPARE`, which runs in the transaction that starts at
@@ -590,7 +691,7 @@ impl FixedParameter {
             Ok(())
         } else {
             Err(crate::error::sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+                turso_pg_parser::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "invalid value for parameter \"{}\": \"{value}\"; supported value is \"{}\"",
                     self.name, self.value
@@ -607,7 +708,7 @@ impl FixedParameter {
 fn read_bool_setting(name: &str, value: &str) -> turso_core::Result<bool> {
     parse_bool(value).ok_or_else(|| {
         crate::error::sqlstate_error(
-            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+            turso_pg_parser::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("parameter \"{name}\" requires a Boolean value"),
             None,
         )
@@ -738,7 +839,34 @@ fn setting_key(name: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_parameter, ConfigParameter, Parameter, FIXED_PARAMETERS};
+    use super::{find_parameter, ConfigParameter, Parameter, PgSessionState, FIXED_PARAMETERS};
+    use crate::functions::session::Attribute;
+
+    /// A statement that runs again adds no row type to the session.
+    #[test]
+    fn equal_anonymous_row_types_have_one_type_modifier() {
+        let state = PgSessionState::default();
+        let columns = |name: &str, atttypid| {
+            vec![Attribute {
+                attname: name.to_string(),
+                atttypid,
+                attcollation: 0,
+                atttypmod: -1,
+                attisdropped: false,
+            }]
+        };
+        assert_eq!(state.assign_record_type_typmod(columns("a", 23)), 0);
+        assert_eq!(state.assign_record_type_typmod(columns("a", 23)), 0);
+        assert_eq!(state.assign_record_type_typmod(columns("b", 23)), 1);
+        assert_eq!(state.assign_record_type_typmod(columns("a", 25)), 2);
+        assert_eq!(state.assign_record_type_typmod(columns("b", 23)), 1);
+        assert_eq!(
+            state.record_type_attributes(2).as_deref(),
+            Some(columns("a", 25).as_slice())
+        );
+        assert_eq!(state.record_type_attributes(3), None);
+        assert_eq!(state.record_type_attributes(-1), None);
+    }
 
     #[test]
     fn config_parameter_parses_sql_names() {

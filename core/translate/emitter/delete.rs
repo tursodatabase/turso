@@ -1,5 +1,5 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
-use crate::ast::{TableInternalId, TriggerEvent};
+use crate::ast::TableInternalId;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -19,7 +19,7 @@ use crate::{
             ReturningBufferCtx,
         },
         fkeys::{
-            build_index_affinity_string, emit_child_key_in_parent_form,
+            build_index_affinity_string, close_probe_cursor, emit_child_key_in_parent_form,
             emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
             open_read_table, ForeignKeyActions,
         },
@@ -74,7 +74,7 @@ fn emit_row_loop_delete(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     let returning_buffer = if !plan.result_columns.is_empty() {
         let table_ref = plan.table_references.joined_tables().first().unwrap();
@@ -83,6 +83,7 @@ fn emit_row_loop_delete(
             &table_ref.table.legacy_name_ref(),
             &plan.result_columns,
             &plan.table_references,
+            table_ref.op.affects_max_1_row(),
         )?)
     } else {
         None
@@ -195,6 +196,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.fires_triggers,
         )?;
 
         // Continue loop
@@ -241,6 +243,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.fires_triggers,
         )?;
 
         // Clean up and close the main execution loop
@@ -600,12 +603,12 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
         });
 
         // Parent FOUND, no decrement
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         program.emit_insn(Insn::Goto { target_pc: done });
 
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         emit_on_missing(program, done);
         program.preassign_label_to_next_insn(done);
     } else {
@@ -642,10 +645,10 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
             num_regs: n,
         });
         program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: icur });
+        close_probe_cursor(program, fk_ref, icur);
         emit_on_missing(program, ok);
         program.preassign_label_to_next_insn(ok);
-        program.emit_insn(Insn::Close { cursor_id: icur });
+        close_probe_cursor(program, fk_ref, icur);
     }
     program.preassign_label_to_next_insn(skip_decrement);
     Ok(())
@@ -663,6 +666,7 @@ fn emit_delete_insns<'a>(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    has_delete_triggers: bool,
 ) -> Result<()> {
     let table_reference = table_references.joined_tables().first().unwrap();
     if table_reference
@@ -698,14 +702,9 @@ fn emit_delete_insns<'a>(
             unreachable!("access through MultiIndexScan is not supported for delete statements")
         }
     };
-    let btree_table = table_reference.btree();
-    let namespace = table_reference.namespace;
     let main_table_cursor_id = program.resolve_cursor_id(&CursorKey::table(internal_id));
     let iteration_index = table_reference.op.index();
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
-        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
-    });
 
     let cols_len = table_reference.columns().len();
     let (columns_start_reg, rowid_reg): (Option<usize>, usize) = {
@@ -751,32 +750,31 @@ fn emit_delete_insns<'a>(
         }
     };
 
-    // Capture iteration index key values BEFORE deleting the main table row,
-    // since the main table cursor will be invalidated after deletion.
-    let iteration_idx_delete_ctx = if let Some(index) = iteration_index {
-        let iteration_index_cursor =
-            program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-        for reg_offset in 0..index.columns.len() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                index,
-                reg_offset,
-                start_reg + reg_offset,
-            )?;
+    // The scan of a B-tree index leaves its cursor on the entry of this row, so Delete needs no
+    // key. An index method needs the key, which must be read before the row is deleted.
+    let index_method_key = match iteration_index {
+        Some(index) if index.index_method.is_some() => {
+            let num_regs = index.columns.len() + 1;
+            let start_reg = program.alloc_registers(num_regs);
+            for reg_offset in 0..index.columns.len() {
+                emit_index_column_value_old_image(
+                    program,
+                    &t_ctx.resolver,
+                    table_references,
+                    main_table_cursor_id,
+                    internal_id,
+                    index,
+                    reg_offset,
+                    start_reg + reg_offset,
+                )?;
+            }
+            program.emit_insn(Insn::RowId {
+                cursor_id: main_table_cursor_id,
+                dest: start_reg + num_regs - 1,
+            });
+            Some((start_reg, num_regs))
         }
-        program.emit_insn(Insn::RowId {
-            cursor_id: main_table_cursor_id,
-            dest: start_reg + num_regs - 1,
-        });
-        Some((iteration_index_cursor, start_reg, num_regs))
-    } else {
-        None
+        _ => None,
     };
 
     emit_delete_row_common(
@@ -796,14 +794,22 @@ fn emit_delete_insns<'a>(
         checks_fks,
     )?;
 
-    // Delete from the iteration index after deleting from the main table,
-    // using the key values captured above.
-    if let Some((iteration_index_cursor, start_reg, num_regs)) = iteration_idx_delete_ctx {
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: iteration_index_cursor,
-            raise_error_if_no_matching_entry: true,
+    // Delete from the iteration index after deleting from the main table.
+    if let Some(index) = iteration_index {
+        let cursor_id = program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
+        program.emit_insn(match index_method_key {
+            Some((start_reg, num_regs)) => Insn::IdxDelete {
+                start_reg,
+                num_regs,
+                cursor_id,
+                raise_error_if_no_matching_entry: true,
+            },
+            None => Insn::Delete {
+                cursor_id,
+                table_name: index.name.as_str().into(),
+                // The change counter counts the row of the table, and not its index entries.
+                is_part_of_update: true,
+            },
         });
     }
     Ok(())
@@ -1036,6 +1042,7 @@ fn emit_delete_insns_when_triggers_present(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    has_delete_triggers: bool,
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
@@ -1057,9 +1064,6 @@ fn emit_delete_insns_when_triggers_present(
     let btree_table = table_reference.btree();
     let namespace = table_reference.namespace;
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
-        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
-    });
     let cols_len = table_reference.columns().len();
 
     let columns_start_reg = if !has_returning && !has_delete_triggers {
@@ -1159,7 +1163,7 @@ fn delete_firing_statement(
     FiringStatement {
         table,
         namespace,
-        event: FiringEvent::Delete,
+        event: FiringEvent::DELETE,
         conflict_override: None,
     }
 }
@@ -1174,14 +1178,7 @@ pub(in crate::translate) fn delete_fires_triggers(
     connection: &Connection,
 ) -> bool {
     !program.flags.deletes_rows_of_dropped_table()
-        && has_triggers_including_temp(
-            resolver,
-            namespace,
-            TriggerEvent::Delete,
-            None,
-            table,
-            connection,
-        )
+        && has_triggers_including_temp(resolver, namespace, &FiringEvent::DELETE, table, connection)
 }
 
 /// The indexes of `table_name` that a DELETE of its rows writes.

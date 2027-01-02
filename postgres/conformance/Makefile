@@ -64,7 +64,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer run-storage-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -157,6 +157,12 @@ run-sqlstate-fuzzer:
 # server. Rerun a failure with SEED=<n>, and set GEN_CASES=<n> for more scripts.
 run-identifier-fuzzer:
 	./with-postgres.sh cargo test -p turso_pg_server --test identifier_differential -- --nocapture
+
+# Compares the bytes that tables store for values of each type with the bytes
+# in the table pages of a real PostgreSQL server. Rerun a failure with
+# SEED=<n>, and set GEN_CASES=<n> for more random values of each type.
+run-storage-fuzzer:
+	./with-postgres.sh cargo test -p turso_pg --lib stored_bytes -- --include-ignored --nocapture
 
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer

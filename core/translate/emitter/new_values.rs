@@ -56,9 +56,21 @@ pub(in crate::translate) fn emit_input_conversion(
         return Ok(());
     }
     if let StatementValues::Part = values {
-        // UPDATE gives the new values their affinity itself, earlier.
+        // UPDATE calls emit_row_affinity itself, earlier.
         return Ok(());
     }
+    emit_row_affinity(program, table, start_reg, layout);
+    Ok(())
+}
+
+/// Gives each value of a row of `table`, in the registers that start at `start_reg`, the affinity
+/// of its column. The table is not STRICT.
+pub(super) fn emit_row_affinity(
+    program: &mut ProgramBuilder,
+    table: &BTreeTable,
+    start_reg: usize,
+    layout: &ColumnLayout,
+) {
     let affinities = table
         .columns()
         .iter()
@@ -69,7 +81,7 @@ pub(in crate::translate) fn emit_input_conversion(
         .clone()
         .all(|affinity| affinity == Affinity::Blob)
     {
-        return Ok(());
+        return;
     }
     if let Ok(count) = NonZeroUsize::try_from(layout.num_non_virtual_cols()) {
         program.emit_insn(Insn::Affinity {
@@ -78,7 +90,6 @@ pub(in crate::translate) fn emit_input_conversion(
             affinities: affinities.map(|affinity| affinity.aff_mask()).collect(),
         });
     }
-    Ok(())
 }
 
 /// Emits a value for column `column_index` of `table` with `emit_value`, which

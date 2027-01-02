@@ -67,6 +67,9 @@ pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::NoActiveTransaction { .. }
         | LimboError::OutOfMemory => recoverable_error_action(in_tx),
         LimboError::SequenceExhausted(_) => recoverable_error_action(in_tx),
+        // `SimulatorIO` injects these on purpose. The statement must fail cleanly, and the
+        // properties check that the database stays correct.
+        err if crate::io::is_injected_io_error(err) => recoverable_error_action(in_tx),
         err if err.is_parse_error() => recoverable_error_action(in_tx),
         LimboError::Corrupt(_) | LimboError::CheckpointFailed(_) => ErrorAction::Respawn,
         _ => ErrorAction::Fatal,

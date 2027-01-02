@@ -20,7 +20,7 @@ use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
     dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
-    error::SQLITE_CONSTRAINT_FOREIGNKEY,
+    error::ErrorAction,
     schema::{
         BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
         ResolvedFkRef,
@@ -30,10 +30,10 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, HaltError, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
-    Connection, LimboError, Result,
+    Connection, ConstraintKind, ConstraintViolation, LimboError, Result,
 };
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 
@@ -239,6 +239,26 @@ pub(super) fn open_read_table(
     tcur
 }
 
+/// Ends the use of `cursor_id`, which a check of `fk_ref` opened on the child
+/// table or on the parent table of the key.
+///
+/// The check runs for each row that the statement writes, and it opens the
+/// cursor each time. OpenRead keeps a cursor that is open on the same b-tree,
+/// which costs much less than a new cursor. So the cursor stays open until the
+/// statement ends. SQLite does this for the scans of child rows only. But when
+/// the key references its own table, the statement writes the table that the
+/// cursor reads. Then each write would save the position of the open cursor,
+/// so the cursor is closed.
+pub(super) fn close_probe_cursor(
+    program: &mut ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+) {
+    if fk_ref.is_self_referencing() {
+        program.emit_insn(Insn::Close { cursor_id });
+    }
+}
+
 /// Copy the first `len` registers of the key starting at `src_start` to a
 /// fresh block and apply the affinities of the comparison that `search`
 /// selects for those key columns. As in SQLite, a comparison without
@@ -312,9 +332,7 @@ where
     program.preassign_label_to_next_insn(lbl_found);
     on_found(program)?;
 
-    // Join & close once
     program.preassign_label_to_next_insn(lbl_join);
-    program.emit_insn(Insn::Close { cursor_id: icur });
     Ok(())
 }
 
@@ -414,7 +432,7 @@ where
     });
 
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::Close { cursor_id: icur });
+    close_probe_cursor(program, fk_ref, icur);
     Ok(())
 }
 
@@ -553,7 +571,7 @@ where
     });
 
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::Close { cursor_id: ccur });
+    close_probe_cursor(program, fk_ref, ccur);
     Ok(())
 }
 
@@ -573,28 +591,35 @@ pub(super) fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> Co
 fn emit_fk_violation(
     program: &mut ProgramBuilder,
     counter: FkCounterKind,
-    constraint_info: Option<Box<ConstraintInfo>>,
+    constraint_info: Option<ConstraintInfo>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Violation {
-            info: constraint_info,
+            info: constraint_info.map(Box::new),
         },
         counter,
     });
     Ok(())
 }
 
-/// Emit an immediate HALT for FK violations.
+/// Emits an immediate halt for a foreign key violation. `constraint_info` names
+/// the key in the error, when the error can report it.
 pub(super) fn emit_fk_restrict_halt(
     program: &mut ProgramBuilder,
-    constraint_info: Option<Box<ConstraintInfo>>,
+    constraint_info: Option<ConstraintInfo>,
 ) -> Result<()> {
-    program.emit_insn(Insn::Halt {
-        constraint_info,
-        err_code: SQLITE_CONSTRAINT_FOREIGNKEY,
-        description: CompactString::const_new("FOREIGN KEY constraint failed"),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
+    const MESSAGE: &str = "FOREIGN KEY constraint failed";
+    program.emit_halt_err(match constraint_info {
+        Some(info) => HaltError::Constraint {
+            info,
+            description: CompactString::const_new(MESSAGE),
+            action: ErrorAction::Abort,
+        },
+        None => LimboError::ConstraintViolation(Box::new(ConstraintViolation::new(
+            ConstraintKind::ForeignKey,
+            MESSAGE.to_string(),
+        )))
+        .into(),
     });
     Ok(())
 }
@@ -1485,9 +1510,7 @@ pub(super) fn emit_fk_child_new_key_check(
             .iter()
             .map(|column| new_reg(column.child_pos))
             .collect();
-        let constraint_info = Box::new(fk_constraint_info(
-            p, resolver, child_tbl, &fk_ref.fk, regs,
-        )?);
+        let constraint_info = fk_constraint_info(p, resolver, child_tbl, &fk_ref.fk, regs)?;
         match write {
             ChildRowWrite::Insert {
                 parent_may_come_later: false,
@@ -1606,11 +1629,11 @@ pub(super) fn emit_fk_child_new_key_check(
             rowid_reg: tmp,
             target_pc: violation,
         });
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
         program.preassign_label_to_next_insn(violation);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         emit_missing_parent(program)?;
     } else {
         let idx = fk_ref
@@ -1654,6 +1677,7 @@ pub(super) fn emit_fk_child_new_key_check(
             |_| Ok(()),
             &emit_missing_parent,
         )?;
+        close_probe_cursor(program, fk_ref, icur);
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
     }
 
@@ -1711,12 +1735,10 @@ fn emit_unchanged_child_key_failure(
         new_reg,
         changed,
     )?;
-    program.emit_insn(Insn::NotSupported {
-        message: format!(
-            "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
-            fk_ref.fk.child_columns.join(", "),
-        ),
-    });
+    program.emit_halt_err(LimboError::NotSupported(format!(
+        "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
+        fk_ref.fk.child_columns.join(", "),
+    )));
     program.preassign_label_to_next_insn(changed);
     Ok(())
 }
@@ -2500,11 +2522,11 @@ fn emit_fk_referenced_parent_violation(
 
     if checked_before_actions {
         program.emit_insn(Insn::FkRestrict {
-            constraint_info: Some(Box::new(info)),
+            constraint_info: Box::new(info),
         });
         Ok(())
     } else {
-        emit_fk_violation(program, FkCounterKind::Statement, Some(Box::new(info)))
+        emit_fk_violation(program, FkCounterKind::Statement, Some(info))
     }
 }
 

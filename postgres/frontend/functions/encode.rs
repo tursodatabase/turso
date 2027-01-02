@@ -80,7 +80,7 @@ fn binary_decode(call: &Call<'_>) -> Result<Value> {
 }
 
 /// `hex_encode`: appends two lowercase hex digits for each byte of `src`.
-pub(super) fn hex_encode(src: &[u8], dst: &mut String) {
+pub(crate) fn hex_encode(src: &[u8], dst: &mut String) {
     const HEXTBL: &[u8; 16] = b"0123456789abcdef";
     dst.reserve(src.len() * 2);
     for &byte in src {
@@ -91,7 +91,7 @@ pub(super) fn hex_encode(src: &[u8], dst: &mut String) {
 
 /// `hex_decode_safe`: the bytes that the hex digits of `src` are. Spaces,
 /// tabs and line ends between two bytes do not count.
-pub(super) fn hex_decode(src: &str) -> Result<Vec<u8>> {
+pub(crate) fn hex_decode(src: &str) -> Result<Vec<u8>> {
     let bytes = src.as_bytes();
     let mut dst = Vec::with_capacity(bytes.len() / 2);
     let mut s = 0;

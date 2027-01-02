@@ -9,6 +9,7 @@ use turso_core::vdbe::StepResult;
 use turso_core::ConnectOpts;
 use turso_core::Database;
 use turso_core::IOResult;
+use turso_core::LimboError;
 use turso_core::MemoryYieldIO;
 use turso_core::OpenFlags;
 use turso_core::Result;
@@ -471,6 +472,228 @@ fn release_that_waits_for_io_removes_main_pager_savepoint() {
         conn.get_auto_commit(),
         "RELEASE b must commit the transaction that SAVEPOINT b started"
     );
+}
+
+/// The build of a hash join waits for IO when its hash table writes rows to a
+/// file. Another statement of the connection can delete the row that waits.
+/// The table must still get the rowid and the values of the same row.
+#[test]
+fn hash_join_row_that_waits_for_io_keeps_its_rowid() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        "hash_join_row_keeps_its_rowid.db",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    // The rows of `a` need more memory than the hash table can use in a debug build.
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE a(k, v)");
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE b(k)");
+    run_to_end(
+        &conn,
+        io.as_ref(),
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000)
+         INSERT INTO a SELECT n, format('%0200d', n) FROM c",
+    );
+    run_to_end(&conn, io.as_ref(), "INSERT INTO b SELECT k FROM a");
+
+    let mut join = conn
+        .prepare("SELECT a.rowid, CAST(a.v AS INTEGER) FROM a JOIN b ON a.k = b.k")
+        .unwrap();
+    let mut deleted = false;
+    loop {
+        match join.step().unwrap() {
+            StepResult::IO => {
+                if !deleted {
+                    run_to_end(&conn, io.as_ref(), "DELETE FROM a WHERE rowid <= 500");
+                    deleted = true;
+                }
+                io.step().unwrap();
+            }
+            StepResult::Row => {
+                let row = join.row().unwrap();
+                let (rowid, v) = (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap());
+                assert_eq!(rowid, v, "a row must keep its own rowid");
+            }
+            StepResult::Done => break,
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    assert!(deleted, "the hash table must write rows to a file");
+}
+
+/// A commit writes the pages of a large transaction to the WAL one batch at a
+/// time. Another statement of the connection can read while the commit waits for
+/// a batch. If its pages do not fit in the page cache, it must not write the
+/// dirty pages of the next batch to the WAL, because the commit already uses the
+/// next frames.
+#[test]
+fn read_between_two_batches_of_a_commit_keeps_the_frames_of_the_commit() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        "read_between_two_batches.db",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
+    };
+    let conn = connect();
+    // The other connection must read the pages from the WAL.
+    conn.wal_auto_actions_disable();
+    // Each row uses one page.
+    let insert = |table: &str, rows: i64| {
+        let sql = format!(
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < {rows})
+             INSERT INTO {table} SELECT n, zeroblob(3000) FROM c"
+        );
+        run_to_end(&conn, io.as_ref(), &sql);
+    };
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE small(n, x)");
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE large(n, x)");
+    insert("small", 200);
+
+    // The dirty pages of the transaction need two batches, and they fill most of
+    // the cache. The cache does not write them to the WAL before the commit.
+    run_to_end(&conn, io.as_ref(), "PRAGMA cache_size = 1200");
+    run_to_end(&conn, io.as_ref(), "BEGIN");
+    insert("large", 1030);
+
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    assert!(matches!(commit.step().unwrap(), StepResult::IO));
+    // Each of these statements keeps one page of `small` in the cache.
+    let mut reads = Vec::new();
+    for rowid in 1..=200 {
+        let sql = format!("SELECT n FROM small WHERE rowid = {rowid}");
+        let mut read = conn.prepare(sql).unwrap();
+        while !matches!(read.step().unwrap(), StepResult::Row) {
+            io.step().unwrap();
+        }
+        reads.push(read);
+    }
+    while !matches!(commit.step().unwrap(), StepResult::Done) {
+        io.step().unwrap();
+    }
+    drop(reads);
+
+    let other = connect();
+    let (check, _) = run_to_end(&other, io.as_ref(), "PRAGMA integrity_check");
+    assert_eq!(check, vec![turso_core::Value::build_text("ok")]);
+    let (sum, _) = run_to_end(&other, io.as_ref(), "SELECT sum(n) FROM large");
+    assert_eq!(sum, vec![turso_core::Value::from_i64(1030 * 1031 / 2)]);
+}
+
+/// Another statement of the connection can read while a commit waits for I/O. It
+/// can remove pages from the cache, but not the pages that the commit needs.
+#[test]
+fn read_at_each_wait_of_a_commit_keeps_the_transaction_complete() {
+    commit_with_action_at_each_wait("read_at_each_wait.db", |conn, io| {
+        let mut read = conn.prepare("SELECT n FROM small WHERE rowid = 1").unwrap();
+        while !matches!(read.step().unwrap(), StepResult::Row) {
+            io.step().unwrap();
+        }
+        // The statement ends after the commit.
+        Some(read)
+    });
+}
+
+/// A statement that changes a page while a commit waits for I/O would get only a
+/// part of its changes into the commit. Thus the connection refuses it, as it
+/// refuses a second write statement at other times.
+#[test]
+fn write_at_each_wait_of_a_commit_is_refused() {
+    commit_with_action_at_each_wait("write_at_each_wait.db", |conn, _| {
+        let mut update = conn.prepare("UPDATE t SET n = -1 WHERE id > 1000").unwrap();
+        let error = update.step().unwrap_err();
+        assert!(
+            matches!(error, LimboError::StatementsInProgress(_)),
+            "{error:?}"
+        );
+        None
+    });
+}
+
+/// A flush of the page cache writes to the frames that a commit uses. Thus it
+/// must do nothing while a commit waits for I/O.
+#[test]
+fn cacheflush_at_each_wait_of_a_commit_keeps_the_transaction_complete() {
+    commit_with_action_at_each_wait("cacheflush_at_each_wait.db", |conn, _| {
+        conn.cacheflush().unwrap();
+        None
+    });
+}
+
+/// Commits transactions of 2,200 changed pages. A commit writes them to the WAL
+/// in three batches, and it reads the pages again that are not in the cache.
+/// Calls `action` at the first wait of the first commit, at the second wait of the
+/// second commit, and so on, until a commit has no such wait. Each transaction
+/// must be complete for a second connection.
+fn commit_with_action_at_each_wait(
+    path: &str,
+    action: impl Fn(&Arc<turso_core::Connection>, &dyn IO) -> Option<turso_core::Statement>,
+) {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let connect = || {
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        // A checkpoint would repair the database from the page cache.
+        conn.wal_auto_actions_disable();
+        conn
+    };
+    let conn = connect();
+    run_to_end(&conn, io.as_ref(), "PRAGMA cache_size = 1500");
+    // Each row uses one page.
+    for (table, rows) in [("t", 2200), ("small", 300)] {
+        let create = format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, n, x)");
+        run_to_end(&conn, io.as_ref(), &create);
+        let insert = format!(
+            "WITH RECURSIVE c(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM c WHERE id < {rows})
+             INSERT INTO {table} SELECT id, 0, zeroblob(3000) FROM c"
+        );
+        run_to_end(&conn, io.as_ref(), &insert);
+    }
+
+    for wait in 1.. {
+        run_to_end(&conn, io.as_ref(), "BEGIN");
+        run_to_end(&conn, io.as_ref(), "UPDATE t SET n = n + 1");
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        let mut waits = 0;
+        let mut open_statement = None;
+        while !matches!(commit.step().unwrap(), StepResult::Done) {
+            waits += 1;
+            if waits == wait {
+                open_statement = action(&conn, io.as_ref());
+            }
+            io.step().unwrap();
+        }
+        drop(open_statement);
+
+        let other = connect();
+        let (check, _) = run_to_end(&other, io.as_ref(), "PRAGMA integrity_check");
+        assert_eq!(
+            check,
+            vec![turso_core::Value::build_text("ok")],
+            "wait {wait}"
+        );
+        let changed = format!("SELECT count(*) FROM t WHERE n = {wait}");
+        let (rows, _) = run_to_end(&other, io.as_ref(), &changed);
+        assert_eq!(rows, vec![turso_core::Value::from_i64(2200)], "wait {wait}");
+        if waits < wait {
+            assert!(waits >= 6, "the commit must read and write three batches");
+            break;
+        }
+    }
 }
 
 /// Steps `sql` to the end. Returns the first column of each row and the

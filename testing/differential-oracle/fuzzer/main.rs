@@ -6,11 +6,15 @@
 
 use std::io::{IsTerminal, stdin};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use differential_fuzzer::pg::PgSimConfig;
-use differential_fuzzer::{Fuzzer, GeneratorKind, SimConfig, TreeMode, WeightProfile};
+use differential_fuzzer::findings::{Findings, KnownFailures, Origin, Shrunk};
+use differential_fuzzer::pg::{PgLab, PgSimConfig};
+use differential_fuzzer::shrinker::{Lab, Repro};
+use differential_fuzzer::sqlite_lab::SqliteLab;
+use differential_fuzzer::{GeneratorKind, SimConfig, SimStats, TreeMode, WeightProfile};
 use rand::RngCore;
 use serde::Serialize;
 use sql_gen::{AvoidedGaps, Dialect, KnownGap};
@@ -64,9 +68,10 @@ struct Args {
 
     /// Probability (0.0..=1.0) that each expression-list SELECT column
     /// is generated as a window function. Set high (e.g. `0.6`) to
-    /// stress-test the window function emit pipeline.
-    #[arg(long, default_value_t = 0.0)]
-    window_function_probability: f64,
+    /// stress-test the window function emit pipeline. Without the flag,
+    /// the profile decides: 0.5 for `window-functions`, 0 for the others.
+    #[arg(long)]
+    window_function_probability: Option<f64>,
 
     /// Focus sql-gen-prop on bounded recursive CTE SELECT workloads.
     #[arg(long, requires = "generator")]
@@ -110,7 +115,7 @@ struct Args {
 
     /// The frontend to test. `sqlite` compares Turso with SQLite.
     /// `postgres` compares Turso's PostgreSQL frontend with a PostgreSQL
-    /// server (see --pg-dsn); it has no shrinker.
+    /// server (see --pg-dsn).
     #[arg(long, default_value = "sqlite", value_enum)]
     dialect: DialectArg,
 
@@ -122,7 +127,9 @@ struct Args {
 
     /// Avoid no known gap: generate what each known gap needs, and let the
     /// comparison report its differences, to see which known gaps still
-    /// reproduce. By default every known gap is avoided.
+    /// reproduce. By default every known gap is avoided. `shrink` and
+    /// `check-known` avoid every known gap, so with `--mvcc` a finding
+    /// that shows only in the hidden rowids does not fail there.
     #[arg(long)]
     no_avoid_known_gaps: bool,
 
@@ -137,6 +144,25 @@ struct Args {
     /// `--mvcc`, because without it they change nothing.
     #[arg(long)]
     list_known_gaps: bool,
+
+    /// The seconds that the shrinking of one failure may take. A shrink
+    /// that runs out of time gives a larger script, which is marked as
+    /// partial. 0 turns shrinking off for the run.
+    #[arg(long, default_value_t = 60)]
+    shrink_seconds: u64,
+
+    /// The seconds that the shrinking of all failures of one run may take.
+    /// When they are used up, the run records the next failures without
+    /// shrinking. 0 turns shrinking off.
+    #[arg(long, default_value_t = 300)]
+    shrink_seconds_total: u64,
+
+    /// The directory of the known failures: one `<id>.sql` file for each
+    /// finding that has an issue or is accepted. A finding with a file
+    /// there does not fail the run. The default is the directory in the
+    /// source tree that the fuzzer was built from.
+    #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../known-failures"))]
+    known_failures: PathBuf,
 }
 
 /// The frontend that the fuzzer tests.
@@ -167,6 +193,19 @@ enum Commands {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+    /// Shrink a failing script and print the finding: its id, its
+    /// signature and the shrunk script. The script has one statement per
+    /// line, and its last statement is the one that fails, as in a
+    /// `findings/<id>.sql` file. `--mvcc`, `--no-reexecution-check`,
+    /// `--no-integrity-check` and `--shrink-seconds` apply.
+    Shrink {
+        /// The script, for example simulator-output/findings/<id>.sql.
+        script: PathBuf,
+    },
+    /// Run every known failure and report those that no longer fail, or
+    /// fail in another way. Exits with status 1 when there is one: its fix
+    /// landed, so its file must go and its issue can close.
+    CheckKnown,
 }
 
 /// A single failure recorded during a loop run.
@@ -175,6 +214,9 @@ struct FailureRecord {
     iteration: u64,
     seed: u64,
     error: String,
+    /// The ids of the findings of the iteration that are not known
+    /// failures.
+    new_findings: Vec<String>,
     statements_executed: usize,
     oracle_failures: usize,
     warnings: usize,
@@ -262,6 +304,12 @@ fn fuzzer_main() -> Result<()> {
         return Ok(());
     }
 
+    if matches!(args.command, None | Some(Commands::Loop { .. })) {
+        refuse_stale_known_failures(&args)?;
+        // The scripts of the command before are not findings of this one.
+        differential_fuzzer::findings::remove_scripts(Path::new("simulator-output"))?;
+    }
+
     match args.command {
         Some(Commands::Loop {
             iterations,
@@ -276,11 +324,17 @@ fn fuzzer_main() -> Result<()> {
                 tracing::info!("Iteration {}: seed {}", iteration + 1, args.seed);
 
                 match run_single_inner(&args) {
-                    Ok(stats) if stats.oracle_failures > 0 => {
+                    Ok(stats) if !stats.new_findings.is_empty() => {
                         let record = FailureRecord {
                             iteration: iteration + 1,
                             seed: args.seed,
-                            error: format!("{} oracle failure(s) detected", stats.oracle_failures),
+                            error: format!(
+                                "{} oracle failure(s) detected, {} distinct, {} new",
+                                stats.oracle_failures,
+                                stats.findings.len(),
+                                stats.new_findings.len()
+                            ),
+                            new_findings: stats.new_findings.clone(),
                             statements_executed: stats.statements_executed,
                             oracle_failures: stats.oracle_failures,
                             warnings: stats.warnings,
@@ -302,6 +356,7 @@ fn fuzzer_main() -> Result<()> {
                             iteration: iteration + 1,
                             seed: args.seed,
                             error: format!("{e:#}"),
+                            new_findings: Vec::new(),
                             statements_executed: 0,
                             oracle_failures: 0,
                             warnings: 0,
@@ -350,13 +405,213 @@ fn fuzzer_main() -> Result<()> {
 
             Ok(())
         }
+        Some(Commands::Shrink { ref script }) => shrink_script(&args, script),
+        Some(Commands::CheckKnown) => check_known_failures(&args),
         None => run_single(&args),
+    }
+}
+
+/// The statistics of one run, and which of its findings are new.
+struct RunOutcome {
+    stats: SimStats,
+    /// The ids of the findings that are not known failures.
+    new_findings: Vec<String>,
+}
+
+impl std::ops::Deref for RunOutcome {
+    type Target = SimStats;
+
+    fn deref(&self) -> &SimStats {
+        &self.stats
+    }
+}
+
+/// Write the findings of a run to `simulator-output`, print one line for
+/// each, and return the ids of those that are not known failures.
+fn report_findings(args: &Args, findings: &Findings) -> Result<Vec<String>> {
+    let known = KnownFailures::load(&args.known_failures)?;
+    let out_dir = Path::new("simulator-output");
+    std::fs::create_dir_all(out_dir)?;
+    findings.write(out_dir, &known)?;
+    let mut new_findings = Vec::new();
+    for finding in findings.iter() {
+        let status = match known.status(finding) {
+            Some(status) => format!("known ({status})"),
+            None => {
+                new_findings.push(finding.id.clone());
+                match finding.shrunk {
+                    Shrunk::Complete => "NEW".to_string(),
+                    Shrunk::Partial => "NEW, shrinking ran out of time".to_string(),
+                    Shrunk::No => "NEW, not shrunk".to_string(),
+                }
+            }
+        };
+        println!(
+            "{} x{} [{status}] {}\n    {}",
+            finding.id, finding.occurrences, finding.signature.divergence, finding.repro.statement
+        );
+        let contained = findings.contained_in(finding);
+        if !contained.is_empty() {
+            println!("    a result of {}", contained.join(", "));
+        }
+    }
+    if !findings.is_empty() {
+        println!(
+            "{} distinct failure(s), {} new. Scripts: simulator-output/findings/<id>.sql",
+            findings.len(),
+            new_findings.len()
+        );
+    }
+    Ok(new_findings)
+}
+
+/// The lab that replays a script of the mode `mode`. `reexecution` and
+/// `integrity` turn those checks on for a script of SQLite. The mode
+/// `postgres` needs a PostgreSQL server.
+fn lab(args: &Args, mode: &str, reexecution: bool, integrity: bool) -> Result<Box<dyn Lab>> {
+    if mode == differential_fuzzer::pg::runner::MODE {
+        return Ok(Box::new(PgLab::new(&postgres_config(args)?)));
+    }
+    Ok(Box::new(SqliteLab::for_flags(
+        mode == "mvcc",
+        reexecution,
+        integrity,
+    )))
+}
+
+/// The mode of the scripts that a run with the flags of `args` shrinks.
+fn mode(args: &Args) -> &'static str {
+    match args.dialect {
+        DialectArg::Postgres => differential_fuzzer::pg::runner::MODE,
+        DialectArg::Sqlite if args.mvcc => "mvcc",
+        DialectArg::Sqlite => "",
+    }
+}
+
+/// The `shrink` subcommand.
+fn shrink_script(args: &Args, script: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(script)?;
+    let Some(repro) = Repro::from_script(&text) else {
+        bail!("{} has no statement", script.display());
+    };
+    // A finding file says in which mode its script fails.
+    let mode = differential_fuzzer::findings::mode(&text)
+        .with_context(|| script.display().to_string())?
+        .unwrap_or_else(|| mode(args).to_string());
+    let mut lab = lab(
+        args,
+        &mode,
+        !args.no_reexecution_check,
+        !args.no_integrity_check,
+    )?;
+    let Some(failure) = lab.failure(&repro) else {
+        bail!(
+            "the last statement of {} does not fail: both engines agree on it, \
+             or the statements before it do not run alike on both engines",
+            script.display()
+        );
+    };
+    let budget = Duration::from_secs(args.shrink_seconds);
+    let mut findings = Findings::new(budget, budget);
+    let finding = findings.record(
+        lab.as_mut(),
+        std::slice::from_ref(&repro),
+        &failure,
+        &mode,
+        Origin {
+            seed: 0,
+            statement: repro.setup.len(),
+            sql: repro.statement.clone(),
+        },
+    );
+    print!("{}", finding.file_text());
+    Ok(())
+}
+
+/// The `check-known` subcommand.
+fn check_known_failures(args: &Args) -> Result<()> {
+    let check = KnownCheck::run(args)?;
+    for line in &check.lines {
+        println!("{line}");
+    }
+    println!(
+        "{} known failure(s), {} stale, {} not checked",
+        check.lines.len(),
+        check.stale.len(),
+        check.not_checked
+    );
+    if !check.stale.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Refuse a run while a known failure is stale. The run accepts a finding
+/// that has the id of a file, so a file that stays after its fix would hide
+/// the next bug that has the same script.
+fn refuse_stale_known_failures(args: &Args) -> Result<()> {
+    let check = KnownCheck::run(args)?;
+    if !check.stale.is_empty() {
+        bail!(
+            "{} of the known failures in {} are stale. Correct them before a run:\n{}",
+            check.stale.len(),
+            args.known_failures.display(),
+            check.stale.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// What the engines say about each file of the known failures.
+struct KnownCheck {
+    /// One line for each file.
+    lines: Vec<String>,
+    /// The lines of the files whose script does not fail with its id.
+    stale: Vec<String>,
+    /// The number of files that the flags of the command cannot run, such
+    /// as a PostgreSQL file without a server.
+    not_checked: usize,
+}
+
+impl KnownCheck {
+    fn run(args: &Args) -> Result<Self> {
+        let known = KnownFailures::load(&args.known_failures)?;
+        let mut check = Self {
+            lines: Vec::new(),
+            stale: Vec::new(),
+            not_checked: 0,
+        };
+        for failure in known.iter() {
+            // A file fails in its mode with every check on. The flags of
+            // the command do not change which files are stale.
+            let mut lab = match lab(args, &failure.mode, true, true) {
+                Ok(lab) => lab,
+                Err(why) => {
+                    check.not_checked += 1;
+                    check
+                        .lines
+                        .push(format!("{} is not checked: {why}", failure.id));
+                    continue;
+                }
+            };
+            match differential_fuzzer::findings::known_failure_state(failure, lab.as_mut()) {
+                Ok(()) => check
+                    .lines
+                    .push(format!("{} still fails ({})", failure.id, failure.status)),
+                Err(why) => {
+                    let line = format!("{} is STALE: {why}", failure.id);
+                    check.stale.push(line.clone());
+                    check.lines.push(line);
+                }
+            }
+        }
+        Ok(check)
     }
 }
 
 /// Run a single fuzzer iteration, returning stats on success.
 /// Does NOT call `process::exit` — the caller decides what to do with failures.
-fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
+fn run_single_inner(args: &Args) -> Result<RunOutcome> {
     // Not avoiding a gap that cannot show in the run changes nothing, so the
     // run would look like a check of the gap without being one.
     let dialect = Dialect::from(args.dialect);
@@ -384,7 +639,14 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
                 bail!("--pg-dsn requires --dialect postgres");
             }
         }
-        DialectArg::Postgres => return run_postgres(args),
+        DialectArg::Postgres => {
+            let stats = run_postgres(args)?;
+            let new_findings = report_findings(args, &stats.findings)?;
+            return Ok(RunOutcome {
+                stats,
+                new_findings,
+            });
+        }
     }
     if args.recursive_cte_focus && !matches!(args.generator, GeneratorKind::SqlGenProp) {
         anyhow::bail!("--recursive-cte-focus requires --generator sql-gen-prop");
@@ -404,7 +666,9 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
             TreeMode::Simplified
         },
         mvcc: args.mvcc,
-        window_function_probability: args.window_function_probability.clamp(0.0, 1.0),
+        window_function_probability: args
+            .window_function_probability
+            .map(|probability| probability.clamp(0.0, 1.0)),
         recursive_cte_focus: args.recursive_cte_focus,
         weight_profile: args.profile,
         ivm: args.ivm,
@@ -413,55 +677,49 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         foreign_keys: foreign_keys_enabled(args),
         require_fk_shapes: args.require_fk_shapes,
         avoided_gaps: avoided_gaps(args),
+        shrink_time_per_failure: Duration::from_secs(args.shrink_seconds),
+        shrink_time_for_run: Duration::from_secs(args.shrink_seconds_total),
+        known_failures: args.known_failures.clone(),
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);
 
-    let fuzzer = Fuzzer::new(config)?;
-    let stats = fuzzer.run()?;
-
-    if args.keep_files {
-        tracing::info!("Persisting database files to disk...");
-        fuzzer.persist_files()?;
-    }
-
-    // Write schema to JSON file
-    match fuzzer.get_schema() {
-        Ok(schema) => {
-            let json = serde_json::to_string_pretty(&schema)?;
-            let full_path = fuzzer.out_dir.join("schema.json");
-            std::fs::write(full_path.clone(), &json)?;
-            tracing::info!("Wrote schema to {}", full_path.display());
-        }
-        Err(e) => {
-            tracing::warn!("Failed to get schema for JSON dump: {e}");
-        }
-    }
-
-    Ok(stats)
+    let stats = differential_fuzzer::runner::run(config)?;
+    let new_findings = report_findings(args, &stats.findings)?;
+    Ok(RunOutcome {
+        stats,
+        new_findings,
+    })
 }
 
 /// Run one PostgreSQL mode iteration.
 fn run_postgres(args: &Args) -> Result<differential_fuzzer::SimStats> {
     reject_flags_without_postgres_mode(args)?;
+    differential_fuzzer::pg::runner::run(&postgres_config(args)?, Path::new("simulator-output"))
+}
+
+/// The configuration of a PostgreSQL mode run with the flags of `args`.
+fn postgres_config(args: &Args) -> Result<PgSimConfig> {
     let dsn = match &args.pg_dsn {
         Some(dsn) => dsn.clone(),
         None => std::env::var("PG_DSN").map_err(|_| {
             anyhow::anyhow!(
-                "--dialect postgres needs a PostgreSQL server: set PG_DSN or pass --pg-dsn. \
+                "PostgreSQL mode needs a PostgreSQL server: set PG_DSN or pass --pg-dsn. \
                  postgres/conformance/with-postgres.sh starts one in Docker and sets PG_DSN."
             )
         })?,
     };
-    let config = PgSimConfig {
+    Ok(PgSimConfig {
         verbose: args.verbose,
         weight_profile: args.profile,
         foreign_keys: foreign_keys_enabled(args),
         require_fk_shapes: args.require_fk_shapes,
         avoided_gaps: avoided_gaps(args),
+        shrink_time_per_failure: Duration::from_secs(args.shrink_seconds),
+        shrink_time_for_run: Duration::from_secs(args.shrink_seconds_total),
+        known_failures: args.known_failures.clone(),
         ..PgSimConfig::new(args.seed, args.num_statements, dsn)
-    };
-    differential_fuzzer::pg::runner::run(&config, Path::new("simulator-output"))
+    })
 }
 
 /// Refuse the flags that have no meaning in PostgreSQL mode, instead of
@@ -474,8 +732,13 @@ fn reject_flags_without_postgres_mode(args: &Args) -> Result<()> {
         ),
         (args.mvcc, "--mvcc (tursopg always uses MVCC)"),
         (
-            args.window_function_probability != 0.0,
+            args.window_function_probability
+                .is_some_and(|probability| probability != 0.0),
             "--window-function-probability (the PostgreSQL dialect generates no window functions)",
+        ),
+        (
+            args.profile == WeightProfile::WindowFunctions,
+            "--profile window-functions (the PostgreSQL dialect generates no window functions)",
         ),
         (
             matches!(args.generator, GeneratorKind::SqlGenProp),
@@ -497,8 +760,10 @@ fn reject_flags_without_postgres_mode(args: &Args) -> Result<()> {
 }
 
 fn run_single(args: &Args) -> Result<()> {
-    let stats = run_single_inner(args)?;
-    if stats.oracle_failures > 0 {
+    let outcome = run_single_inner(args)?;
+    // A known failure has its issue, or is accepted. Only a finding that
+    // nobody looked at fails the run.
+    if !outcome.new_findings.is_empty() {
         std::process::exit(1);
     }
     Ok(())
