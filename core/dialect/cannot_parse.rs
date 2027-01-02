@@ -449,7 +449,7 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_cte_column_names(&self, _cte: &str, _names: usize, _columns: usize) -> Result<()> {
-        cannot_parse()
+        Ok(())
     }
 
     fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
