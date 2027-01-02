@@ -3019,9 +3019,12 @@ impl InsertColumns {
         })
     }
 
-    /// The number of columns before the first column that the source gives, if the source gives
-    /// each column from there to the last of `columns`, in the order of the table. The row computes
-    /// a generated column, so the source does not give it: its value for DEFAULT is a NULL.
+    /// Returns how many columns at the start of the table get no value from the source. None if the
+    /// source gives other columns than the last ones of the table, or gives them in another order.
+    /// Example for `t(a, b, c)`: `INSERT INTO t (b, c) ..` returns 1.
+    ///
+    /// A DEFAULT for a generated column is a NULL in the source, so the source does not give that
+    /// column. The INSERT computes it.
     fn num_omitted_leading_columns(&self, columns: &[Column]) -> Option<usize> {
         let first = columns.len().checked_sub(self.targets.len())?;
         self.targets

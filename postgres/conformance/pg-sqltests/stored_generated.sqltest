@@ -1141,7 +1141,7 @@ expect {
     3|6|4
 }
 
-# DEFAULT is a NULL among the values of the row. It must not replace the computed value.
+# DEFAULT stores the computed value in a generated column, and not NULL.
 test insert-default-for-a-constant-generated-column-in-several-rows {
     CREATE TABLE sgc (a int, b int GENERATED ALWAYS AS (1) STORED, c int);
     INSERT INTO sgc VALUES (7, DEFAULT, 3), (8, DEFAULT, 4);
