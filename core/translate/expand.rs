@@ -3111,7 +3111,6 @@ fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Res
         .find(|table| read_table_ids.contains(&table.internal_id))
         .map(|table| table.identifier.as_str()))
 }
-/// PostgreSQL mode uses the result only for a column that no earlier join merged.
 
 /// Replaces each `*` and `table.*` in the result columns with one result
 /// column for each column that it selects. This function is not inlined, so
