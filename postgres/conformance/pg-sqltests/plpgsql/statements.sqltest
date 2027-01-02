@@ -616,6 +616,163 @@ expect {
     1|42
 }
 
+# PostgreSQL runs a foreign key action, and the triggers that it fires, as
+# the owner of the child table. tursopg runs them as the superuser, so it
+# refuses a subquery in such a trigger when the owner is not a superuser.
+@compat-gap "syntax:plpgsql-security-context"
+test assignment-in-trigger-of-cascade-reads-table-without-privilege {
+    CREATE TABLE sec (v int);
+    INSERT INTO sec VALUES (42);
+    CREATE ROLE st_cascade_1;
+    GRANT CREATE ON SCHEMA public TO st_cascade_1;
+    SET ROLE st_cascade_1;
+    CREATE TABLE a (k int PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES a ON UPDATE CASCADE, n int);
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := (SELECT v FROM sec); RETURN NEW; END $$;
+    CREATE TRIGGER c_read_sec BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION read_sec();
+    INSERT INTO a VALUES (1);
+    INSERT INTO c VALUES (1, 0);
+    UPDATE a SET k = 2;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table sec
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "c_read_sec", which a foreign key action fires, is not supported
+}
+
+# The same for the UPDATE that ON DELETE SET NULL makes. The DELETE changes
+# no row.
+@compat-gap "syntax:plpgsql-security-context"
+test assignment-in-trigger-of-set-null-reads-table-without-privilege {
+    CREATE TABLE secret (v text);
+    INSERT INTO secret VALUES ('hidden');
+    CREATE ROLE st_cascade_3;
+    GRANT CREATE ON SCHEMA public TO st_cascade_3;
+    SET ROLE st_cascade_3;
+    CREATE TABLE pa (id int UNIQUE);
+    CREATE TABLE t (a int REFERENCES pa (id) ON DELETE SET NULL, b text);
+    INSERT INTO pa VALUES (1);
+    INSERT INTO t VALUES (1, 'old');
+    CREATE FUNCTION read_secret() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT v FROM secret); RETURN NEW; END $$;
+    CREATE TRIGGER t_read_secret BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION read_secret();
+    DELETE FROM pa;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_read_secret", which a foreign key action fires, is not supported
+}
+
+# As the superuser, the subquery could also read the pages of the database
+# file. PostgreSQL has no such table.
+@compat-gap "syntax:plpgsql-security-context"
+test assignment-in-trigger-of-cascade-reads-database-pages {
+    CREATE ROLE st_cascade_2;
+    GRANT CREATE ON SCHEMA public TO st_cascade_2;
+    SET ROLE st_cascade_2;
+    CREATE TABLE a (k int PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES a ON UPDATE CASCADE, n int);
+    CREATE FUNCTION count_pages() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := (SELECT count(*) FROM sqlite_dbpage); RETURN NEW; END $$;
+    CREATE TRIGGER c_count_pages BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION count_pages();
+    INSERT INTO a VALUES (1);
+    INSERT INTO c VALUES (1, 0);
+    UPDATE a SET k = 2;
+}
+@sqlstate 42P01
+expect error {
+    relation "sqlite_dbpage" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "c_count_pages", which a foreign key action fires, is not supported
+}
+
+# The UPDATE of the superuser fires the trigger of alice's table, and the
+# cascade to the child row fires it again, as the owner in PostgreSQL.
+@compat-gap "syntax:plpgsql-security-context"
+test assignment-in-trigger-of-cascade-to-same-table-reads-table-without-privilege {
+    CREATE TABLE secret (v int);
+    INSERT INTO secret VALUES (42);
+    CREATE ROLE st_cascade_5;
+    GRANT CREATE ON SCHEMA public TO st_cascade_5;
+    SET ROLE st_cascade_5;
+    CREATE TABLE tree (id int PRIMARY KEY, parent int REFERENCES tree (id) ON UPDATE CASCADE, b int);
+    INSERT INTO tree VALUES (1, NULL, 0), (2, 1, 0);
+    CREATE FUNCTION read_secret() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (SELECT max(v) FROM secret); RETURN NEW; END $$;
+    CREATE TRIGGER tree_read_secret BEFORE UPDATE ON tree FOR EACH ROW EXECUTE FUNCTION read_secret();
+    RESET ROLE;
+    UPDATE tree SET id = 11 WHERE id = 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "tree_read_secret", which a foreign key action fires, is not supported
+}
+
+# When the superuser owns the child table, PostgreSQL also runs the action as
+# the superuser, so the trigger reads sec, also for a role that cannot.
+test assignment-in-trigger-of-cascade-to-table-of-superuser-reads-table {
+    CREATE TABLE sec (v int);
+    INSERT INTO sec VALUES (42);
+    CREATE ROLE st_cascade_4;
+    CREATE TABLE a (k int PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES a ON UPDATE CASCADE, n int);
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := (SELECT v FROM sec); RETURN NEW; END $$;
+    CREATE TRIGGER c_read_sec BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION read_sec();
+    INSERT INTO a VALUES (1);
+    INSERT INTO c VALUES (1, 0);
+    GRANT SELECT, UPDATE ON a TO st_cascade_4;
+    SET ROLE st_cascade_4;
+    UPDATE a SET k = 2;
+    RESET ROLE;
+    SELECT k, n FROM c;
+}
+expect {
+    2|42
+}
+
+# A direct UPDATE of the child table runs the same trigger as the role of the
+# statement.
+test assignment-in-trigger-reads-table-in-direct-update-of-child {
+    CREATE TABLE sec (v int);
+    INSERT INTO sec VALUES (42);
+    CREATE TABLE a (k int PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES a ON UPDATE CASCADE, n int);
+    CREATE FUNCTION read_sec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := (SELECT v FROM sec); RETURN NEW; END $$;
+    CREATE TRIGGER c_read_sec BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION read_sec();
+    INSERT INTO a VALUES (1), (2);
+    INSERT INTO c VALUES (1, 0);
+    UPDATE c SET k = 2;
+    SELECT k, n FROM c;
+}
+expect {
+    2|42
+}
+
+# A value without a subquery runs in a trigger that a cascade fires.
+test assignment-in-trigger-of-cascade-without-subquery {
+    CREATE TABLE a (k int PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES a ON UPDATE CASCADE, n int);
+    CREATE FUNCTION set_n() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := abs(NEW.k) * 10; RETURN NEW; END $$;
+    CREATE TRIGGER c_set_n BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION set_n();
+    INSERT INTO a VALUES (1);
+    INSERT INTO c VALUES (1, 0);
+    UPDATE a SET k = 2;
+    SELECT k, n FROM c;
+}
+expect {
+    2|20
+}
+
 # ORDER BY a reads the result column NEW.a, which has the name a, and not the
 # column a of u.
 @compat-gap "syntax:plpgsql-assignment"
