@@ -285,16 +285,34 @@ expect {
 # A materialized hash build input removes t1 from the join loops and keeps its
 # columns in the hash payload. A subquery in the SELECT list that reads t1 must
 # read the payload of the current row, including null-extended rows.
+#
+# CROSS JOIN keeps t1 before t2, so the build input of the hash join with u
+# is the join of t1 and t2. With JOIN, the optimizer can join u before t1,
+# because the condition of the LEFT JOIN reads only t2.
+#
+# u has 20 rows that no row of t finds. With one row in u, a search of a
+# temporary index of u costs less than a hash join.
 setup materialized-build-input-left-join {
     CREATE TABLE t(a, b, c);
     CREATE TABLE u(b);
     INSERT INTO t VALUES (1, NULL, 10), (2, 1, 20);
     INSERT INTO u VALUES (2);
+    WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 20)
+    INSERT INTO u SELECT 1000 + x FROM n;
     ANALYZE;
 }
 
 @setup materialized-build-input-left-join
 test select-list-subquery-reads-materialized-build-input-left-join {
+    SELECT t1.c, (SELECT t1.c), EXISTS (SELECT 1 WHERE t1.c = 10)
+    FROM t AS t1 CROSS JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a;
+}
+expect {
+    10|10|1
+}
+
+@setup materialized-build-input-left-join
+test select-list-subquery-reads-table-that-can-follow-left-join {
     SELECT t1.c, (SELECT t1.c), EXISTS (SELECT 1 WHERE t1.c = 10)
     FROM t AS t1 JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a;
 }
@@ -316,22 +334,37 @@ expect {
 test select-list-subquery-reads-materialized-build-input-uses-a-hash-join {
     EXPLAIN QUERY PLAN
     SELECT t1.c, (SELECT t1.c), EXISTS (SELECT 1 WHERE t1.c = 10)
-    FROM t AS t1 JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a;
+    FROM t AS t1 CROSS JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a;
 }
 expect pattern {
     (?s)MATERIALIZE hash build input.*HASH JOIN u
 }
 
+# As in the setup before this one, u has 20 rows that no row of t finds.
 setup materialized-build-input-unmatched-rows {
     CREATE TABLE t(a, b, c, d);
     CREATE TABLE u(b);
     INSERT INTO t VALUES (1, NULL, 10, 100), (2, 1, 20, 200), (3, 2, 30, 300), (4, 3, 40, 400);
     INSERT INTO u VALUES (2);
+    WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 20)
+    INSERT INTO u SELECT 1000 + x FROM n;
     ANALYZE;
 }
 
 @setup materialized-build-input-unmatched-rows
 test select-list-subquery-reads-materialized-build-input-unmatched-rows {
+    SELECT t1.c, (SELECT t1.d), EXISTS (SELECT 1 WHERE t1.c = 10), u.b
+    FROM t AS t1 CROSS JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a
+    ORDER BY t1.c;
+}
+expect {
+    10|100|1|2
+    20|200|0|
+    30|300|0|
+}
+
+@setup materialized-build-input-unmatched-rows
+test select-list-subquery-reads-table-that-can-follow-left-join-unmatched-rows {
     SELECT t1.c, (SELECT t1.d), EXISTS (SELECT 1 WHERE t1.c = 10), u.b
     FROM t AS t1 JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a
     ORDER BY t1.c;
@@ -343,9 +376,20 @@ expect {
 }
 
 @setup materialized-build-input-unmatched-rows
-test where-subquery-reads-materialized-build-input-unmatched-rows {
+test where-subquery-reads-table-that-can-follow-left-join-unmatched-rows {
     SELECT t1.c, u.b
     FROM t AS t1 JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a
+    WHERE (SELECT t1.d) > coalesce(u.b, 0) * 100 + 250
+    ORDER BY t1.c;
+}
+expect {
+    30|
+}
+
+@setup materialized-build-input-unmatched-rows
+test where-subquery-reads-materialized-build-input-unmatched-rows {
+    SELECT t1.c, u.b
+    FROM t AS t1 CROSS JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a
     WHERE (SELECT t1.d) > coalesce(u.b, 0) * 100 + 250
     ORDER BY t1.c;
 }
@@ -358,7 +402,7 @@ expect {
 test select-list-subquery-reads-materialized-build-input-unmatched-rows-uses-a-hash-join {
     EXPLAIN QUERY PLAN
     SELECT t1.c, (SELECT t1.d), EXISTS (SELECT 1 WHERE t1.c = 10), u.b
-    FROM t AS t1 JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a
+    FROM t AS t1 CROSS JOIN t AS t2 ON t2.b = t1.a LEFT JOIN u ON u.b = t2.a
     ORDER BY t1.c;
 }
 expect pattern {

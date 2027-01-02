@@ -1,10 +1,14 @@
 @database :memory:
 
+# Each table has 97 rows that find no row in the other table. With 3 rows in
+# each table, a search of `a` for each row of `b` costs less than a hash join.
 setup hash_join_order_by {
     CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);
     INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
+    INSERT INTO a SELECT 1000 + value, 1000 + value FROM generate_series(1, 97);
     CREATE TABLE b(k INTEGER);
     INSERT INTO b VALUES (30), (10), (20);
+    INSERT INTO b SELECT 5000 + value FROM generate_series(1, 97);
     ANALYZE;
 }
 
@@ -55,7 +59,7 @@ test hash-join-order-by-build-table-uses-sorter {
     ORDER BY a.id;
 }
 expect pattern {
-    (?s)HASH JOIN b.*SCAN a.*USE SORTER FOR ORDER BY
+    (?s)HASH JOIN b.*USE SORTER FOR ORDER BY
 }
 
 setup hash_join_with_outer_table {

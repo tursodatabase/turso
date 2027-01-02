@@ -47,7 +47,9 @@ use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
 use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
-use super::expr::{skip_parens_and_collate, unwrap_parens};
+use super::expr::{
+    for_each_outer_read, skip_parens_and_collate, unwrap_parens, walk_expr, WalkControl,
+};
 
 /// Infer the affinity of a subquery result column from its expression.
 ///
@@ -1731,7 +1733,7 @@ impl JoinInfo {
         matches!(self.join_type, JoinType::Semi | JoinType::Anti)
     }
 
-    /// Whether the optimizer must preserve this table's position in the join order.
+    /// Whether this join limits the places of its table in a join order.
     pub(super) fn is_ordering_constrained(&self) -> bool {
         self.is_outer() || self.is_semi_or_anti() || self.no_reorder || self.lateral
     }
@@ -3929,6 +3931,38 @@ pub(super) fn default_column_name(index: usize) -> String {
 }
 
 impl JoinedTable {
+    /// The tables of other FROM items and of enclosing queries that this
+    /// FROM item reads when it is a subquery or a function in FROM. Any other
+    /// table reads none.
+    pub(super) fn tables_read_by_from_item(&self) -> Result<SmallVec<[TableInternalId; 2]>> {
+        let mut read_table_ids = SmallVec::new();
+        match (&self.table, &self.op) {
+            // A function in FROM reads the tables that its arguments name.
+            (Table::Virtual(table), Operation::Scan(Scan::VirtualTable { constraints, .. }))
+                if matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+            {
+                for argument in constraints {
+                    walk_expr(argument, &mut |expr| {
+                        if let Expr::Column { table, .. } | Expr::RowId { table, .. } = expr {
+                            read_table_ids.push(*table);
+                        }
+                        Ok(WalkControl::Continue)
+                    })?;
+                }
+            }
+            // The subqueries in a bound subquery are not planned yet, so
+            // their reads are not in the outer tables of the subquery.
+            (Table::FromClauseSubquery(subquery), _) => {
+                for_each_outer_read(&subquery.plan, &mut |read| {
+                    read_table_ids.push(read.internal_id);
+                    Ok(())
+                })?;
+            }
+            _ => {}
+        }
+        Ok(read_table_ids)
+    }
+
     /// Returns the btree table for this table reference, if it is a BTreeTable.
     pub(super) fn btree(&self) -> Option<Arc<BTreeTable>> {
         match &self.table {

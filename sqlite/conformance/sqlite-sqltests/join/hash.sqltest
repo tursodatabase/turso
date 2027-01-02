@@ -1106,6 +1106,16 @@ setup hash_build_prefix_with_expression_index {
     INSERT INTO b VALUES(1,10),(2,20),(3,30);
     INSERT INTO c VALUES(10),(20),(30);
     CREATE INDEX ia ON a(lower(x), k);
+    -- These estimates make Turso scan a with ia and store the join prefix a, b
+    -- as the build input, while the test data stays small.
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
+        ('a', NULL, '1000'),
+        ('a', 'ia', '1000 1 1'),
+        ('b', NULL, '1000'),
+        ('c', NULL, '1000');
+    ANALYZE sqlite_schema;
 }
 
 @setup hash_build_prefix_with_expression_index
@@ -1118,9 +1128,9 @@ test hash-build-prefix-with-expression-index-is-materialized {
 expect {
     1|0|0|MATERIALIZE hash build input for b
     3|1|0|SCAN a USING INDEX ia
-    4|1|0|SCAN b
-    30|0|0|HASH JOIN c
-    33|0|0|USE SORTER FOR GROUP BY
+    4|1|0|SEARCH b USING COVERING INDEX ephemeral_b_t2 (k=?)
+    45|0|0|HASH JOIN c
+    48|0|0|USE SORTER FOR GROUP BY
 }
 
 @setup hash_build_prefix_with_expression_index

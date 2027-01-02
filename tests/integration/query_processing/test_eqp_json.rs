@@ -181,6 +181,124 @@ fn unavailable_duplicate_does_not_stop_a_compound_lookup(
     Ok(())
 }
 
+/// `json_each` estimates 25 rows for each call. The estimate of a join has
+/// this number, and not the default number of rows of a table.
+#[turso_macros::test]
+fn virtual_table_in_a_join_keeps_its_own_row_estimate(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    limbo_exec_rows(
+        &conn,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, items TEXT)",
+    );
+
+    let plan = explain_query_plan(&conn, "SELECT * FROM docs, json_each(docs.items)")?;
+    let estimate = plan["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["op"]["table"] == "json_each")
+        .map(|node| &node["op"]["estimate"])
+        .unwrap();
+    assert_eq!(estimate["rows_per_input"], 25.0);
+    Ok(())
+}
+
+/// Each part of the OR term keeps a thousandth of the rows of `items`, which
+/// has the default number of rows. The join keeps the rows that one of the
+/// parts keeps.
+#[turso_macros::test]
+fn or_term_in_a_join_keeps_the_rows_of_its_parts(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    for ddl in [
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER, a INTEGER, b INTEGER)",
+        "CREATE INDEX items_a ON items(a)",
+        "CREATE INDEX items_b ON items(b)",
+    ] {
+        limbo_exec_rows(&conn, ddl);
+    }
+
+    let plan = explain_query_plan(
+        &conn,
+        "SELECT * FROM items JOIN owners ON owners.id = items.owner
+         WHERE items.a = 1 OR items.b = 2",
+    )?;
+    let estimated_rows = final_output_rows(&plan);
+    assert!(
+        (1_000.0..3_000.0).contains(&estimated_rows),
+        "expected 1000 to 3000 rows, got {estimated_rows}"
+    );
+    Ok(())
+}
+
+/// The recursive step reads one row of the CTE at a time. The search of
+/// `employees` with that row finds a thousandth of the default number of
+/// rows of a table.
+#[turso_macros::test]
+fn recursive_step_estimates_one_row_of_the_cte(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    limbo_exec_rows(
+        &conn,
+        "CREATE TABLE employees (id INTEGER PRIMARY KEY, manager_id INTEGER)",
+    );
+    limbo_exec_rows(
+        &conn,
+        "CREATE INDEX employees_manager ON employees(manager_id)",
+    );
+
+    let plan = explain_query_plan(
+        &conn,
+        "WITH RECURSIVE chain(id) AS (
+             SELECT id FROM employees WHERE manager_id IS NULL
+             UNION ALL
+             SELECT e.id FROM employees e JOIN chain ON e.manager_id = chain.id
+         )
+         SELECT a.id, b.id FROM chain a JOIN chain b ON a.id < b.id",
+    )?;
+    let estimated_rows = plan["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["op"]["alias"] == "e")
+        .and_then(|node| node["op"]["estimate"]["output_rows"].as_f64())
+        .unwrap();
+    assert!(
+        (900.0..1_100.0).contains(&estimated_rows),
+        "expected 900 to 1100 rows, got {estimated_rows}"
+    );
+    Ok(())
+}
+
+/// The values of the subquery are values of the key of `suppliers`, which has
+/// the default number of rows. Each value keeps the rows of `=` on that key,
+/// and not the rows of `=` on `offers.supplier`, which has no statistics.
+/// Thus the NOT IN keeps most rows of `offers`.
+#[turso_macros::test]
+fn not_in_subquery_counts_the_values_of_the_subquery_column(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    for ddl in [
+        "CREATE TABLE suppliers (id INTEGER PRIMARY KEY, comment TEXT)",
+        "CREATE TABLE parts (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE offers (id INTEGER PRIMARY KEY, supplier INTEGER, part INTEGER)",
+    ] {
+        limbo_exec_rows(&conn, ddl);
+    }
+
+    let plan = explain_query_plan(
+        &conn,
+        "SELECT * FROM offers JOIN parts ON parts.id = offers.part
+         WHERE offers.supplier NOT IN (SELECT id FROM suppliers WHERE comment LIKE '%late%')",
+    )?;
+    let estimated_rows = final_output_rows(&plan);
+    assert!(
+        (900_000.0..=1_000_000.0).contains(&estimated_rows),
+        "expected 900000 to 1000000 rows, got {estimated_rows}"
+    );
+    Ok(())
+}
+
 fn explain_query_plan(conn: &Arc<Connection>, query: &str) -> anyhow::Result<serde_json::Value> {
     let rows = limbo_exec_rows(conn, &format!("EXPLAIN QUERY PLAN FORMAT=JSON {query}"));
     let Value::Text(plan) = &rows[0][0] else {

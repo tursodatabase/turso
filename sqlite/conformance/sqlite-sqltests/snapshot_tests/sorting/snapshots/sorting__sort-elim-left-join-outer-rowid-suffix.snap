@@ -3,7 +3,7 @@ source: sorting.sqltest
 expression: |-
   SELECT o.customer_id, o.id
       FROM lhs_orders o
-      LEFT JOIN rhs_items i
+      LEFT JOIN rhs_items i INDEXED BY idx_rhs_product_qty
           ON i.order_id = o.id
          AND i.product = 'x'
       WHERE o.customer_id = 300
@@ -11,6 +11,7 @@ expression: |-
 info:
   statement_type: SELECT
   tables:
+  - i.order_id
   - lhs_orders
   - rhs_items
   setup_blocks:

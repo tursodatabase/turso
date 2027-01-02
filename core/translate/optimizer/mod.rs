@@ -64,15 +64,14 @@ use crate::{
     LimboError, Result,
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
+use cardinality::JoinCardinality;
+use cascades::find_best_join_plan;
 use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, null_test, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
-use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
-use join::{
-    compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
-    CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
-};
+use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, StatementTables, TableRows};
+use join::{count_subquery_calls_for_plan, CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext};
 use lift_common_subexpressions::rewrite_or_terms;
 use order::{
     compute_order_target, plan_groups_equal_keys, plan_satisfies_order_target,
@@ -88,6 +87,8 @@ use std::{
 use turso_ext::{ConstraintInfo, ConstraintUsage};
 
 pub(crate) mod access_method;
+mod cardinality;
+mod cascades;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
@@ -210,7 +211,7 @@ impl AvailableIndexes {
 
 /// A candidate index method that could be used for table access in a join query.
 /// This struct captures all information needed to construct an IndexMethodQuery
-/// operation, allowing the DP join ordering algorithm to consider custom index
+/// operation, allowing the join search to consider custom index
 /// methods alongside BTree indexes.
 #[derive(Debug, Clone)]
 pub struct IndexMethodCandidate {
@@ -585,7 +586,7 @@ fn sorted_arguments_from_parameters(parameters: &HashMap<i32, ast::Expr>) -> Vec
 
 /// Collect index method candidates for all tables that have custom index methods.
 /// This function performs pattern matching but does NOT apply the operations,
-/// allowing the DP join ordering algorithm to consider index methods as candidates.
+/// allowing the join search to consider index methods as candidates.
 #[expect(clippy::too_many_arguments)]
 fn collect_index_method_candidates(
     table_references: &TableReferences,
@@ -2704,7 +2705,17 @@ fn base_row_estimate(
             }
             _ => RowCountEstimate::hardcoded_fallback(params),
         },
-        _ => RowCountEstimate::hardcoded_fallback(params),
+        // The recursive step of a recursive CTE reads one row of the CTE at a
+        // time.
+        Table::RecursiveCteInput(_) => RowCountEstimate::HardcodedFallback(1.0),
+        // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
+        // most set-returning functions). The dialect does not return the estimate yet.
+        Table::Virtual(vtab)
+            if matches!(vtab.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+        {
+            RowCountEstimate::HardcodedFallback(1000.0)
+        }
+        Table::Virtual(_) => RowCountEstimate::hardcoded_fallback(params),
     }
 }
 
@@ -3287,7 +3298,7 @@ fn find_table_access_plan(
         .map(|t| base_row_estimate(schema, t, params))
         .collect::<SmallVec<[RowCountEstimate; 1]>>();
 
-    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
+    // For multi-table queries, collect index method candidates to pass to the join search.
     // This allows the optimizer to consider index methods at any position in the join order.
 
     let index_method_candidates = if !is_single_table {
@@ -3367,9 +3378,20 @@ fn find_table_access_plan(
         subqueries,
         where_clause,
         params,
+        statement_tables: StatementTables::new(&base_table_rows, params),
     };
 
-    let Some(best_join_order_result) = compute_best_join_order_with_context(
+    // Each row count of the plan comes from this estimate: the rows of each
+    // join, also the join of one table, and the calls of each subquery.
+    let cardinality = JoinCardinality::new(
+        planning_context,
+        table_references.joined_tables(),
+        &constraints_per_table,
+        &base_table_rows,
+        &index_method_candidates,
+        initial_input_cardinality,
+    )?;
+    let Some(best_plan) = find_best_join_plan(
         table_references.joined_tables(),
         initial_input_cardinality,
         planning_context,
@@ -3377,30 +3399,10 @@ fn find_table_access_plan(
         &base_table_rows,
         &mut access_methods_arena,
         &index_method_candidates,
+        &cardinality,
     )?
     else {
         return Ok(None);
-    };
-
-    let BestJoinOrderResult {
-        best_plan,
-        best_ordered_plan,
-    } = best_join_order_result;
-
-    // See if best_ordered_plan is better than the overall best_plan if we add a sorting penalty
-    // to the unordered plan's cost.
-    let best_plan = if let Some(best_ordered_plan) = best_ordered_plan {
-        let best_unordered_plan_cost = best_plan.cost;
-        let best_ordered_plan_cost = best_ordered_plan.cost;
-        const SORT_COST_PER_ROW_MULTIPLIER: f64 = 0.001;
-        let sorting_penalty = Cost(best_plan.output_cardinality * SORT_COST_PER_ROW_MULTIPLIER);
-        if best_unordered_plan_cost + sorting_penalty > best_ordered_plan_cost {
-            best_ordered_plan
-        } else {
-            best_plan
-        }
-    } else {
-        best_plan
     };
 
     let sort_eliminated = match maybe_order_target.as_ref() {
@@ -3416,10 +3418,10 @@ fn find_table_access_plan(
     };
     let subquery_calls = count_subquery_calls_for_plan(
         &planning_context,
+        &cardinality,
         &best_plan,
         &access_methods_arena,
         &constraints_per_table,
-        initial_input_cardinality,
     )?;
     let unmatched_right_rows_plans =
         plan_unmatched_right_rows(&planning_context, &base_table_rows, &best_plan)?;
@@ -3609,6 +3611,7 @@ fn plan_unmatched_right_rows(
             table_rows: TableRows::new(base_row_count, params),
             // This read is planned once, so there is no work to share.
             multi_index_work: None,
+            key_containment: None,
         };
         let Some(access_method) = search.find_best_access_method()? else {
             // The rowid candidate, or the INDEXED BY candidate, can always scan the table.
