@@ -1024,14 +1024,10 @@ fn emit_fk_parent_old_probes(
         let is_self_ref = fk_ref.is_self_referencing();
         let self_exclude_rowid = is_self_ref.then_some(old_rowid_reg);
         let has_child_reg =
-            needs_no_step_without_child(resolver, fk_ref, FkActionParentChange::Update).then(
-                || {
-                    let reg = program.alloc_register();
-                    program.emit_int(0, reg);
-                    queue.has_child_regs.push((fk_ref.fk.clone(), reg));
-                    reg
-                },
-            );
+            init_has_child_reg(program, resolver, fk_ref, FkActionParentChange::Update);
+        if let Some(reg) = has_child_reg {
+            queue.has_child_regs.push((fk_ref.fk.clone(), reg));
+        }
         emit_fk_parent_key_probe(
             program,
             fk_ref,
@@ -1429,7 +1425,7 @@ pub(super) enum ChildRowWrite {
         old_rowid_reg: usize,
         kept_key_counted_reg: Option<usize>,
     },
-    /// A row that the statement has written, at the turn of its [ChildCheck].
+    /// A row that the statement has written, at the turn of its [QueuedStep::ChildCheck].
     Queued { rowid_reg: usize },
 }
 
@@ -2351,23 +2347,21 @@ pub(super) struct FkStep {
     has_child_reg: Option<usize>,
 }
 
-/// The check that a foreign key of a written row has a parent row. The count
-/// of violations checks this at the end of the statement too, but PostgreSQL
-/// checks a row before the actions of the later rows. In
-/// `up int REFERENCES t (id) ON UPDATE CASCADE`, with the rows 1 and 2,
-/// `UPDATE t SET id = id + 10, up = 2` fails at row 1, because no row has the
-/// key 2 until the action of row 2 changes `up` to 12.
-struct ChildCheck {
-    fk_ref: ResolvedFkRef,
-    rowid_reg: usize,
-    /// The start of a row of registers that holds the values of
-    /// [foreign_key_positions].
-    row_start: usize,
-}
-
 enum QueuedStep {
     Action(FkStep),
-    ChildCheck(ChildCheck),
+    /// The check that a foreign key of a written row has a parent row. The count
+    /// of violations checks this at the end of the statement too, but PostgreSQL
+    /// checks a row before the actions of the later rows. In
+    /// `up int REFERENCES t (id) ON UPDATE CASCADE`, with the rows 1 and 2,
+    /// `UPDATE t SET id = id + 10, up = 2` fails at row 1, because no row has the
+    /// key 2 until the action of row 2 changes `up` to 12.
+    ChildCheck {
+        fk_ref: ResolvedFkRef,
+        rowid_reg: usize,
+        /// The start of a row of registers that holds the values of
+        /// [foreign_key_positions].
+        row_start: usize,
+    },
 }
 
 impl QueuedStep {
@@ -2375,23 +2369,20 @@ impl QueuedStep {
     fn registers(&self) -> Vec<usize> {
         match self {
             Self::Action(step) => step.ctx.key_registers().collect(),
-            Self::ChildCheck(check) => {
-                let positions = foreign_key_positions(&check.fk_ref.child_table);
-                let columns = positions.iter().map(|pos| check.row_start + pos);
-                std::iter::once(check.rowid_reg).chain(columns).collect()
+            Self::ChildCheck {
+                fk_ref,
+                rowid_reg,
+                row_start,
+            } => {
+                let positions = foreign_key_positions(&fk_ref.child_table);
+                let columns = positions.iter().map(|pos| row_start + pos);
+                std::iter::once(*rowid_reg).chain(columns).collect()
             }
         }
     }
 }
 
 impl FkStep {
-    fn action(&self) -> RefAct {
-        match self.ctx.parent_change() {
-            FkActionParentChange::Delete => self.fk_ref.fk.on_delete,
-            FkActionParentChange::Update => self.fk_ref.fk.on_update,
-        }
-    }
-
     pub(super) fn run(
         &self,
         program: &mut ProgramBuilder,
@@ -2400,7 +2391,11 @@ impl FkStep {
         database_id: usize,
     ) -> Result<()> {
         let Self { fk_ref, ctx, .. } = self;
-        if self.action() != RefAct::Restrict {
+        let action = match ctx.parent_change() {
+            FkActionParentChange::Delete => fk_ref.fk.on_delete,
+            FkActionParentChange::Update => fk_ref.fk.on_update,
+        };
+        if action != RefAct::Restrict {
             return fire_fk_action(program, resolver, fk_ref, connection, ctx, database_id);
         }
         let in_queue = resolver.facts().foreign_keys.runs_actions_after_last_row;
@@ -2556,12 +2551,12 @@ impl FkStepQueue {
                 });
                 program.preassign_label_to_next_insn(changed);
             }
-            let check = ChildCheck {
+            let check = QueuedStep::ChildCheck {
                 fk_ref,
                 rowid_reg,
                 row_start,
             };
-            self.add(QueuedStep::ChildCheck(check), program);
+            self.add(check, program);
             program.preassign_label_to_next_insn(unchanged);
         }
         Ok(())
@@ -2689,7 +2684,32 @@ impl FkStepQueue {
                 QueuedStep::Action(step) => {
                     step.run(program, resolver, connection, database_id)?;
                 }
-                QueuedStep::ChildCheck(check) => check.run(program, resolver, database_id)?,
+                QueuedStep::ChildCheck {
+                    fk_ref,
+                    rowid_reg,
+                    row_start,
+                } => {
+                    let table = &fk_ref.child_table;
+                    // The row is in the table now, so the search finds a row that is its own
+                    // parent. A register that stays NULL leaves out the comparison with the
+                    // key of the row that is being written.
+                    let no_rowid_reg = program.alloc_register();
+                    emit_fk_child_new_key_check(
+                        program,
+                        table,
+                        fk_ref,
+                        *row_start,
+                        no_rowid_reg,
+                        &ColumnLayout::Identity {
+                            column_count: table.columns().len(),
+                        },
+                        ChildRowWrite::Queued {
+                            rowid_reg: *rowid_reg,
+                        },
+                        database_id,
+                        resolver,
+                    )?;
+                }
             }
             program.preassign_label_to_next_insn(other_step);
         }
@@ -2701,36 +2721,6 @@ impl FkStepQueue {
         });
         program.preassign_label_to_next_insn(end);
         Ok(())
-    }
-}
-
-impl ChildCheck {
-    fn run(
-        &self,
-        program: &mut ProgramBuilder,
-        resolver: &Resolver,
-        database_id: usize,
-    ) -> Result<()> {
-        let table = &self.fk_ref.child_table;
-        // The row is in the table now, so the search finds a row that is its own
-        // parent. A register that stays NULL leaves out the comparison with the
-        // key of the row that is being written.
-        let no_rowid_reg = program.alloc_register();
-        emit_fk_child_new_key_check(
-            program,
-            table,
-            &self.fk_ref,
-            self.row_start,
-            no_rowid_reg,
-            &ColumnLayout::Identity {
-                column_count: table.columns().len(),
-            },
-            ChildRowWrite::Queued {
-                rowid_reg: self.rowid_reg,
-            },
-            database_id,
-            resolver,
-        )
     }
 }
 
@@ -2802,13 +2792,7 @@ pub(super) fn prepare_fk_delete_actions(
         // change (for example due to an affinity mismatch or
         // RAISE(IGNORE)) leaves a count that fails the statement.
         let has_child_reg =
-            needs_no_step_without_child(resolver, &fk_ref, FkActionParentChange::Delete).then(
-                || {
-                    let reg = program.alloc_register();
-                    program.emit_int(0, reg);
-                    reg
-                },
-            );
+            init_has_child_reg(program, resolver, &fk_ref, FkActionParentChange::Delete);
         emit_fk_delete_parent_existence_check_single(
             program,
             &fk_ref,
@@ -2830,26 +2814,32 @@ pub(super) fn prepare_fk_delete_actions(
         }
     }
 
-    steps.sort_by_key(|step| !is_first_step(resolver, step.action()));
+    steps.sort_by_key(|step| !is_first_step(resolver, step.fk_ref.fk.on_delete));
     Ok(steps)
 }
 
-/// Whether the queue needs no step for a deleted row, or a row with a changed key, that has no
-/// child row through `fk_ref`. The statement itself writes only the parent table, so only an
-/// action can give a child row the old key of that row. ON DELETE, only SET DEFAULT does. ON
-/// UPDATE, CASCADE does too.
-fn needs_no_step_without_child(
+/// Sets a new [FkStep::has_child_reg] to 0, if the queue needs no step for a deleted row, or a row
+/// with a changed key, that has no child row through `fk_ref`. The statement itself writes only the
+/// parent table, so only an action can give a child row the old key of that row. ON DELETE, only
+/// SET DEFAULT does. ON UPDATE, CASCADE does too.
+fn init_has_child_reg(
+    program: &mut ProgramBuilder,
     resolver: &Resolver,
     fk_ref: &ResolvedFkRef,
     change: FkActionParentChange,
-) -> bool {
+) -> Option<usize> {
     let gives_a_key = |fk: &Arc<ForeignKey>| {
         [fk.on_delete, fk.on_update].contains(&RefAct::SetDefault)
             || (change == FkActionParentChange::Update && fk.on_update == RefAct::Cascade)
     };
-    resolver.facts().foreign_keys.runs_actions_after_last_row
+    let needs_no_step_without_child = resolver.facts().foreign_keys.runs_actions_after_last_row
         && !fk_ref.is_self_referencing()
-        && !fk_ref.child_table.foreign_keys.iter().any(gives_a_key)
+        && !fk_ref.child_table.foreign_keys.iter().any(gives_a_key);
+    needs_no_step_without_child.then(|| {
+        let reg = program.alloc_register();
+        program.emit_int(0, reg);
+        reg
+    })
 }
 
 /// Counts each child row that references the parent key in `parent_key_start`
