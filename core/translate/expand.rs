@@ -713,9 +713,11 @@ impl RecursiveRefCounter<'_> {
 /// Plans one use of a CTE of `defining_scope`.
 ///
 /// Each use gets its own table and cursor IDs, unless the uses share
-/// materialized rows. The body can name the CTEs of `defining_scope`. In SQLite,
-/// `from_scope` is the scope of the FROM clause that uses the CTE. In PostgreSQL,
-/// it is the scope of the WITH clause.
+/// materialized rows. The body can name the CTEs of `defining_scope`.
+///
+/// `from_scope` and `outer_query_refs` belong to the FROM clause that uses the
+/// CTE. In PostgreSQL they are ignored: the body sees what is visible at the WITH
+/// clause.
 ///
 /// The work after the planning of the body is in a function that is not inlined.
 /// This keeps the stack small when CTEs are nested or read each other.

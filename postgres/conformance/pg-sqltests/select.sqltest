@@ -3390,7 +3390,8 @@ expect {
     3
 }
 
-# The subquery returns one row for each outer row, also when it finds no rows.
+# An aggregate in ORDER BY makes a subquery return one row, even if it reads no rows. So EXISTS is
+# true.
 @setup distinct_rows
 test order-by-aggregate-in-subqueries {
     SELECT count(*) FROM (SELECT 1 FROM distinct_rows ORDER BY max(a)) AS s;

@@ -82,7 +82,8 @@ expect {
     2
 }
 
-# PostgreSQL drops a repeated key, even with another direction.
+# PostgreSQL drops a repeated key, even with another direction. So two subqueries are equal if one
+# has `ORDER BY x.b` and the other has `ORDER BY x.b, x.b DESC`.
 @setup t_and_u
 test same-subquery-in-group-by-with-a-repeated-key {
     SELECT (SELECT count(*) FROM u x WHERE x.a = v.a GROUP BY x.a, x.a) FROM u v GROUP BY (SELECT count(*) FROM u x WHERE x.a = v.a GROUP BY x.a) ORDER BY 1;
@@ -150,7 +151,8 @@ expect {
     1|3
 }
 
-# The outer query computes each aggregate, and its argument has a subquery of the query between.
+# Each aggregate is written in a subquery, but it reads only `v`, so the outer query computes it.
+# Its argument is a subquery too.
 @setup t_and_u
 test aggregate-of-the-outer-query-with-a-subquery-in-its-direct-argument {
     SELECT (SELECT percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY v.a)) FROM u v;
@@ -440,7 +442,8 @@ expect @tursopg {
     1|3
 }
 
-# Nothing reads the window or the WITH query, but the outer query computes the aggregate in it.
+# The outer query computes percentile_cont, because it reads only `v`. So `v.a / 10.0` must be
+# grouped, even if nothing uses the window or the CTE.
 @compat-gap "syntax:window-clause"
 @setup t_and_u
 test error-ungrouped-direct-argument-in-a-window-that-no-call-uses {

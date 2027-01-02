@@ -1077,8 +1077,8 @@ impl ParseState<'_> {
         Ok(result.expect("PostgreSQL's grammar gives IN at least one value"))
     }
 
-    /// If `expr` is a parameter, gives it the type that the statement has found for it. Only for a
-    /// parameter that `coerce_type` changes in place.
+    /// If `expr` is a parameter that got its type through another copy of it, gives `expr` that type
+    /// too. PostgreSQL has only one node there, so it does not need this.
     fn refresh_coerced_param(&mut self, expr: &mut Expr) {
         let untyped_use = self.set_found_type(expr);
         self.params.remove_untyped_use(untyped_use);

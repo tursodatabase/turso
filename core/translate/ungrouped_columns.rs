@@ -144,8 +144,9 @@ impl GroupedQuery<'_> {
                 distinctness: _,
                 order_by_errors: _,
                 order_by_codegen_error: _,
-                // FIXME(pg-window): `windows` has only the windows that a call uses. PostgreSQL's
-                // Query keeps the whole WINDOW clause, and PostgreSQL checks all of it.
+                // FIXME(pg-window): `windows` does not have an unused window, so `SELECT (SELECT 1
+                // WINDOW w AS (ORDER BY v.a)), count(*) FROM u v` works here. It is an error in
+                // PostgreSQL, which keeps the whole WINDOW clause.
                 windows,
                 columns_never_evaluated: _,
                 exists_query: _,
@@ -257,7 +258,8 @@ impl GroupedQuery<'_> {
                 .filter_map(|(name, _)| table.table.get_column_by_name(name))
                 .map(|(position, _)| position)
                 .collect(),
-            // Example: `SELECT nspname, count(*) FROM pg_namespace GROUP BY oid`.
+            // A catalog has a primary key too, so this is valid:
+            // `SELECT nspname, count(*) FROM pg_namespace GROUP BY oid`.
             Table::Virtual(catalog) => (0..catalog.columns.len())
                 .filter(|&position| catalog.columns[position].primary_key())
                 .collect(),

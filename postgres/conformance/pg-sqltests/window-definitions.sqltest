@@ -667,7 +667,7 @@ expect error {
     window "w" does not exist
 }
 
-# An aggregate that is only in a window makes this an aggregate query, but ORDER BY is bound
+# An aggregate that is only in a window makes the query return one row, although ORDER BY is bound
 # before the window.
 @setup late_windows
 test aggregate-in-order-by-with-an-aggregate-only-in-a-window {

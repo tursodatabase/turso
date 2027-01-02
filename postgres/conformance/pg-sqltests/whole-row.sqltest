@@ -5,9 +5,7 @@
 # is NULL.
 #
 # row-of-a-query.sqltest has the row of a subquery and of a function. The
-# tests with `@compat-gap` record the parts that tursopg refuses: the row of
-# a view of information_schema, a comparison of rows, a row in a stored
-# expression and a column of a row type.
+# tests with `@compat-gap` record what tursopg refuses.
 
 @database :memory:
 

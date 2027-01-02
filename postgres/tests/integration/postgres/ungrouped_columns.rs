@@ -3,7 +3,8 @@
 
 use crate::common::TempDatabase;
 
-/// The error has a DETAIL only if a direct argument reads the column, and not in a subquery.
+/// PostgreSQL adds a DETAIL if a direct argument reads the column. It adds none if a subquery in
+/// the argument reads it, as in `percentile_cont((SELECT u.b / 10.0))`.
 #[turso_macros::test]
 fn ungrouped_direct_argument_has_a_detail(db: TempDatabase) {
     let conn = db.connect_postgres();

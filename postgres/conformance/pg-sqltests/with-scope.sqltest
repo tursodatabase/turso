@@ -121,7 +121,7 @@ expect {
     2|3|2
 }
 
-# PostgreSQL binds a CTE one time, at its WITH clause.
+# PostgreSQL checks a CTE even if no query uses it.
 
 test with-query-that-no-query-uses-is-checked {
     WITH c AS (SELECT nosuch) SELECT 1;
@@ -140,7 +140,8 @@ expect error {
     column "nosuch" does not exist
 }
 
-# sum(wy.a) belongs to the query that reads wy, also when no query uses the CTE.
+# sum(wy.a) belongs to the query that reads wy, even if no query uses the CTE. So that query
+# returns one row.
 @setup tables
 test with-query-that-calls-an-aggregate-of-the-query-around-it {
     SELECT (WITH c AS (SELECT sum(wy.a) AS s) SELECT s FROM c) FROM wy;
@@ -151,7 +152,8 @@ expect {
     7
 }
 
-# The aggregate reads the WITH query, and not the column that the WITH query reads.
+# sum() reads the CTE, and not wy.a, so it does not belong to the query that reads wy. That query
+# returns its two rows.
 @setup tables
 test aggregate-of-a-with-query-that-reads-the-query-around-it {
     SELECT (WITH c AS (SELECT wy.a AS x) SELECT sum((SELECT x FROM c)) FROM wb) FROM wy ORDER BY 1;
@@ -187,7 +189,7 @@ expect error {
     permission denied for table ws_partly_private
 }
 
-# No query uses `c`, so its volatile call does not run.
+# No query uses `c`, so random() never runs, and tursopg accepts the statement.
 test unused-with-query-with-a-volatile-call-in-a-window-argument {
     CREATE TABLE ws_two_rows (a int);
     INSERT INTO ws_two_rows VALUES (1), (2);

@@ -373,8 +373,8 @@ impl<'a> BindScope<'a> {
         }
     }
 
-    /// Returns the scope in which the subqueries, views and CTEs in the FROM
-    /// clause of this query are bound: the scope around the query, as in SQLite.
+    /// Returns the scope in which the subqueries, views and CTEs in the FROM clause of this query are
+    /// bound. They see what is around the query, and the CTEs of the query, but not its tables.
     pub(in crate::translate) fn for_from_clause(&self) -> BindScope<'a> {
         BindScope {
             ctes: self.ctes,

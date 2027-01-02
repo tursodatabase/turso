@@ -352,9 +352,9 @@ pub(super) fn bind_insert_statement(
         &targets,
         &|num_values, position| {
             check_count(num_values)?;
-            // DEFAULT for a generated column is a NULL in the source. Do not convert it: a domain
-            // can refuse NULL. Convert any other value, as PostgreSQL does before it refuses the
-            // value.
+            // DEFAULT for a generated column is a NULL in the source. Do not convert it: a domain can
+            // refuse NULL. Convert any other value, although the INSERT refuses it later. In PostgreSQL
+            // the error for a bad value, such as 'x' for an int column, comes first.
             Ok(targets
                 .get(position)
                 .and_then(|target| target.column(&table))
@@ -2549,7 +2549,7 @@ fn bind_insert_source(
         for row in rows.iter_mut() {
             resolve_defaults_in_row(row, table, targets, resolver)?;
         }
-        // With ORDER BY or LIMIT, the VALUES list is bound as a query, which refuses them.
+        // VALUES with ORDER BY or LIMIT is an error. [bind_query] below reports it.
         if rows.len() <= 1 && select.order_by.is_empty() && select.limit.is_none() {
             let Some(row) = rows.pop() else {
                 crate::bail_parse_error!("no values to insert");
@@ -2620,12 +2620,14 @@ fn bind_insert_row(
     })
 }
 
-/// Returns true if the values already have a type before the INSERT converts them. Examples:
+/// Returns true if the values already have a type before the INSERT converts them. Examples in
+/// PostgreSQL:
 ///
 /// INSERT INTO t (int_col) SELECT '9';                  -- false: '9' becomes the integer 9
 /// INSERT INTO t (int_col) SELECT '9' UNION SELECT '8'; -- true: '9' is already text, an error
 ///
 /// It is true for UNION, INTERSECT, EXCEPT and DISTINCT, and in PostgreSQL for WITH .. VALUES.
+/// SQLite has no such error: it stores 9 in both cases.
 fn source_is_already_typed(source: &ast::Select, resolver: &Resolver) -> bool {
     !source.body.compounds.is_empty()
         || match &source.body.select {
@@ -2977,12 +2979,12 @@ impl InsertColumns {
         })
     }
 
-    /// Returns how many columns at the start of the table get no value from the source. None if the
-    /// source gives other columns than the last ones of the table, or gives them in another order.
-    /// Example for `t(a, b, c)`: `INSERT INTO t (b, c) ..` returns 1.
+    /// Returns how many columns at the start of the table get no value from the source. Example for
+    /// `t(a, b, c)`: `INSERT INTO t (b, c) ..` returns 1.
     ///
-    /// A DEFAULT for a generated column is a NULL in the source, so the source does not give that
-    /// column. The INSERT computes it.
+    /// Returns None if the source does not give the last columns of the table in table order, as in
+    /// `INSERT INTO t (c, b) ..`. Also None if one of them is a generated column: the source has
+    /// only a NULL for it, and the INSERT computes the value.
     fn num_omitted_leading_columns(&self, columns: &[Column]) -> Option<usize> {
         let first = columns.len().checked_sub(self.targets.len())?;
         self.targets
@@ -3011,8 +3013,8 @@ impl InsertTarget {
     }
 }
 
-/// Returns the columns that an INSERT gives values to: those in its column list `names`. Without
-/// a list, it is each column that accepts a value.
+/// Returns the columns that an INSERT gives values to: those in its column list `names`. Without a
+/// list, it is all columns that are not hidden. SQLite also leaves out the generated columns.
 fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,

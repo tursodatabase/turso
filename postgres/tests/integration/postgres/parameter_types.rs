@@ -34,7 +34,8 @@ fn a_parameter_gets_the_type_that_postgres_gives_it() {
     );
 }
 
-/// Returns the second and third field of a line of `pg18.tsv`.
+/// Returns the type of the parameter, a tab, and `ok` or the SQLSTATE. If prepare fails, returns the
+/// SQLSTATE, the message and a tab. This is the format of `pg18.tsv`.
 fn prepare_and_execute(conn: &Connection, sql: &str) -> String {
     let mut statement = match conn.prepare(sql) {
         Ok(statement) => statement,
