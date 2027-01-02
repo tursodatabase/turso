@@ -1469,9 +1469,10 @@ pub(super) fn split_identifier_string(rawstring: &str, separator: u8) -> Option<
 /// What the tests of the text family share.
 #[cfg(test)]
 pub(super) mod testing {
-    use turso_core::{LimboError, Result, Value};
+    use turso_core::{Result, Value};
     use turso_pg_catalog::{Oid, PgProc, PG_PROC};
 
+    use crate::error::PgError;
     use crate::functions::{oid_function_call, FixedSession, Site};
 
     pub(crate) use crate::functions::pg_locale::tests::{
@@ -1652,9 +1653,10 @@ pub(super) mod testing {
         hint: Option<&str>,
     ) {
         match result {
-            Err(LimboError::Dialect(error)) => {
+            Err(error) => {
+                let error = PgError::expect(&error);
                 assert_eq!(
-                    (error.code, error.message.as_str()),
+                    (error.code.as_str(), error.message.as_str()),
                     (code, message),
                     "{what}"
                 );
@@ -1674,6 +1676,7 @@ mod tests {
     use turso_pg_catalog::PG_PROC;
 
     use super::testing::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::tests::{array, out_or_null};
     use crate::functions::{Call, FixedSession, Internal, Site};
 
@@ -2046,9 +2049,7 @@ mod tests {
                 None,
             );
             let result = call(symbol, UND_X_ICU, &[t("a"), t("B")]);
-            assert!(
-                matches!(result, Err(turso_core::LimboError::Dialect(error)) if error.code == "0A000")
-            );
+            assert_eq!(PgError::expect(&result.unwrap_err()).code, "0A000");
             // Equal bytes are equal in each collation.
             assert!(call(symbol, EN_US, &[t("a"), t("a")]).is_ok());
         }

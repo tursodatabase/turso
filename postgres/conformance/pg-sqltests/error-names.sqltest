@@ -160,15 +160,11 @@ test drop-missing-index-called-no-such-database {
 expect error {}
 
 @setup odd_names
-@compat-gap "syntax:window-function"
 test missing-window-called-no-such-table {
     SELECT count(*) OVER "no such table" FROM "no such table";
 }
 @sqlstate 42704
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 @setup odd_names
 test aggregate-in-where-of-table-called-no-such-table {
@@ -185,15 +181,11 @@ test aggregate-in-group-by-of-table-called-no-such-table {
 expect error {}
 
 @setup odd_names
-@compat-gap "syntax:window-function"
 test window-function-in-where-of-table-called-no-such-table {
     SELECT a FROM "no such table" WHERE rank() OVER (ORDER BY a) = 1;
 }
 @sqlstate 42P20
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 @setup odd_names
 test order-by-position-after-the-last-column {

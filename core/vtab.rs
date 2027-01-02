@@ -276,7 +276,8 @@ impl VirtualTable {
                 .split(' ')
                 .filter(|word| !word.eq_ignore_ascii_case("HIDDEN"))
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(" ")
+                .into();
         }
         Ok(columns)
     }

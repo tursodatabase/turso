@@ -53,7 +53,7 @@ A release build takes several times longer than a debug build and doubles the si
 
   Each dialect decides each field and method explicitly. There are no defaults and no
   fallbacks, and `scripts/lint/run.sh` refuses them: declare a method of `Dialect`,
-  `DialectChecks`, `DialectTyper` or `StatementTyper` without a body, and list every field
+  `DialectChecks`, `DialectTyper`, `StatementTyper` or `StoredSql` without a body, and list every field
   of `DialectFacts` with no `..`. A test dialect writes only what differs: it takes the
   other fields from `..SQLITE_FACTS`, and forwards the other methods with
   `#[turso_macros::delegate]`. The lint cannot see a check that is written as a `bool`.
@@ -61,7 +61,7 @@ A release build takes several times longer than a debug build and doubles the si
   time. Do not add code or tests for a case that only a read-only open shows, and do not
   report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
-- A PostgreSQL function is a Rust port of the C function that its `pg_proc` row names in `prosrc`. Put the port in the module of `postgres/frontend/functions/` with the name of PostgreSQL's source file, and list it in `PORTS` of that module. Do not run a function of the engine or of SQLite for a PostgreSQL call.
+- A PostgreSQL function is a Rust port of the C function that its `pg_proc` row names in `prosrc`. Put the port in the module of `postgres/frontend/functions/` with the name of PostgreSQL's source file (`uuid_ossp.rs` for `contrib/uuid-ossp/uuid-ossp.c`), and list it in `PORTS` of that module. A function of an extension also has a row in `MEMBERS` of that module, which `EXTENSIONS` in `postgres/frontend/functions/extension.rs` names, and no row in `pg_proc` until `CREATE EXTENSION`. Do not run a function of the engine or of SQLite for a PostgreSQL call. The window functions of `windowfuncs.c` are the exception: except `ntile`, they only count rows or return a value of another row unchanged, so they run on the engine's window functions, and `window-matrix.sqltest` checks their rows against PostgreSQL.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
 - When code hand-codes a PostgreSQL rule because Turso lacks the PostgreSQL facility

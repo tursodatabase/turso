@@ -20,9 +20,10 @@ use std::sync::Arc;
 
 use crate::ast;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
+use crate::schema::ident::IdentRules;
 use crate::schema::{
-    BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
-    SQLITE_SEQUENCE_TABLE_NAME,
+    BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Sequence, Type,
+    AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX, SQLITE_SEQUENCE_TABLE_NAME,
 };
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::emitter::Resolver;
@@ -124,13 +125,12 @@ fn emit_sequence_initial_row(
     seq: &Sequence,
 ) -> Result<()> {
     let backing_table_name = sequence_backing_table_name(seq_name);
-    let sql = sequence_backing_table_sql(seq_name);
 
     // Open the newly-created table by its root page register and insert the initial row.
-    // This is a SQLite table, so the dialect reads its SQL with engine types.
+    // The schema gets the table only at ParseSchema, so the cursor gets the table from here.
     let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
-        resolver.catalog.dialect.parse_table_sql(schema, &sql, 0)
-    })?);
+        sequence_backing_table(schema.ident_rules(), seq_name)
+    }));
     let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -163,6 +163,47 @@ fn emit_sequence_initial_row(
     });
 
     Ok(())
+}
+
+/// The backing table of sequence `seq_name`, for a cursor on its new B-tree. It has the
+/// columns of [`sequence_backing_table_sql`], and no root page: the B-tree does not
+/// have one when the statement is compiled.
+fn sequence_backing_table(rules: &'static dyn IdentRules, seq_name: &str) -> BTreeTable {
+    let integer_column = |name: &str, flags: ColDefFlags| {
+        Column::new(
+            name.to_string(),
+            "INTEGER",
+            None,
+            None,
+            Type::Integer,
+            None,
+            ColDef {
+                flags,
+                ..Default::default()
+            },
+        )
+    };
+    let mut columns = crate::alloc::vec![integer_column(
+        "value",
+        ColDefFlags::PrimaryKey | ColDefFlags::RowIdAlias,
+    )];
+    columns.extend(
+        ["is_called", "start", "inc", "min", "max", "cycle"]
+            .into_iter()
+            .map(|name| integer_column(name, ColDefFlags::empty())),
+    );
+    BTreeTable::new(
+        rules,
+        0,
+        sequence_backing_table_name(seq_name),
+        crate::alloc::vec![("value".to_string(), ast::SortOrder::Asc)],
+        columns,
+        BTreeCharacteristics::HAS_ROWID,
+        crate::alloc::vec![],
+        crate::alloc::vec![],
+        crate::alloc::vec![],
+        None,
+    )
 }
 
 /// The root page of the backing table of sequence `seq_name`, and a cursor for it.
@@ -1331,16 +1372,19 @@ pub(super) fn translate_drop_sequence(
             name: normalized_name,
         });
     };
-    let dropped = crate::dialect::DroppedRelation::Sequence(&normalized_name);
-    let sequences = std::slice::from_ref(&normalized_name);
-    connection.dialect().checks().check_drop_of_used_relation(
+    connection.dialect().checks().check_removal(
         connection,
         namespace,
-        dropped,
-        &|| {
-            schema::refuse_drop_of_used_sequences(
-                resolver, connection, namespace, sequences, dropped,
-            )
+        crate::dialect::Removal::Sequence {
+            name: &normalized_name,
+            check_calls: &|| {
+                schema::refuse_drop_of_called_sequence(
+                    resolver,
+                    connection,
+                    namespace,
+                    &normalized_name,
+                )
+            },
         },
     )?;
     let database_id = namespace.database_id;

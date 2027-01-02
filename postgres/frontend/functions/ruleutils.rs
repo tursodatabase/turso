@@ -9,11 +9,20 @@ use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR};
 use crate::functions::lsyscache::{
-    existing_type_row, format_type_be, get_type_io_param, BOOLOID, INT4OID, INT8OID, NUMERICOID,
+    existing_type_row, format_type_be, get_namespace_name, get_type_io_param,
+    quote_qualified_identifier, BOOLOID, INT4OID, INT8OID, NUMERICOID,
 };
 use crate::functions::quote::{quote_all_identifiers, quote_identifier};
 use crate::functions::session::ProcDescription;
-use crate::functions::{ports, Port};
+use crate::functions::{ports, Port, Session};
+use turso_pg_parser::triggers::{
+    TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_DELETE, TRIGGER_TYPE_INSERT, TRIGGER_TYPE_INSTEAD,
+    TRIGGER_TYPE_ROW, TRIGGER_TYPE_TRUNCATE, TRIGGER_TYPE_UPDATE,
+};
+
+/// `TRIGGER_TYPE_TIMING_MASK` and `TRIGGER_TYPE_AFTER` of `pg_trigger.h`.
+const TRIGGER_TYPE_TIMING_MASK: i32 = TRIGGER_TYPE_BEFORE | TRIGGER_TYPE_INSTEAD;
+const TRIGGER_TYPE_AFTER: i32 = 0;
 
 pub(super) const PORTS: &[Port] = ports![
     pg_get_function_arguments,
@@ -322,17 +331,134 @@ fn pg_get_triggerdef_ext(call: &Call<'_>) -> Result<Value> {
 }
 
 /// `pg_get_triggerdef_worker`: the text of the trigger `trigid`, or NULL
-/// when no trigger has the oid.
-fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, _pretty: bool) -> Result<Value> {
-    if !call.session().trigger_exists(trigid)? {
+/// when no trigger has the oid. tursopg stores no trigger with a
+/// constraint or transition tables (see
+/// [`crate::functions::session::TriggerRow`]), so the text has none of
+/// these parts.
+fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, pretty: bool) -> Result<Value> {
+    let session = call.session();
+    let Some(trigrec) = session.trigger(trigid)? else {
         return Ok(Value::Null);
+    };
+    let tgtype = i32::from(trigrec.tgtype);
+
+    // Start the trigger definition. Note that the trigger's name should
+    // never be schema-qualified, but the trigger rel's name may be.
+    let mut buf = format!(
+        "CREATE TRIGGER {} ",
+        quote_identifier(&trigrec.tgname, quote_all_identifiers(call))
+    );
+    buf.push_str(match tgtype & TRIGGER_TYPE_TIMING_MASK {
+        TRIGGER_TYPE_BEFORE => "BEFORE",
+        TRIGGER_TYPE_AFTER => "AFTER",
+        TRIGGER_TYPE_INSTEAD => "INSTEAD OF",
+        _ => {
+            return Err(ereport(
+                ERRCODE_INTERNAL_ERROR,
+                format!("unexpected tgtype value: {tgtype}"),
+            ))
+        }
+    });
+    let events = [
+        (TRIGGER_TYPE_INSERT, "INSERT"),
+        (TRIGGER_TYPE_DELETE, "DELETE"),
+        (TRIGGER_TYPE_UPDATE, "UPDATE"),
+        (TRIGGER_TYPE_TRUNCATE, "TRUNCATE"),
+    ];
+    let mut findx = 0;
+    for (event, name) in events {
+        if tgtype & event == 0 {
+            continue;
+        }
+        buf.push_str(if findx > 0 { " OR " } else { " " });
+        buf.push_str(name);
+        findx += 1;
+        if event == TRIGGER_TYPE_UPDATE && !trigrec.tgattr.is_empty() {
+            buf.push_str(" OF ");
+            for (i, &attnum) in trigrec.tgattr.iter().enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                let attname = get_attname(session, trigrec.tgrelid, attnum)?;
+                buf.push_str(&quote_identifier(&attname, quote_all_identifiers(call)));
+            }
+        }
     }
-    // FIXME(pg-triggers): the text of a trigger comes from its pg_trigger
-    // row (tgname, tgtype, tgargs, tgqual). pg_trigger has no rows in
-    // tursopg, so no call gets here. A port of the rest of the worker
-    // replaces this when tursopg stores triggers.
-    Err(ereport(
-        ERRCODE_FEATURE_NOT_SUPPORTED,
-        "the text of a trigger is not supported",
-    ))
+
+    // In non-pretty mode, always schema-qualify the target table name for
+    // safety. In pretty mode, schema-qualify only if not visible.
+    let table = if pretty {
+        generate_relation_name(session, trigrec.tgrelid)?
+    } else {
+        generate_qualified_relation_name(session, trigrec.tgrelid)?
+    };
+    buf.push_str(&format!(" ON {table} "));
+    buf.push_str(if tgtype & TRIGGER_TYPE_ROW != 0 {
+        "FOR EACH ROW "
+    } else {
+        "FOR EACH STATEMENT "
+    });
+    // If the trigger has a WHEN qualification, add that.
+    if let Some(tgqual) = &trigrec.tgqual {
+        buf.push_str("WHEN (");
+        buf.push_str(&session.deparse_trigger_qual(trigrec.tgrelid, tgqual, pretty)?);
+        buf.push_str(") ");
+    }
+    let function = session.generate_function_name(trigrec.tgfoid)?;
+    buf.push_str(&format!("EXECUTE FUNCTION {function}("));
+    for (i, argument) in trigrec.tgargs.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        simple_quote_literal(&mut buf, argument);
+    }
+    // We deliberately do not put semi-colon at end.
+    buf.push(')');
+    Ok(datum::text(buf))
+}
+
+/// `get_attname(relid, attnum, false)`: the name of the column `attnum` of
+/// the relation `relid`, which exists.
+fn get_attname(session: &dyn Session, relid: Oid, attnum: i16) -> Result<String> {
+    session.get_attname(relid, attnum)?.ok_or_else(|| {
+        ereport(
+            ERRCODE_INTERNAL_ERROR,
+            format!("cache lookup failed for attribute {attnum} of relation {relid}"),
+        )
+    })
+}
+
+/// `generate_relation_name` without the names of WITH queries: the name of
+/// the relation `relid`, with its schema when the search path does not
+/// find the relation.
+fn generate_relation_name(session: &dyn Session, relid: Oid) -> Result<String> {
+    let relname = relation_name(session, relid)?;
+    let nspname = if session.relation_is_visible(relid)? {
+        None
+    } else {
+        Some(get_namespace_name(
+            session,
+            session.get_rel_namespace(relid)?,
+        )?)
+    };
+    Ok(quote_qualified_identifier(nspname.as_deref(), &relname))
+}
+
+/// `generate_qualified_relation_name`: the name of the relation `relid`
+/// with its schema.
+fn generate_qualified_relation_name(session: &dyn Session, relid: Oid) -> Result<String> {
+    let relname = relation_name(session, relid)?;
+    let nspname = get_namespace_name(session, session.get_rel_namespace(relid)?)?;
+    Ok(quote_qualified_identifier(Some(&nspname), &relname))
+}
+
+/// The name of the relation `relid`, which `pg_get_triggerdef_worker`
+/// finds with `SearchSysCache1(RELOID)`.
+fn relation_name(session: &dyn Session, relid: Oid) -> Result<String> {
+    session.get_rel_name(relid)?.ok_or_else(|| {
+        ereport(
+            ERRCODE_INTERNAL_ERROR,
+            format!("cache lookup failed for relation {relid}"),
+        )
+    })
 }

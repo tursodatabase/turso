@@ -207,7 +207,6 @@ expect {
 expect @tursopg error {}
 
 # PostgreSQL fills the missing trailing columns with their defaults.
-@compat-gap "syntax:insert"
 test insert-fewer-values-than-columns {
     CREATE TABLE t (id int, created_at timestamptz, done boolean DEFAULT false);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 10:00Z'), (3, '2099-01-01Z');
@@ -218,8 +217,6 @@ expect {
     2|open
     3|open
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 test now-minus-interval-days {
     SELECT pg_typeof(now() - interval '7 days');

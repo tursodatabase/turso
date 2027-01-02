@@ -1,7 +1,7 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
+use crate::error::ErrorAction;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
@@ -16,9 +16,9 @@ use crate::translate::{
     emitter::Resolver,
     expr::emit_typed_constraint_values_output,
     expr::{
-        bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
-        translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
-        SelfReference, WalkControl,
+        bind_self_reference, bound_to_table, emit_stored_column, emit_table_column, translate_expr,
+        translate_jump_if_not_true, unwrap_parens, walk_expr_mut, ConditionKind, SelfReference,
+        WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -33,10 +33,10 @@ use crate::{
         BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
     },
     storage::pager::CreateBTreeFlags,
-    util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::normalize_ident,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
-        insn::{IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
+        insn::{HaltError, IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
     },
 };
 use rustc_hash::FxHashMap as HashMap;
@@ -242,7 +242,7 @@ pub(super) fn translate_create_index(
         // SQLite's sqlite3StringToId: a string alone names a column.
         let mut expr = match base_expr {
             Expr::Literal(ast::Literal::String(name)) => {
-                Expr::Id(ast::Name::exact(crate::util::dequote(name)))
+                Expr::Id(ast::Name::exact(crate::util::dequote(name).into_owned()))
             }
             // The key's own COLLATE is no part of the expression, as in PostgreSQL's IndexElem.
             _ => match term.expr.as_ref() {
@@ -348,8 +348,8 @@ pub(super) fn translate_create_index(
         prefilter: None,
         index_method: index_method.clone(),
         on_conflict: None,
-        constraint_name: None,
-        bound: Some(bound),
+        constraint: None,
+        bound: Some(Box::new(bound)),
     });
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -604,20 +604,14 @@ pub(super) fn emit_refill_index(
         let mut skip_row_label = None;
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
+                ConditionKind::Clause,
+                label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
 
@@ -713,20 +707,14 @@ pub(super) fn emit_refill_index(
         let mut skip_row_label = None;
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
+            translate_jump_if_not_true(
                 program,
-                &table_references,
+                Some(&table_references),
                 &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
+                ConditionKind::Clause,
+                label,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
 
@@ -823,16 +811,14 @@ pub(super) fn emit_refill_index(
                     key_start..key_start + columns.len(),
                 );
                 emit_typed_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
-                Some(Box::new(info))
+                info
             } else {
-                None
+                ConstraintInfo::unique_index(namespace.id, tbl, idx, [])
             };
-            program.emit_insn(Insn::Halt {
-                constraint_info,
-                err_code: SQLITE_CONSTRAINT_UNIQUE,
+            program.emit_halt_err(HaltError::Constraint {
+                info: constraint_info,
                 description: format_unique_violation_desc(tbl, idx),
-                on_error: crate::vdbe::insn::HaltAction::ABORT,
-                description_reg: None,
+                action: ErrorAction::Abort,
             });
             program.preassign_label_to_next_insn(label_after_sorter_compare);
         } else {
@@ -1208,7 +1194,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: pos,
                 collation,
-                explicit_collation: collation_name.cloned(),
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: column.default.clone(),
                 expr,
             }
@@ -1228,7 +1214,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: EXPR_INDEX_SENTINEL,
                 collation,
-                explicit_collation: collation_name.cloned(),
+                explicit_collation: collation_name.cloned().map(Box::new),
                 default: None,
                 expr: Some(expr),
             }
@@ -1453,23 +1439,21 @@ pub(super) fn translate_drop_index(
     // Return an error if the index is an auto-generated constraint-backing index.
     // User-created UNIQUE indexes (via CREATE UNIQUE INDEX) are allowed to be dropped.
     if let Some(ref idx) = maybe_index {
-        if idx
-            .name
-            .as_str()
-            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        {
-            return Err(crate::error::LimboError::InvalidArgument(
-                "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
-                    .to_string(),
+        if idx.enforces_constraint() {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::DropOfConstraintIndex {
+                    index: idx.name.as_str(),
+                    table: &idx.table_name,
+                    constraint: idx.constraint_name(),
+                },
             ));
         }
 
-        resolver.with_schema(database_id, |schema| {
-            connection
-                .dialect()
-                .checks()
-                .check_index_removal(connection, schema, namespace.id, idx)
-        })?;
+        connection.dialect().checks().check_removal(
+            connection,
+            namespace,
+            crate::dialect::Removal::Index(idx),
+        )?;
     }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);

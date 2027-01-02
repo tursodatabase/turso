@@ -409,7 +409,6 @@ expect error {
     duplicate key value violates unique constraint "t_c_key"
 }
 
-@compat-gap "syntax:window-function"
 test inet-window-orders-by-the-order-of-the-type {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.2'), ('10.0.0.1');
@@ -418,10 +417,6 @@ test inet-window-orders-by-the-order-of-the-type {
 expect {
     10.0.0.1|1
     10.0.0.2|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 test inet-is-compared-with-any-and-in {

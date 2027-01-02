@@ -22,6 +22,20 @@ expect error {
     because other objects depend on it
 }
 
+test drop-schema-with-a-sequence-that-a-column-owned-errors {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int);
+    CREATE SEQUENCE app.s;
+    ALTER SEQUENCE app.s OWNED BY app.t.a;
+    ALTER SEQUENCE app.s OWNED BY NONE;
+    DROP TABLE app.t;
+    DROP SCHEMA app;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema app because other objects depend on it
+}
+
 @compat-gap "syntax:create-view"
 test drop-schema-public-with-only-views-errors {
     CREATE VIEW v AS SELECT 1 AS x;

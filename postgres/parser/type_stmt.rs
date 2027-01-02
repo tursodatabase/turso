@@ -1,5 +1,5 @@
 //! Statements that create, change or drop a user-defined type. Core does not run them:
-//! the frontend reparses the source text when it writes the catalog rows.
+//! the frontend's catalog writes the rows.
 //! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
 use crate::pg_query;
@@ -11,11 +11,12 @@ use turso_ast as ast;
 use crate::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WINDOWING_ERROR,
 };
 use crate::names::extract_key_columns;
 use crate::{ParseError, ParseResult};
 
-/// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
+/// CREATE TYPE AS ENUM or AS a composite, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
 #[derive(Debug, Clone)]
 pub struct PgTypeCatalogStmt {
     pub sql: String,
@@ -29,9 +30,15 @@ pub enum PgTypeStmt {
         name: PgTypeName,
         labels: Vec<String>,
     },
-    /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`.
+    /// `CREATE TYPE name AS (field type, ...)`.
+    CreateComposite {
+        name: PgTypeName,
+        fields: Vec<PgCompositeField>,
+    },
+    /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`. A name can have array bounds
+    /// and type modifiers, which PostgreSQL's LookupTypeName reads.
     DropType {
-        names: Vec<PgTypeName>,
+        names: Vec<ast::Type>,
         if_exists: bool,
         cascade: bool,
         domain: bool,
@@ -42,8 +49,8 @@ pub enum PgTypeStmt {
         base: ast::Type,
         /// The base type, as PostgreSQL prints a type name.
         base_text: String,
-        /// Whether the statement has a COLLATE clause.
-        collate: bool,
+        /// The collation of the COLLATE clause.
+        collation: Option<ast::Name>,
         elements: Vec<PgDomainElement>,
     },
     /// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] label [BEFORE | AFTER neighbor]`.
@@ -60,6 +67,12 @@ pub enum PgTypeStmt {
         old: String,
         new: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCompositeField {
+    pub name: String,
+    pub ty: ast::Type,
 }
 
 /// One constraint element of CREATE DOMAIN, in statement order.
@@ -83,7 +96,7 @@ pub enum PgDomainElement {
     Default { expression: String },
     /// An element that PostgreSQL refuses, with the SQLSTATE and message of its error.
     Refused {
-        sqlstate: &'static str,
+        sqlstate: crate::SqlState,
         message: &'static str,
     },
 }
@@ -113,9 +126,8 @@ pub(crate) fn try_extract_type_statement(
     }))
 }
 
-/// Reads a type statement from the text that [`try_extract_type_statement`] accepted.
-pub fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
-    let parse_result = crate::parse(sql)?;
+/// The type statement of `parse_result`, which `sql` was parsed into.
+pub fn type_statement_of(sql: &str, parse_result: &ParseResult) -> Result<PgTypeStmt, ParseError> {
     let nodes = parse_result.protobuf.nodes();
     let node = nodes
         .first()
@@ -139,6 +151,37 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 })
                 .collect::<Result<_, _>>()?,
         },
+        NodeRef::CompositeTypeStmt(create) => {
+            let typevar = create
+                .typevar
+                .as_ref()
+                .ok_or_else(|| ParseError::internal_error("CREATE TYPE AS names no type"))?;
+            if !typevar.catalogname.is_empty() {
+                return Err(ParseError::sqlstate(
+                    crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "cross-database references are not implemented: {}.{}.{}",
+                        typevar.catalogname, typevar.schemaname, typevar.relname
+                    ),
+                ));
+            }
+            PgTypeStmt::CreateComposite {
+                name: PgTypeName {
+                    schema: (!typevar.schemaname.is_empty()).then(|| typevar.schemaname.clone()),
+                    name: typevar.relname.clone(),
+                },
+                fields: create
+                    .coldeflist
+                    .iter()
+                    .map(|field| match &field.node {
+                        Some(Node::ColumnDef(column)) => composite_field(column),
+                        _ => Err(ParseError::internal_error(
+                            "a field of CREATE TYPE AS is not a column definition",
+                        )),
+                    })
+                    .collect::<Result<_, _>>()?,
+            }
+        }
         NodeRef::CreateDomainStmt(create) => {
             let base = create
                 .type_name
@@ -148,7 +191,11 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 name: type_name_of_names(&create.domainname)?,
                 base: crate::translator::PostgreSQLTranslator::new().translate_type_name(base)?,
                 base_text: type_name_text(base)?,
-                collate: create.coll_clause.is_some(),
+                collation: create
+                    .coll_clause
+                    .as_ref()
+                    .map(|clause| crate::translator::collation_name(&clause.collname))
+                    .transpose()?,
                 elements: create
                     .constraints
                     .iter()
@@ -172,7 +219,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                     .objects
                     .iter()
                     .map(|object| match &object.node {
-                        Some(Node::TypeName(name)) => type_name_of_type_name(name),
+                        Some(Node::TypeName(name)) => dropped_type_name(name),
                         _ => Err(ParseError::internal_error("DROP TYPE names no type")),
                     })
                     .collect::<Result<_, _>>()?,
@@ -203,6 +250,23 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
         }
         _ => return Ok(None),
     }))
+}
+
+/// The field of `CREATE TYPE ... AS (...)` that `column` is.
+fn composite_field(column: &pg_query::protobuf::ColumnDef) -> Result<PgCompositeField, ParseError> {
+    if column.coll_clause.is_some() {
+        return Err(ParseError::not_supported(
+            "COLLATE on a field of a composite type",
+        ));
+    }
+    let ty = column
+        .type_name
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("a field of CREATE TYPE AS has no type"))?;
+    Ok(PgCompositeField {
+        name: column.colname.clone(),
+        ty: crate::translator::PostgreSQLTranslator::new().translate_attribute_type_name(ty)?,
+    })
 }
 
 /// The CREATE DOMAIN element of `constraint`. Refusals use PostgreSQL's messages.
@@ -298,11 +362,16 @@ pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
 /// subquery or a parameter.
 pub fn domain_default(expression: &str) -> Result<ast::Expr, ParseError> {
     domain_expression(expression, "DEFAULT expression", |_| {
-        Some(ParseError::sqlstate(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "cannot use column reference in DEFAULT expression",
-        ))
+        Some(column_in_default())
     })
+}
+
+/// PostgreSQL's error for a column in a DEFAULT, of a domain or of a column.
+pub(crate) fn column_in_default() -> ParseError {
+    ParseError::sqlstate(
+        ERRCODE_FEATURE_NOT_SUPPORTED,
+        "cannot use column reference in DEFAULT expression",
+    )
 }
 
 /// Reads the text of an expression of a domain. `place` names the expression in PostgreSQL's
@@ -329,29 +398,42 @@ fn domain_expression(
             ))
         }
     };
-    let mut refusal = None;
     for target in &mut select.target_list {
-        crate::policy_condition::for_each_node(target, &mut |node| {
-            if refusal.is_none() {
-                refusal = match node {
-                    Node::ColumnRef(column) => refusal_of_column(column),
-                    Node::SubLink(_) => Some(ParseError::sqlstate(
-                        ERRCODE_FEATURE_NOT_SUPPORTED,
-                        format!("cannot use subquery in {place}"),
-                    )),
-                    Node::ParamRef(param) => Some(ParseError::sqlstate(
-                        ERRCODE_UNDEFINED_PARAMETER,
-                        format!("there is no parameter ${}", param.number),
-                    )),
-                    _ => None,
-                };
-            }
-        })?;
-    }
-    if let Some(refusal) = refusal {
-        return Err(refusal);
+        refuse_outside_query(target, place, refusal_of_column)?;
     }
     crate::translator::PostgreSQLTranslator::new().translate_function_body(&sql)
+}
+
+/// Fails with the error of parse_expr.c or parse_agg.c for a subquery, a parameter or a window
+/// function in `expression`, and with `refusal_of_column` for a column. `place` names the
+/// expression in the errors.
+pub(crate) fn refuse_outside_query(
+    expression: &mut pg_query::protobuf::Node,
+    place: &str,
+    refusal_of_column: fn(&pg_query::protobuf::ColumnRef) -> Option<ParseError>,
+) -> Result<(), ParseError> {
+    let mut refusal = None;
+    crate::policy_condition::for_each_node(expression, &mut |node| {
+        if refusal.is_none() {
+            refusal = match node {
+                Node::ColumnRef(column) => refusal_of_column(column),
+                Node::SubLink(_) => Some(ParseError::sqlstate(
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!("cannot use subquery in {place}"),
+                )),
+                Node::ParamRef(param) => Some(ParseError::sqlstate(
+                    ERRCODE_UNDEFINED_PARAMETER,
+                    format!("there is no parameter ${}", param.number),
+                )),
+                Node::FuncCall(call) if call.over.is_some() => Some(ParseError::sqlstate(
+                    ERRCODE_WINDOWING_ERROR,
+                    format!("window functions are not allowed in {place}s"),
+                )),
+                _ => None,
+            };
+        }
+    })?;
+    refusal.map_or(Ok(()), Err)
 }
 
 /// PostgreSQL's error for `column` in a domain's CHECK constraint, which has no table.
@@ -414,15 +496,16 @@ fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
     })
 }
 
-/// The type name of DROP TYPE. The grammar allows `%TYPE` and `SETOF`, which PostgreSQL
-/// refuses later.
-fn type_name_of_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgTypeName, ParseError> {
-    if name.pct_type || name.setof || !name.array_bounds.is_empty() || !name.typmods.is_empty() {
-        return Err(ParseError::not_supported(
-            "DROP TYPE of a type name with %TYPE, SETOF, array bounds or modifiers",
-        ));
-    }
-    type_name_of_names(&name.names)
+/// The type name of DROP TYPE. LookupTypeName does not read SETOF, so `DROP TYPE SETOF t`
+/// drops `t`. The grammar takes no `%TYPE` there.
+fn dropped_type_name(name: &pg_query::protobuf::TypeName) -> Result<ast::Type, ParseError> {
+    // DeconstructQualifiedName refuses three or more names with its own message.
+    type_name_of_names(&name.names)?;
+    let name = pg_query::protobuf::TypeName {
+        setof: false,
+        ..name.clone()
+    };
+    crate::translator::PostgreSQLTranslator::new().translate_type_name(&name)
 }
 
 /// A type name from a list of names: the type, or the schema and the type.
@@ -450,6 +533,85 @@ fn type_name_of_names(names: &[pg_query::protobuf::Node]) -> Result<PgTypeName, 
 mod tests {
     use super::*;
 
+    fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
+        type_statement_of(sql, &crate::parse(sql)?)
+    }
+
+    #[test]
+    fn create_composite_type_is_read_from_its_text() {
+        let PgTypeStmt::CreateComposite { name, fields } =
+            parse_type_statement("CREATE TYPE s.pair AS (a int, b text[], \"C\" numeric(5,2))")
+                .unwrap()
+        else {
+            panic!("not a composite type");
+        };
+        assert_eq!(
+            name,
+            PgTypeName {
+                schema: Some("s".into()),
+                name: "pair".into()
+            }
+        );
+        let fields: Vec<(&str, &str, u32)> = fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.as_str(),
+                    field.ty.name.as_str(),
+                    field.ty.array_dimensions,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [("a", "int4", 0), ("b", "text", 1), ("C", "numeric", 0)]
+        );
+        let PgTypeStmt::CreateComposite { fields, .. } =
+            parse_type_statement("CREATE TYPE nothing AS ()").unwrap()
+        else {
+            panic!("not a composite type");
+        };
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn a_composite_type_field_keeps_the_number_of_array_bounds() {
+        let PgTypeStmt::CreateComposite { fields, .. } =
+            parse_type_statement("CREATE TYPE pair AS (a int[][], b int[3][4], c int)").unwrap()
+        else {
+            panic!("not a composite type");
+        };
+        let dimensions: Vec<u32> = fields
+            .iter()
+            .map(|field| field.ty.array_dimensions)
+            .collect();
+        assert_eq!(dimensions, [2, 2, 0]);
+    }
+
+    #[test]
+    fn a_composite_type_in_another_database_is_refused() {
+        let error = parse_type_statement("CREATE TYPE otherdb.s.pair AS (a int)").unwrap_err();
+        assert!(matches!(
+            error,
+            ParseError::Sqlstate {
+                sqlstate: ERRCODE_FEATURE_NOT_SUPPORTED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_composite_type_field_with_a_collation_is_refused() {
+        let error = parse_type_statement("CREATE TYPE pair AS (a text COLLATE \"C\")").unwrap_err();
+        assert!(matches!(
+            error,
+            ParseError::Sqlstate {
+                sqlstate: ERRCODE_FEATURE_NOT_SUPPORTED,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn create_enum_and_drop_type_are_read_from_their_text() {
         assert_eq!(
@@ -466,13 +628,17 @@ mod tests {
             parse_type_statement("DROP TYPE IF EXISTS mood, s.other CASCADE").unwrap(),
             PgTypeStmt::DropType {
                 names: vec![
-                    PgTypeName {
-                        schema: None,
-                        name: "mood".into()
+                    ast::Type {
+                        namespace: None,
+                        name: "mood".into(),
+                        size: None,
+                        array_dimensions: 0,
                     },
-                    PgTypeName {
-                        schema: Some("s".into()),
-                        name: "other".into()
+                    ast::Type {
+                        namespace: Some("s".into()),
+                        name: "other".into(),
+                        size: None,
+                        array_dimensions: 0,
                     },
                 ],
                 if_exists: true,
@@ -492,7 +658,7 @@ mod tests {
         let PgTypeStmt::CreateDomain {
             name,
             base_text,
-            collate,
+            collation,
             elements,
             ..
         } = parse_type_statement(
@@ -506,7 +672,7 @@ mod tests {
         assert_eq!(name.schema.as_deref(), Some("s"));
         // PostgreSQL prints the grammar's name of the type.
         assert_eq!(base_text, "pg_catalog.varchar");
-        assert!(!collate);
+        assert!(collation.is_none());
         assert_eq!(
             elements,
             vec![

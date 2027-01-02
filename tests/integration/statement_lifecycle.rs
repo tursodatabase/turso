@@ -1275,20 +1275,17 @@ fn prepare_yielding_update_all_rows(conn: &Arc<Connection>, value: &str) -> turs
     )
 }
 
-fn prepare_wal_update_yielding_on_table_read(
+fn prepare_wal_statement_yielding_on_table_read(
     env: &SameConnectionWal,
-    value: &str,
+    sql: &str,
 ) -> turso_core::Statement {
     let root_page = scalar_i64(
         &env.conn,
         "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'rows'",
     );
     env.conn.get_pager().arm_spill_yield_on_read(root_page, 0);
-    let mut stmt = env
-        .conn
-        .prepare(format!("UPDATE rows SET v = '{value}'"))
-        .unwrap();
-    expect_injected_yield(&mut stmt, "WAL UPDATE table read");
+    let mut stmt = env.conn.prepare(sql).unwrap();
+    expect_injected_yield(&mut stmt, sql);
     stmt
 }
 
@@ -2095,7 +2092,8 @@ fn test_wal_explicit_tx_unfinished_writer_poisons_transaction() {
     env.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     env.conn.execute("BEGIN").unwrap();
 
-    let writer = prepare_wal_update_yielding_on_table_read(&env, "partial");
+    let writer =
+        prepare_wal_statement_yielding_on_table_read(&env, "UPDATE rows SET v = 'partial'");
     drop(writer);
     expect_unfinished_write_commit_error(env.conn.execute("COMMIT"));
 
@@ -2111,6 +2109,27 @@ fn test_wal_explicit_tx_unfinished_writer_poisons_transaction() {
         scalar_text(&env.observer, "SELECT v FROM rows WHERE id = 20"),
         "twenty"
     );
+}
+
+/// An UPSERT that writes one row has no statement savepoint. If the application drops it before it
+/// ends, the transaction cannot commit, as for a plain INSERT.
+#[test]
+fn test_wal_explicit_tx_dropped_upsert_of_one_row() {
+    let env = SameConnectionWal::new(":memory:wal-explicit-dropped-upsert-of-one-row");
+    env.setup_rows_table();
+    env.conn
+        .execute("INSERT INTO rows VALUES (10, 'ten')")
+        .unwrap();
+    let rows = || get_rows(&env.observer, "SELECT id, v FROM rows ORDER BY id");
+    let before = rows();
+
+    env.conn.execute("BEGIN").unwrap();
+    drop(prepare_wal_statement_yielding_on_table_read(
+        &env,
+        "INSERT INTO rows VALUES (10, 'new') ON CONFLICT(id) DO UPDATE SET v = excluded.v",
+    ));
+    expect_unfinished_write_commit_error(env.conn.execute("COMMIT"));
+    assert_eq!(rows(), before);
 }
 
 #[test]
@@ -2327,7 +2346,8 @@ fn test_wal_savepoint_ops_are_busy_while_writer_suspended() {
     env.conn.execute("BEGIN").unwrap();
     env.conn.execute("SAVEPOINT s").unwrap();
 
-    let mut writer = prepare_wal_update_yielding_on_table_read(&env, "updated");
+    let mut writer =
+        prepare_wal_statement_yielding_on_table_read(&env, "UPDATE rows SET v = 'updated'");
     expect_busy(
         env.conn.execute("SAVEPOINT t"),
         "SAVEPOINT while a writer is suspended",
@@ -2364,7 +2384,8 @@ fn test_wal_savepoint_is_busy_while_autocommit_writer_suspended() {
         .unwrap();
     env.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
 
-    let mut writer = prepare_wal_update_yielding_on_table_read(&env, "updated");
+    let mut writer =
+        prepare_wal_statement_yielding_on_table_read(&env, "UPDATE rows SET v = 'updated'");
     expect_busy(
         env.conn.execute("SAVEPOINT s"),
         "SAVEPOINT while an autocommit writer is suspended",

@@ -19,8 +19,8 @@ use crate::{
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
     expr::{
-        resolve_expr, translate_condition_expr, translate_expr, translate_expr_no_constant_opt,
-        walk_expr, ConditionMetadata, NoConstantOptReason, WalkControl,
+        resolve_expr, translate_expr, translate_expr_no_constant_opt,
+        translate_jump_if_not_all_true, walk_expr, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
     main_loop::emit_null_rows,
@@ -91,23 +91,13 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
     if let Some(group_by) = &plan.group_by {
         if group_by.exprs.is_empty() {
             if let Some(having) = &group_by.having {
-                for expr in having.iter() {
-                    let if_true_target = program.allocate_label();
-                    translate_condition_expr(
-                        program,
-                        &plan.table_references,
-                        expr,
-                        ConditionMetadata {
-                            jump_if_condition_is_true: false,
-                            jump_target_when_false: end_label,
-                            jump_target_when_true: if_true_target,
-                            // treat null result as false
-                            jump_target_when_null: end_label,
-                        },
-                        &t_ctx.resolver,
-                    )?;
-                    program.preassign_label_to_next_insn(if_true_target);
-                }
+                translate_jump_if_not_all_true(
+                    program,
+                    &plan.table_references,
+                    having,
+                    end_label,
+                    &t_ctx.resolver,
+                )?;
             }
         }
     }
@@ -732,6 +722,8 @@ pub(super) fn translate_aggregation_step(
         }
         AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
+            // An aggregate in a typed statement uses `AggFunc::Dialect`.
+            // ast-grep-ignore: no-untyped-node-after-typing
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
             let expr_reg = translate_const_arg(program, referenced_tables, resolver, &expr)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
@@ -747,6 +739,8 @@ pub(super) fn translate_aggregation_step(
                 arg(program, 1)?
             } else {
                 let delimiter_expr =
+                    // An aggregate in a typed statement uses `AggFunc::Dialect`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     ast::Expr::Literal(ast::Literal::String(String::from("\",\"")));
                 translate_const_arg(program, referenced_tables, resolver, &delimiter_expr)?
             };

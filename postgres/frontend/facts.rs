@@ -2,9 +2,10 @@
 
 use crate::namespace::PUBLIC_NAMESPACE;
 use turso_core::dialect::{
-    CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
-    ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
-    UnchangedChildKeyCheck, UpdateClause, ValueFacts, WriteFacts,
+    CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnCountCheck,
+    ForeignKeyFacts, ForeignKeyOrder, FrameOffsetEvaluation, LimitOffsetEvaluation, NameFacts,
+    QueryFacts, SchemaFacts, UnchangedChildKeyCheck, UpdateClause, ValueFacts,
+    WindowArgumentEvaluation, WriteFacts,
 };
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
@@ -19,16 +20,20 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
         parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
+        checks_window_clause: true,
+        trigger_body_looks_up_tables_as_statement: true,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
         having_or_sort_aggregate_makes_query_grouped: true,
         limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
-        rejects_scalar_subquery_with_several_rows: true,
+        frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
+        window_argument_evaluation: WindowArgumentEvaluation::WhenRead,
     },
     values: ValueFacts {
         nan_is_a_value: true,
         evaluates_failing_constants_when_reached: false,
+        and_or_stop_only_at_deciding_operand: true,
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: true,
@@ -74,9 +79,9 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Set,
         ],
         update_from_set_computes_aggregates: false,
-        upsert_rejects_row_written_by_same_statement: true,
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
+        insert_counts_generated_columns: true,
         converts_values_before_not_null: true,
         constraint_errors_show_values: true,
         // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
@@ -85,6 +90,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
         // quoted name, as PostgreSQL does, makes this order the same.
         fires_triggers_in_name_order: true,
+        computes_generated_columns_before_triggers: false,
     },
     schema: SchemaFacts {
         supports_namespaces: true,
@@ -92,5 +98,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
         registers_engine_table_modules: false,
         binds_names_at_create: true,
+        constraint_index_name: ConstraintIndexName::OfConstraint,
     },
 };

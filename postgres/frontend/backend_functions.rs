@@ -4,6 +4,7 @@
 //! A port in `crate::functions` sees only its arguments and its
 //! [crate::functions::Session], so these live here, next to that state.
 
+use crate::classes::ClassKind;
 use crate::functions::arrayfuncs::construct_array;
 use crate::functions::datum;
 use crate::functions::error::{
@@ -12,7 +13,6 @@ use crate::functions::error::{
 };
 use crate::functions::session::CatalogLookup;
 use crate::functions::{Port, PortFn};
-use turso_core::ast::RelationKind;
 use turso_core::dialect::{CallContext, SequenceFunction, TableFuncRows};
 use turso_core::namespace::mangle_name;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
@@ -27,7 +27,9 @@ use crate::catalog::{
     role_oid_by_name, schema_name_of, sequence_state_query, IndexDefinitionPart,
 };
 use crate::catalog_functions::{role_name_in, table_is_visible};
-use crate::classes::{class_catalog, role_has_relation_privilege, ClassCatalog};
+use crate::classes::{
+    cannot_open_relation, class_catalog, role_has_relation_privilege, ClassCatalog,
+};
 use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::{
     role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
@@ -36,9 +38,7 @@ use crate::roles::connection_roles;
 use crate::ruleutils::{NamedRelation, PrintMode};
 use crate::runtime::ConnectionSession;
 use crate::settings::{find_parameter, Parameter, SettingScope};
-use turso_pg_parser::errcodes::{
-    ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE,
-};
+use turso_pg_parser::errcodes::{ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 
 /// The oid of the `name` type.
 const NAMEOID: Oid = 19;
@@ -60,6 +60,7 @@ pub(crate) const PORTS: &[Port] = &[
     Port::new("pg_get_expr", PortFn::Backend(get_expr)),
     Port::new("pg_get_expr_ext", PortFn::Backend(get_expr_ext)),
     Port::new("pg_get_userbyid", PortFn::Backend(get_userbyid)),
+    Port::new("pg_backend_pid", PortFn::Backend(pg_backend_pid)),
     Port::new("pg_get_indexdef", PortFn::Backend(get_indexdef)),
     Port::new("pg_get_indexdef_ext", PortFn::Backend(get_indexdef_ext)),
     Port::new("show_config_by_name", PortFn::Backend(show_config_by_name)),
@@ -134,25 +135,15 @@ fn sequence_of_oid(classes: &ClassCatalog, oid: i64) -> Result<(NamespaceRef, St
             None,
         ));
     };
-    let kind = match class.relkind {
-        RelationKind::Sequence => {
-            return Ok((
-                NamespaceRef {
-                    database_id: MAIN_DB_ID,
-                    id: class.relnamespace,
-                },
-                class.relname.clone(),
-            ))
-        }
-        RelationKind::Table => "tables",
-        RelationKind::View => "views",
-        RelationKind::MaterializedView => "materialized views",
-        RelationKind::Index => "indexes",
-    };
-    Err(sqlstate_error(
-        ERRCODE_WRONG_OBJECT_TYPE,
-        format!("cannot open relation \"{}\"", class.relname),
-        Some(format!("This operation is not supported for {kind}.")),
+    if class.relkind != ClassKind::Sequence {
+        return Err(cannot_open_relation(&class.relname, class.relkind));
+    }
+    Ok((
+        NamespaceRef {
+            database_id: MAIN_DB_ID,
+            id: class.relnamespace,
+        },
+        class.relname.clone(),
     ))
 }
 
@@ -191,7 +182,7 @@ fn pg_get_sequence_data(
     let classes = class_catalog(&schema).expect("a database of the frontend has its relations");
     let sequence = classes.get_by_oid(oid).filter(|class| {
         // Needs SELECT. USAGE, which is enough for currval, is not enough here.
-        class.relkind == RelationKind::Sequence
+        class.relkind == ClassKind::Sequence
             && (conn.current_role_is_superuser()
                 || role_has_relation_privilege(
                     &schema,
@@ -311,6 +302,13 @@ fn get_userbyid(conn: &Connection, args: &[Register]) -> Result<Value> {
     Ok(datum::text(
         role_name_by_oid(&connection_roles(conn), oid)
             .unwrap_or_else(|| format!("unknown (OID={oid})")),
+    ))
+}
+
+/// `pg_backend_pid()` of pgstatfuncs.c.
+fn pg_backend_pid(conn: &Connection, _args: &[Register]) -> Result<Value> {
+    Ok(datum::int32(
+        crate::session::session_state(conn)?.backend_pid(),
     ))
 }
 

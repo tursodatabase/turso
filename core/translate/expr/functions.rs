@@ -8,7 +8,7 @@ use crate::vdbe::insn::RegisterOrLiteral;
 /// The base logic for translating LIKE and GLOB expressions.
 /// The logic for handling "NOT LIKE" is different depending on whether the expression
 /// is a conditional jump or not. This is why the caller handles the "NOT LIKE" behavior;
-/// see [translate_condition_expr] and [translate_expr] for implementations.
+/// see [translate_condition] and [translate_expr] for implementations.
 pub(super) fn translate_like_base(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -286,6 +286,7 @@ pub(super) fn emit_sequence_function(
     let mangled_seq_name = resolver.mangle_name(namespace, normalized_name);
 
     program.begin_write_on_database(database_id, resolver)?;
+    program.mark_extra_write();
 
     if is_nextval {
         // nextval() can fail at runtime with SequenceExhausted. It emits

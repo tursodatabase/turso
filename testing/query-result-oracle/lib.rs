@@ -216,6 +216,23 @@ impl ResultSetDiff {
             && self.only_in_right.is_empty()
     }
 
+    /// Whether the two results have different numbers of columns.
+    pub fn column_counts_differ(&self) -> bool {
+        self.left_column_count != self.right_column_count
+    }
+
+    /// The distinct rows that the left result has more often than the right
+    /// result, in a fixed order.
+    pub fn only_in_left(&self) -> impl Iterator<Item = &Row> {
+        self.only_in_left.iter().map(|counted| &counted.row)
+    }
+
+    /// The distinct rows that the right result has more often than the left
+    /// result, in a fixed order.
+    pub fn only_in_right(&self) -> impl Iterator<Item = &Row> {
+        self.only_in_right.iter().map(|counted| &counted.row)
+    }
+
     /// Format a stable, bounded diagnostic for a failed comparison.
     pub fn describe(&self, left_label: &str, right_label: &str, row_limit: usize) -> String {
         let mut output = String::new();

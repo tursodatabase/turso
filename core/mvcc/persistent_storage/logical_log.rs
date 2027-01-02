@@ -276,23 +276,29 @@ pub(crate) use serializer::{
 /// Default to the size of 1000 SQLite WAL frames; disable by setting a negative value.
 pub(super) const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
 
-/// Chain state of a serialized logical-log frame, delivered to
-/// [`OnSerializationComplete`] observers.
-///
-/// `start_crc32c` is the committed running CRC immediately before this frame
-/// (the chain seed for the frame), and `end_crc32c` is the running CRC after
-/// it. For a deferred write these describe the *pending* chain position: the
-/// log's own running CRC only advances to `end_crc32c` once the commit is
-/// accepted via `advance_offset_after_success`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A place between two frames of the logical log: a copy of the log that holds the bytes
+/// before `offset` can continue from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, turso_macros::KeepVisibility)]
+pub struct LogPosition {
+    /// The number of bytes of the log before this place, with the log header.
+    #[keep_visibility("programs that embed turso use this")]
+    pub offset: u64,
+    /// The CRC of the frames before this place. The CRC of the next frame continues from it.
+    #[keep_visibility("programs that embed turso use this")]
+    pub running_crc: u32,
+}
+
+/// Where a serialized frame is in the logical log, for [`OnSerializationComplete`]. The next
+/// frame starts at `end` if the commit succeeds. If it does not, the next frame starts at
+/// `start` again. After a checkpoint empties the log, the next frame starts at offset 0 with a
+/// new CRC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, turso_macros::KeepVisibility)]
 pub struct LogTxFrameInfo {
-    /// Writer offset of the frame's first byte (the log's `offset` before this
-    /// write; includes the 56-byte log-header region for the first write).
-    logical_start_offset: u64,
-    /// Committed running CRC immediately before this frame.
-    start_crc32c: u32,
-    /// Running CRC after this frame (equals the frame's trailer CRC).
-    end_crc32c: u32,
+    /// The first write of a log also contains the log header, and starts at offset 0.
+    #[keep_visibility("programs that embed turso use this")]
+    pub start: LogPosition,
+    #[keep_visibility("programs that embed turso use this")]
+    pub end: LogPosition,
 }
 
 /// Optional callback invoked after serialization with shared ownership of the
@@ -894,9 +900,14 @@ impl LogicalLog {
             cb(
                 shared.clone(),
                 LogTxFrameInfo {
-                    logical_start_offset: self.offset,
-                    start_crc32c: self.running_crc,
-                    end_crc32c: crc,
+                    start: LogPosition {
+                        offset: self.offset,
+                        running_crc: self.running_crc,
+                    },
+                    end: LogPosition {
+                        offset: self.offset + shared.len() as u64,
+                        running_crc: crc,
+                    },
                 },
             )?;
         }
@@ -3379,6 +3390,17 @@ impl ParsedOp {
             | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
         }
     }
+
+    /// The index that this op writes to, and the kind of the write.
+    pub(in crate::mvcc) fn index_write(&self) -> Option<(MVTableId, IndexOpKind)> {
+        match self {
+            ParsedOp::UpsertIndex { table_id, .. } => Some((*table_id, IndexOpKind::Upsert)),
+            ParsedOp::DeleteIndex { table_id, .. } => Some((*table_id, IndexOpKind::Delete)),
+            ParsedOp::UpsertTable { .. }
+            | ParsedOp::DeleteTable { .. }
+            | ParsedOp::UpdateHeader { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -4320,7 +4342,7 @@ mod tests {
         assert_eq!(captured[0].0.as_slice(), first_on_disk.as_slice());
         assert_eq!(captured[1].0.as_slice(), second_on_disk.as_slice());
         assert_eq!(
-            captured[0].1.end_crc32c,
+            captured[0].1.end.running_crc,
             u32::from_le_bytes(
                 captured[0].0.as_slice()[captured[0].0.len() - TX_TRAILER_SIZE
                     ..captured[0].0.len() - TX_TRAILER_SIZE + 4]
@@ -4329,7 +4351,7 @@ mod tests {
             )
         );
         assert_eq!(
-            captured[1].1.end_crc32c,
+            captured[1].1.end.running_crc,
             u32::from_le_bytes(
                 captured[1].0.as_slice()[captured[1].0.len() - TX_TRAILER_SIZE
                     ..captured[1].0.len() - TX_TRAILER_SIZE + 4]
@@ -4340,16 +4362,17 @@ mod tests {
 
         // Frame chain state: frame 1 starts at offset 0 seeded from the salt,
         // frame 2 starts where frame 1 ended and chains from its end CRC.
-        assert_eq!(captured[0].1.logical_start_offset, 0);
-        assert_eq!(captured[1].1.logical_start_offset, first_len);
+        assert_eq!(captured[0].1.start.offset, 0);
+        assert_eq!(captured[0].1.end.offset, first_len);
         let salt = log
             .header
             .as_ref()
             .expect("header created on first write")
             .salt;
-        assert_eq!(captured[0].1.start_crc32c, derive_initial_crc(salt));
-        assert_eq!(captured[1].1.start_crc32c, captured[0].1.end_crc32c);
-        assert_eq!(log.running_crc, captured[1].1.end_crc32c);
+        assert_eq!(captured[0].1.start.running_crc, derive_initial_crc(salt));
+        assert_eq!(captured[1].1.start, captured[0].1.end);
+        assert_eq!(captured[1].1.end.offset, first_len + second_len);
+        assert_eq!(log.running_crc, captured[1].1.end.running_crc);
     }
 
     /// What this test checks: A payload bit flip in a fully present tail frame is ignored as invalid tail.

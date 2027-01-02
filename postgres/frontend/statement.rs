@@ -36,8 +36,9 @@ pub(crate) enum TxRole {
 /// A WARNING that did not stop its statement. The server sends it as a NoticeResponse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warning {
-    pub sqlstate: &'static str,
+    pub sqlstate: turso_pg_parser::SqlState,
     pub message: &'static str,
+    pub hint: Option<&'static str>,
 }
 
 /// Per-session transaction state that PostgreSQL keeps and Turso's core
@@ -791,7 +792,8 @@ impl Statement {
             .map(|io| turso_core::types::IOCompletions(io.0.clone()))
     }
 
-    pub(crate) fn clear_bindings(&mut self) {
+    #[turso_macros::keep_visibility("programs that embed turso use this")]
+    pub fn clear_bindings(&mut self) {
         self.inner.clear_bindings();
     }
 

@@ -5,7 +5,7 @@ mod ops;
 pub(crate) mod path;
 pub(crate) mod vtab;
 
-use crate::alloc::TryClone;
+use crate::alloc::{DropSpareRoom, TryClone};
 use crate::json::error::Error as JsonError;
 pub use crate::json::ops::{json_edit, json_patch, json_remove};
 use crate::json::path::{json_path, JsonPath, PathElement};
@@ -108,15 +108,34 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
     Ok(element_len)
 }
 
-pub(crate) fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
-    let mut json = Jsonb::from_raw_data(data)?;
+/// The text of the array or object of a JSON aggregate. `elements` is the state
+/// of the aggregate: a header byte without the size, and then the elements. It
+/// keeps its content, also after an error. `is_last_use` tells that the
+/// aggregate adds no more elements to it.
+pub(crate) fn json_text_from_agg_elements(
+    elements: &mut ValueBlob,
+    is_last_use: bool,
+) -> crate::Result<Value> {
+    if is_last_use {
+        // The state doubled its buffer each time that it was full.
+        elements.drop_spare_room();
+    }
+    let json = Jsonb::from_owned_raw_data(std::mem::replace(elements, crate::alloc::vec![]));
+    let text = json.unsized_container_to_string();
+    *elements = json.data();
+    Ok(Value::Text(Text::json(text?)))
+}
+
+/// The JSONB of the array or object of a JSON aggregate, in the buffer of
+/// `elements`. See [json_text_from_agg_elements] for its content.
+pub(crate) fn jsonb_from_agg_elements(elements: ValueBlob) -> crate::Result<Value> {
+    let mut json = Jsonb::from_owned_raw_data(elements);
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type)?;
-    if raw {
-        json_string_to_db_type(json, el_type, OutputVariant::Binary)
-    } else {
-        json_string_to_db_type(json, el_type, OutputVariant::ElementType)
-    }
+    let mut data = json.data();
+    // The state doubled its buffer each time that it was full.
+    data.drop_spare_room();
+    Ok(Value::Blob(data))
 }
 
 pub fn convert_dbtype_to_jsonb(val: impl AsValueRef, strict: Conv) -> crate::Result<Jsonb> {

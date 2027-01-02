@@ -1249,7 +1249,7 @@ fn query_pragma(
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
                             {
                                 "pk"
-                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
+                            } else if index.enforces_constraint() {
                                 "u"
                             } else {
                                 "c"
@@ -1968,7 +1968,7 @@ fn without_rowid_primary_key_index(
         (
             format!(
                 "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
-                table.name.key()
+                table.name.as_str()
             ),
             table.root_page,
         ),

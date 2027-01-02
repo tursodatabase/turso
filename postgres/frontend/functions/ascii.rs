@@ -111,8 +111,8 @@ fn pg_to_ascii(src: &[u8], enc: i32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
     use crate::functions::tests::{call, i};
-    use turso_core::LimboError;
 
     fn text_of_hex(digits: &str) -> Value {
         let bytes: Vec<u8> = (0..digits.len())
@@ -127,8 +127,10 @@ mod tests {
     fn outcome(symbol: &str, args: &[Value]) -> String {
         match call(symbol, args) {
             Ok(value) => format!("OK {}", datum::get_text(&value)),
-            Err(LimboError::Dialect(error)) => format!("{} {}", error.code, error.message),
-            Err(other) => panic!("{other:?}"),
+            Err(error) => {
+                let error = PgError::expect(&error);
+                format!("{} {}", error.code, error.message)
+            }
         }
     }
 

@@ -24,7 +24,7 @@ use crate::sync::atomic::{
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
-use crate::types::IOResultOr;
+use crate::types::{read_short_varint, IOResultOr};
 use crate::types::{IOCompletions, WalState};
 use crate::util::IOExt as _;
 use crate::{
@@ -302,14 +302,12 @@ fn payload_without_overflow(
 ) -> Option<(&[u8], usize)> {
     let cell = u16::from_be_bytes(*page.get(cell_pointer..)?.first_chunk()?) as usize;
     let size_start = cell + child_pointer_size;
-    let (size, mut start) = match *page.get(size_start..)? {
-        [b0, ..] if b0 < 0x80 => (b0 as usize, size_start + 1),
-        [b0, b1, ..] if b1 < 0x80 => (((b0 & 0x7f) as usize) << 7 | b1 as usize, size_start + 2),
-        _ => return None,
-    };
+    let (size, varint_len) = read_short_varint(page.get(size_start..)?)?;
+    let size = size as usize;
     if size > max_local {
         return None;
     }
+    let mut start = size_start + varint_len;
     if has_rowid {
         start += read_varint_len(page.get(start..)?).ok()?;
     }
@@ -349,7 +347,6 @@ impl PageInner {
     /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[self.offset() + pos] = value;
     }
@@ -357,19 +354,13 @@ impl PageInner {
     /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_u16_no_offset(self.offset() + pos, value);
     }
 
     /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_u32_no_offset(self.offset() + pos, value);
     }
 
     #[inline]
@@ -395,17 +386,24 @@ impl PageInner {
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
     }
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
+    }
+
+    /// Write `bytes` at the given absolute offset (no db header offset).
+    // An insert writes four fields of a page. The compiler does not inline the index with a range,
+    // but it inlines `get_mut`.
+    #[inline(always)]
+    fn write_array_no_offset<const N: usize>(&self, pos: usize, bytes: [u8; N]) {
+        let Some(field) = self.as_ptr().get_mut(pos..pos + N) else {
+            panic!("a write of {N} bytes at offset {pos} is not in the page");
+        };
+        field.copy_from_slice(&bytes);
     }
 
     pub(super) fn write_page_type(&self, value: u8) {
@@ -900,85 +898,91 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let mut overflows = false;
-        let len = match page_type {
-            PageType::IndexInterior => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    4 + local_size + n_payload
-                } else {
-                    4 + len_payload as usize + n_payload
-                }
+        let len = buf
+            .get(start..)
+            .and_then(|cell| Self::size_of_usual_cell(cell, max_local, page_type))
+            .filter(|len| start + len <= buf.len());
+        match len {
+            Some(len) => Ok((start, len, None)),
+            None => {
+                Self::unusual_cell_region(buf, start, usable_size, max_local, min_local, page_type)
             }
-            PageType::TableInterior => {
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                4 + n_rowid
-            }
+        }
+    }
+
+    /// The size of the cell at the start of `cell`. `None` for a cell with
+    /// overflow pages, with a payload of 16 KiB or more, or with a corrupt
+    /// size. [Self::unusual_cell_region] has the rules for these cells.
+    #[inline(always)]
+    fn size_of_usual_cell(cell: &[u8], max_local: usize, page_type: PageType) -> Option<usize> {
+        // The sizes of the payload and of the varint before it.
+        let local_payload = |bytes: &[u8]| {
+            let (size, varint_len) = read_short_varint(bytes)?;
+            (size as usize <= max_local).then_some((size as usize, varint_len))
+        };
+        let size = match page_type {
             PageType::IndexLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload
-                } else {
-                    let mut size = len_payload as usize + n_payload;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + payload
+            }
+            PageType::IndexInterior => {
+                let (payload, varint_len) = local_payload(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?)?;
+                LEFT_CHILD_PTR_SIZE_BYTES + varint_len + payload
             }
             PageType::TableLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + n_payload..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload + n_rowid
-                } else {
-                    let mut size = len_payload as usize + n_payload + n_rowid;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + read_varint_len(cell.get(varint_len..)?).ok()? + payload
+            }
+            PageType::TableInterior => {
+                LEFT_CHILD_PTR_SIZE_BYTES
+                    + read_varint_len(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?).ok()?
             }
         };
+        Some(size.max(MINIMUM_CELL_SIZE))
+    }
+
+    /// [Self::cell_raw_region] of a cell for which [Self::size_of_usual_cell]
+    /// has no size.
+    #[cold]
+    #[inline(never)]
+    fn unusual_cell_region(
+        buf: &[u8],
+        start: usize,
+        usable_size: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let mut end = start;
+        if matches!(page_type, PageType::IndexInterior | PageType::TableInterior) {
+            end += LEFT_CHILD_PTR_SIZE_BYTES;
+        }
+        // An interior cell of a table has a rowid here and no payload.
+        let (payload_size, varint_len) =
+            read_varint(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        end += varint_len;
+        if page_type == PageType::TableLeaf {
+            end += read_varint_len(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        }
+        let mut overflows = false;
+        if page_type != PageType::TableInterior {
+            let payload_size = payload_size as usize;
+            let local_size =
+                sqlite3_ondisk::payload_overflows(payload_size, max_local, min_local, usable_size);
+            overflows = local_size.is_some();
+            end += local_size.unwrap_or(payload_size);
+        }
+        end = end.max(start + MINIMUM_CELL_SIZE);
         crate::assert_or_bail_corrupt!(
-            start + len <= buf.len(),
+            end <= buf.len(),
             "cell region {}..{} out of bounds for page size {}",
             start,
-            start + len,
+            end,
             buf.len()
         );
-        let first_overflow_page = if overflows {
-            let at = start + len - 4;
-            Some(u32::from_be_bytes(
-                buf[at..at + 4].try_into().expect("four bytes"),
-            ))
-        } else {
-            None
-        };
-        Ok((start, len, first_overflow_page))
+        let first_overflow_page = overflows
+            .then(|| u32::from_be_bytes(buf[end - 4..end].try_into().expect("four bytes")));
+        Ok((start, end - start, first_overflow_page))
     }
 
     #[inline(always)]
@@ -1380,7 +1384,10 @@ enum CommitState {
     PrepareWalSync,
     /// Get DB size (mostly from page cache - but in rare cases we can read it from disk)
     GetDbSize,
-    /// Scan all dirty pages and issue concurrent reads for evicted (spilled) pages.
+    /// Scan the next batch of at most `IOV_MAX` dirty pages and issue concurrent
+    /// reads for its evicted (spilled) pages. The commit writes one batch before
+    /// it scans the next one, so that it keeps the pages and frames of one batch
+    /// in memory, and not those of the whole transaction.
     ScanAndIssueReads { db_size: u32 },
     /// Wait for all batched reads of evicted pages to complete.
     WaitBatchedReads { db_size: u32 },
@@ -1389,10 +1396,11 @@ enum CommitState {
     /// chain. This runs after the last step that can insert a page into the
     /// cache, since an insert can spill and make checksums stale again.
     RewriteStaleChecksums { db_size: u32 },
-    /// Collect pages (now all available) and prepare WAL frames.
+    /// Collect the pages of the batch (now all available), prepare their WAL
+    /// frames and submit the write.
     PrepareFrames { db_size: u32 },
-    /// All frames prepared, writes are in flight
-    WaitWrites,
+    /// The write of a batch is in flight. The next batch follows, if any.
+    WaitWrites { db_size: u32 },
     /// Wait for the WAL fsync that makes the commit durable. Every commit
     /// converges here once its writes (if any) have completed. The fsync is
     /// submitted here, and skipped when the WAL is not dirty (no frames
@@ -1497,9 +1505,11 @@ struct CommitInfo {
     /// The fsync in flight, if `WaitSync` has submitted one.
     pending_sync: Option<PendingSync>,
     state: CommitState,
-    collected_pages: Vec<PageRef>,
+    /// The dirty pages of the current batch.
     page_sources: Vec<PageSource>,
-    page_source_cursor: usize,
+    /// The dirty pages with a smaller number are in this batch or an earlier one.
+    next_page_id: u32,
+    /// The prepared batches. A batch keeps its frames until they are written.
     prepared_frames: Vec<PreparedFrames>,
 }
 
@@ -1511,8 +1521,9 @@ struct PendingSync {
 
 /// Represents a dirty page that will be committed to the log.
 enum PageSource {
-    /// Cache resident page
-    Cached(usize),
+    /// Cache resident page. The reference keeps the page in the cache while the
+    /// commit waits for the reads of the batch.
+    Cached(PageRef),
     /// A page read from disk because it was spilled/evicted from cache
     Evicted(PageRef),
 }
@@ -1534,19 +1545,24 @@ impl CommitInfo {
             }
         }
         self.state = CommitState::PrepareWal;
-        self.collected_pages.clear();
         self.page_sources.clear();
         self.prepared_frames.clear();
-        self.page_source_cursor = 0;
+        self.next_page_id = 0;
     }
 
-    /// Clear and reserve space for n pages in each vector.
-    fn initialize(&mut self, n: usize) {
+    /// Start a batch, with space for `n` pages but at most `IOV_MAX`.
+    fn start_batch(&mut self, n: usize) {
         self.page_sources.clear();
         self.page_sources.reserve(n.min(IOV_MAX));
         self.group = Some(CompletionGroup::new(|_| {}));
         self.completion_group = None;
-        self.collected_pages.reserve(n.min(IOV_MAX));
+    }
+
+    /// True when no page of `dirty_pages` comes after the current batch.
+    fn is_last_batch(&self, dirty_pages: &RoaringBitmap) -> bool {
+        dirty_pages
+            .max()
+            .is_none_or(|last| last < self.next_page_id)
     }
 }
 
@@ -1612,7 +1628,7 @@ enum HeaderRefState {
     Start,
     CreateHeader {
         page: PageRef,
-        completion: Option<Completion>,
+        completion: Completion,
     },
 }
 
@@ -2174,10 +2190,9 @@ impl Pager {
                 completion_group: None,
                 pending_sync: None,
                 state: CommitState::PrepareWal,
-                collected_pages: Vec::new(),
                 prepared_frames: Vec::new(),
                 page_sources: Vec::new(),
-                page_source_cursor: 0,
+                next_page_id: 0,
             }),
             syncing: Arc::new(AtomicBool::new(false)),
             checkpoint_state: RwLock::new(CheckpointState::default()),
@@ -2255,44 +2270,43 @@ impl Pager {
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
     fn read_header_page(&self) -> IOResultOr<PageRef> {
-        loop {
-            let state = self.header_ref_state.read().clone();
-            tracing::trace!("read_header_page - {:?}", state);
-            match state {
-                HeaderRefState::Start => {
-                    // If db is not initialized, return the in-memory page
-                    if let Some(page1) = self.shared.initial_page_1() {
-                        return Ok(IOResult::Done(page1));
-                    }
+        let state = self.header_ref_state.read().clone();
+        tracing::trace!("read_header_page - {:?}", state);
+        match state {
+            HeaderRefState::Start => {
+                // If db is not initialized, return the in-memory page
+                if let Some(page1) = self.shared.initial_page_1() {
+                    return Ok(IOResult::Done(page1));
+                }
 
-                    // On spill `return_if_io!` propagates IO up unchanged so
-                    // re-entry resumes here via the pager's `pending_reads`
-                    // memoization (no duplicate disk read).
-                    let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
-                    *self.header_ref_state.write() = HeaderRefState::CreateHeader {
-                        page,
-                        completion: c.clone(),
-                    };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
-                }
-                HeaderRefState::CreateHeader { page, completion } => {
-                    // Check if the read failed (e.g., due to checksum/decryption error)
-                    if let Some(ref c) = completion {
-                        if let Some(err) = c.get_error() {
-                            *self.header_ref_state.write() = HeaderRefState::Start;
-                            return Err(err.into());
-                        }
-                    }
+                // On spill `return_if_io!` propagates IO up unchanged so
+                // re-entry resumes here via the pager's `pending_reads`
+                // memoization (no duplicate disk read).
+                let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
+                // Each statement reads the header, and page 1 usually is in the cache.
+                let Some(c) = c else {
                     turso_assert!(page.is_loaded(), "page should be loaded");
-                    turso_assert!(
-                        page.get().id() == DatabaseHeader::PAGE_ID,
-                        "incorrect header page id"
-                    );
-                    *self.header_ref_state.write() = HeaderRefState::Start;
                     return Ok(IOResult::Done(page));
+                };
+                *self.header_ref_state.write() = HeaderRefState::CreateHeader {
+                    page,
+                    completion: c.clone(),
+                };
+                io_yield_one!(c);
+            }
+            HeaderRefState::CreateHeader { page, completion } => {
+                // Check if the read failed (e.g., due to checksum/decryption error)
+                if let Some(err) = completion.get_error() {
+                    *self.header_ref_state.write() = HeaderRefState::Start;
+                    return Err(err.into());
                 }
+                turso_assert!(page.is_loaded(), "page should be loaded");
+                turso_assert!(
+                    page.get().id() == DatabaseHeader::PAGE_ID,
+                    "incorrect header page id"
+                );
+                *self.header_ref_state.write() = HeaderRefState::Start;
+                Ok(IOResult::Done(page))
             }
         }
     }
@@ -3486,7 +3500,8 @@ impl Pager {
 
     pub(crate) fn get_schema_cookie(&self) -> IOResultOr<u32> {
         self.with_header(|header| {
-            if self.db_initialized() {
+            // Each statement reads the cookie, and the reserved space almost never changes.
+            if self.get_reserved_space() != Some(header.reserved_space) && self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
             }
             header.schema_cookie.get()
@@ -3900,11 +3915,12 @@ impl Pager {
     }
 
     /// Like `read_page`, but the disk read, if one is needed, is added to
-    /// `group` before it is submitted.
+    /// `group` before it is submitted. The first disk read makes the group, so
+    /// it stays `None` when all the pages are in the page cache.
     pub(super) fn read_page_into(
         &self,
         page_idx: i64,
-        group: Option<&mut CompletionGroup>,
+        group: Option<&mut Option<CompletionGroup>>,
     ) -> IOResultOr<(PageRef, Option<Completion>)> {
         turso_assert_greater_than_or_equal!(page_idx, 0, "pages in pager should be positive, negative might indicate unallocated pages from mvcc or any other nasty bug");
         tracing::debug!("read_page_nonblock(page_idx = {})", page_idx);
@@ -3957,6 +3973,8 @@ impl Pager {
             }
 
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
+            let group =
+                group.map(|group| group.get_or_insert_with(|| CompletionGroup::new(|_| {})));
             let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
             (page, Some(c))
         };
@@ -4162,6 +4180,11 @@ impl Pager {
             "page must be loaded in add_dirty() so its contents can be subjournaled",
             { "page_id": page.get().id() }
         );
+        turso_assert!(
+            !self.is_committing(),
+            "a page must not change while a commit writes its pages",
+            { "page_id": page.get().id() }
+        );
         self.subjournal_page_if_required(page)?;
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
         let mut dirty_pages = self.dirty_pages.write();
@@ -4258,7 +4281,8 @@ impl Pager {
     fn cacheflush_init(&self, wal: &Arc<dyn Wal>, page_sz: PageSize) -> Result<CacheFlushStep> {
         let dirty_ids: Vec<usize> = self.dirty_pages.read().iter().map(|x| x as usize).collect();
 
-        if dirty_ids.is_empty() {
+        // A commit writes all the dirty pages itself.
+        if dirty_ids.is_empty() || self.is_committing() {
             return Ok(CacheFlushStep::Done(Vec::new()));
         }
 
@@ -4455,11 +4479,7 @@ impl Pager {
         state: &mut CollectingState,
     ) -> Result<()> {
         let pages = std::mem::take(&mut state.collected_pages);
-        // Mark pages as write-pending to detect concurrent modifications
-        for page in &pages {
-            page.set_write_pending();
-        }
-        match wal.write_frames_before_commit(pages, page_sz) {
+        match self.write_frames_before_commit(wal, pages, page_sz) {
             Ok(completion) => {
                 state.completions.push(completion);
                 Ok(())
@@ -4491,6 +4511,11 @@ impl Pager {
                 .unwrap_or(SpillState::Idle);
             match state {
                 SpillState::Idle => {
+                    // A spill writes to the frames that the commit uses. Thus the cache
+                    // grows over its capacity until the commit ends.
+                    if self.is_committing() {
+                        return Ok(IOResult::Done(()));
+                    }
                     // Check if spilling is needed
                     let spill_result = {
                         let cache = self.page_cache.read();
@@ -4656,13 +4681,10 @@ impl Pager {
             .iter()
             .map(|p| -> Result<PageRef> {
                 self.subjournal_page_if_required(p)?;
-                // Set write_pending on all pages before WAL write so callback can
-                // detect mid-write modifications.
-                p.set_write_pending();
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
-        let c = wal.write_frames_before_commit(wal_pages, page_sz)?;
+        let c = self.write_frames_before_commit(wal, wal_pages, page_sz)?;
 
         if c.succeeded() {
             // Synchronous completion, WAL tags already set by callback.
@@ -4684,6 +4706,25 @@ impl Pager {
             completions: vec![c.clone()],
         }));
         io_yield_one!(c);
+    }
+
+    /// Writes the frames of a spill or a cache flush.
+    fn write_frames_before_commit(
+        &self,
+        wal: &Arc<dyn Wal>,
+        pages: Vec<PageRef>,
+        page_sz: PageSize,
+    ) -> Result<Completion> {
+        turso_assert!(
+            !self.is_committing(),
+            "a spill or a cache flush must not write to the frames of a commit"
+        );
+        // Set write_pending on all pages before the WAL write so that its callback
+        // can detect modifications during the write.
+        for page in &pages {
+            page.set_write_pending();
+        }
+        wal.write_frames_before_commit(pages, page_sz)
     }
 
     /// Wait for any in-flight spill writes to finish.
@@ -4884,30 +4925,39 @@ impl Pager {
                         commit_info.state = CommitState::WaitSync;
                         continue;
                     }
-                    commit_info.initialize(dirty_pages.len() as usize);
+                    commit_info.start_batch(dirty_pages.len() as usize);
                     let mut cache = self.page_cache.write();
 
-                    for page_id in dirty_pages.iter() {
-                        let page_id = page_id as usize;
-                        let page_key = PageCacheKey::new(page_id);
-                        if cache.peek(&page_key, false).is_some() {
-                            commit_info.page_sources.push(PageSource::Cached(page_id));
-                        } else {
-                            let group = commit_info
-                                .group
-                                .as_mut()
-                                .expect("initialize() created the group");
-                            let (page, _completion) =
-                                self.read_page_no_cache(page_id as i64, None, false, Some(group))?;
-                            commit_info.page_sources.push(PageSource::Evicted(page));
-                        }
+                    let next_page_id = commit_info.next_page_id;
+                    for page_id in dirty_pages.range(next_page_id..).take(IOV_MAX) {
+                        commit_info.next_page_id = page_id + 1;
+                        let page_key = PageCacheKey::new(page_id as usize);
+                        let source = match cache.get(&page_key)? {
+                            // A page that is not loaded was evicted before, and a
+                            // different statement reads it now.
+                            Some(page) if page.is_loaded() => PageSource::Cached(page),
+                            _ => {
+                                let group = commit_info
+                                    .group
+                                    .as_mut()
+                                    .expect("start_batch() created the group");
+                                let (page, _completion) = self.read_page_no_cache(
+                                    page_id as i64,
+                                    None,
+                                    false,
+                                    Some(group),
+                                )?;
+                                PageSource::Evicted(page)
+                            }
+                        };
+                        commit_info.page_sources.push(source);
                     }
                     drop(cache);
                     drop(dirty_pages);
                     let issued_reads = !commit_info
                         .group
                         .as_ref()
-                        .expect("initialize() created the group")
+                        .expect("start_batch() created the group")
                         .is_empty();
                     if issued_reads {
                         // WaitBatchedReads also catches a read that failed
@@ -4938,28 +4988,10 @@ impl Pager {
                     self.commit_info.write().state = CommitState::PrepareFrames { db_size };
                 }
                 CommitState::PrepareFrames { db_size } => {
-                    let page_sz = self.get_page_size_unchecked();
                     let mut commit_info = self.commit_info.write();
-                    let mut cache = self.page_cache.write();
-
-                    'inner: loop {
-                        let cursor = commit_info.page_source_cursor;
-                        if cursor >= commit_info.page_sources.len() {
-                            break 'inner;
-                        }
-
-                        let total = commit_info.page_sources.len();
-                        let is_last = cursor + 1 >= total;
-                        // Linear consumption, no lookup required
-                        let page = match &commit_info.page_sources[cursor] {
-                            PageSource::Cached(page_id) => {
-                                let page_key = PageCacheKey::new(*page_id);
-                                cache
-                                    .get(&page_key)?
-                                    .expect("page evicted between scan and prepare")
-                            }
-                            PageSource::Evicted(page) => page.clone(),
-                        };
+                    let mut pages = Vec::with_capacity(commit_info.page_sources.len());
+                    for source in &commit_info.page_sources {
+                        let (PageSource::Cached(page) | PageSource::Evicted(page)) = source;
                         // Defensive check: prepare_frames will read page contents,
                         // which panics if the buffer is not loaded. If we got here
                         // with an unloaded page (e.g. an evicted dirty page whose
@@ -4977,40 +5009,43 @@ impl Pager {
                             "dirty page still has overflow cells at commit time",
                             { "page_id": page.get().id() }
                         );
-                        commit_info.page_source_cursor += 1;
-                        commit_info.collected_pages.push(page);
+                        pages.push(page.clone());
+                    }
 
-                        if commit_info.collected_pages.len() == IOV_MAX || is_last {
-                            self.prepare_collected_frames(
-                                &mut commit_info,
-                                wal,
-                                page_sz,
-                                db_size,
-                                is_last,
-                            )?;
+                    // The last frame of the transaction has the commit marker.
+                    let db_size_on_commit = commit_info
+                        .is_last_batch(&self.dirty_pages.read())
+                        .then_some(db_size);
+                    for page in &pages {
+                        page.set_write_pending();
+                    }
+                    // Chain from previous batch if any
+                    let prev = commit_info.prepared_frames.last();
+                    let page_sz = self.get_page_size_unchecked();
+                    let mut prepared =
+                        wal.prepare_frames(&pages, page_sz, db_size_on_commit, prev)?;
+                    drop(pages);
+                    tracing::debug!("commit batch: offset={}", prepared.offset);
+
+                    // The frames have a copy of each page. An evicted page is not
+                    // in the cache, so the commit needs only its number now.
+                    let sources = commit_info.page_sources.drain(..);
+                    for (source, (_, page)) in sources.zip(&mut prepared.pages) {
+                        if matches!(source, PageSource::Evicted(_)) {
+                            *page = None;
                         }
                     }
-                    drop(cache);
-                    if commit_info.prepared_frames.is_empty() {
-                        turso_assert!(
-                            self.dirty_pages.read().is_empty(),
-                            "dirty pages must be empty if no frames prepared"
-                        );
-                        return Ok(IOResult::Done(()));
-                    }
-                    // Submit all WAL writes
-                    let wal_file = wal.wal_file()?;
-                    let mut batch = WriteBatch::new(wal_file);
-                    for prepared in &commit_info.prepared_frames {
-                        batch.writev(prepared.offset, &prepared.bufs);
-                    }
+
+                    let mut batch = WriteBatch::new(wal.wal_file()?);
+                    batch.writev(prepared.offset, &prepared.bufs);
                     let mut group = CompletionGroup::new(|_| {});
                     batch.submit(Some(&mut group))?;
+                    commit_info.prepared_frames.push(prepared);
                     commit_info.group = Some(group);
                     commit_info.completion_group = None;
-                    commit_info.state = CommitState::WaitWrites;
+                    commit_info.state = CommitState::WaitWrites { db_size };
                 }
-                CommitState::WaitWrites => {
+                CommitState::WaitWrites { db_size } => {
                     let writes = self.commit_completion();
                     if !writes.finished() {
                         io_yield_one!(writes);
@@ -5026,9 +5061,18 @@ impl Pager {
                         .into());
                     }
                     commit_info.completion_group = None;
-                    // All writes complete; WaitSync submits the WAL fsync if
+                    let written = commit_info
+                        .prepared_frames
+                        .last_mut()
+                        .expect("a write needs prepared frames");
+                    written.bufs = Vec::new();
+                    // After the last batch, WaitSync submits the WAL fsync if
                     // one is owed.
-                    commit_info.state = CommitState::WaitSync;
+                    commit_info.state = if commit_info.is_last_batch(&self.dirty_pages.read()) {
+                        CommitState::WaitSync
+                    } else {
+                        CommitState::ScanAndIssueReads { db_size }
+                    };
                 }
                 // To protect against partial writes, we MUST ensure that all write Completions
                 // finish before submitting the fsync. It is possible that a partial write will
@@ -5118,29 +5162,17 @@ impl Pager {
         }
     }
 
-    /// Prepare collected pages as WAL frames without submitting I/O.
-    fn prepare_collected_frames(
-        &self,
-        commit_info: &mut CommitInfo,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        db_size: u32,
-        is_commit_frame: bool,
-    ) -> Result<()> {
-        let pages = std::mem::take(&mut commit_info.collected_pages);
-        if pages.is_empty() {
-            return Ok(());
-        }
-        let commit_flag = if is_commit_frame { Some(db_size) } else { None };
-        for page in &pages {
-            page.set_write_pending();
-        }
-        // Chain from previous batch if any
-        let prev = commit_info.prepared_frames.last();
-        let prepared = wal.prepare_frames(&pages, page_sz, commit_flag, prev)?;
-        tracing::debug!("prepare_collected_frames: offset={}", prepared.offset);
-        commit_info.prepared_frames.push(prepared);
-        Ok(())
+    /// True from the first step of a commit until it publishes its frames or fails.
+    /// The commit writes its pages one batch at a time, to the frames after the last
+    /// published frame. Other statements of the connection can run while it waits
+    /// for I/O. They must not write to the WAL, because they would use the same
+    /// frames. They must not change a page, because the commit could get only a part
+    /// of their changes.
+    pub(crate) fn is_committing(&self) -> bool {
+        !matches!(
+            self.commit_info.read().state,
+            CommitState::PrepareWal | CommitState::AutoCheckpoint
+        )
     }
 
     /// The completion for the reads or writes of the current commit step.
@@ -6947,8 +6979,53 @@ mod tests {
     use crate::storage::wal::{Wal, WalFile, WalFileShared};
     use crate::util::IOExt;
 
-    use super::{default_page1, CacheFlushState, Page, PageRef, Pager, SharedPagerState};
+    use super::{
+        default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min,
+        CacheFlushState, Page, PageInner, PageRef, PageType, Pager, SharedPagerState,
+    };
     use crate::{Buffer, Completion, CompletionError, LimboError};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// `cell_raw_region` has a short path for a usual cell. It must give the same region as the
+    /// complete rules, also for a cell at the end of a page and for a corrupt cell.
+    #[test]
+    fn short_path_of_cell_raw_region_agrees_with_the_complete_rules() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        for page_size in [512, 4096, 65536] {
+            let mut buf = vec![0; page_size];
+            for page_type in [
+                PageType::IndexInterior,
+                PageType::TableInterior,
+                PageType::IndexLeaf,
+                PageType::TableLeaf,
+            ] {
+                let max_local = payload_overflow_threshold_max(page_type, page_size);
+                let min_local = payload_overflow_threshold_min(page_type, page_size);
+                for _ in 0..20_000 {
+                    let bytes_after_start = if rng.random_bool(0.5) { 12 } else { page_size };
+                    let start = page_size - rng.random_range(1..=bytes_after_start);
+                    // Many varints of the cell have one or two bytes, and some have more.
+                    for byte in buf[start..].iter_mut().take(20) {
+                        let is_last_of_varint = rng.random_bool(0.6);
+                        *byte = rng.random_range(0..0x80) | u8::from(!is_last_of_varint) << 7;
+                    }
+                    assert_eq!(
+                        PageInner::cell_raw_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        PageInner::unusual_cell_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        "{page_type:?} at {start} of {page_size}: {:?}",
+                        &buf[start..page_size.min(start + 20)]
+                    );
+                }
+            }
+        }
+    }
 
     /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
     /// field once. Their results must be the results of the separate checks
@@ -7008,7 +7085,7 @@ mod tests {
         completion.abort();
         *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
             page: default_page1(None),
-            completion: Some(completion),
+            completion,
         };
         pager.reset_checkpoint_state();
         pager.io.block(|| pager.with_header(|_| ())).unwrap();

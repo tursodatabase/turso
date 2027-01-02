@@ -297,7 +297,6 @@ expect @tursopg error {
     DROP INDEX \.\.\. CASCADE is not supported
 }
 
-@compat-gap "syntax:drop-index"
 test drop-index-index-of-a-unique-constraint {
     CREATE TABLE t (a int, CONSTRAINT ti UNIQUE (a));
     DROP INDEX ti;
@@ -305,10 +304,6 @@ test drop-index-index-of-a-unique-constraint {
 @sqlstate 2BP01
 expect error {
     cannot drop index ti because constraint ti on table t requires it
-}
-@sqlstate 42704
-expect @tursopg error {
-    No such index: ti
 }
 
 @compat-gap "syntax:drop-index"

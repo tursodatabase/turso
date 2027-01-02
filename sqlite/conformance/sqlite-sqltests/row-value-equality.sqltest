@@ -1,0 +1,172 @@
+@database :memory:
+
+# In a condition, `(a, b) = (x, y)` is the same as `a = x AND b = y`, so an index can search it.
+# This is the same for IS.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c TEXT COLLATE NOCASE);
+    CREATE INDEX t_ab ON t(a, b);
+    INSERT INTO t VALUES (1, 1, 'x', 'A'), (2, 1, 'y', 'b'), (3, 2, 'x', 'c'), (4, 1, NULL, 'a'), (5, NULL, 'x', 'a');
+    CREATE TABLE u(k INTEGER, v TEXT, w INTEGER);
+    INSERT INTO u VALUES (1, 'x', 10), (1, 'z', 20), (2, 'x', 30), (NULL, 'x', 40);
+}
+
+@setup rows
+@skip-if sqlite "SQLite numbers the plan nodes in another way"
+test row-value-equality-uses-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE (a, b) = (1, 'x');
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX t_ab (a=? AND b=?)
+}
+
+@setup rows
+test row-value-equality {
+    SELECT id FROM t WHERE (a, b) = (1, 'x');
+    SELECT id FROM t WHERE (b, a, c) = ('x', 1, 'a');
+    SELECT id FROM t WHERE (a, b) = (1, NULL);
+    SELECT id FROM t WHERE (a, b) = ('1', 'y') AND id > 1;
+}
+expect {
+    1
+    1
+    2
+}
+
+@setup rows
+test row-value-equality-nested-in-or-and-not {
+    SELECT id FROM t WHERE (a, b) = (1, 'x') OR (a, b) = (2, 'x') ORDER BY id;
+    SELECT id FROM t WHERE NOT (a, b) = (1, 'x') ORDER BY id;
+}
+expect {
+    1
+    3
+    2
+    3
+}
+
+@setup rows
+test row-value-equality-in-a-join {
+    SELECT t.id, u.w FROM t JOIN u ON (t.a, t.b) = (u.k, u.v) ORDER BY 1, 2;
+}
+expect {
+    1|10
+    3|30
+}
+
+@setup rows
+test row-value-equality-in-a-left-join {
+    SELECT t.id, u.w FROM t LEFT JOIN u ON (u.k, u.v) = (t.a, t.b) ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|
+    3|30
+    4|
+    5|
+}
+
+@setup rows
+test row-value-equality-in-an-update {
+    UPDATE t SET c = 'new' WHERE (a, b) = (1, 'y');
+    SELECT id FROM t WHERE c = 'NEW';
+}
+expect {
+    2
+}
+
+@setup rows
+test row-value-equality-of-other-lengths {
+    SELECT id FROM t WHERE (a, b) = (1, 'x', 2);
+}
+expect error {
+    row value misused
+}
+
+@setup rows
+test row-value-equality-in-having {
+    SELECT a, count(*) FROM t GROUP BY a HAVING (a, count(*)) = (1, 3);
+    SELECT a, count(*) FROM t GROUP BY a HAVING (a, count(*)) = (1, 4);
+}
+expect {
+    1|3
+}
+
+@setup rows
+test row-value-equality-of-nested-row-values-in-having {
+    SELECT count(*) FROM t GROUP BY a HAVING (a, (b, c)) = (1, ('x', 'a'));
+}
+expect error {
+    row value misused
+}
+
+@setup rows
+@skip-if sqlite "SQLite numbers the plan nodes in another way"
+test row-value-is-uses-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE (a, b) IS (1, 'x');
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX t_ab (a=? AND b=?)
+}
+
+@setup rows
+test row-value-is {
+    SELECT id FROM t WHERE (a, b) IS (1, 'x');
+    SELECT id FROM t WHERE (a, b) IS (1, NULL);
+    SELECT id FROM t WHERE (b, a) IS ('x', NULL);
+    SELECT t.id, u.w FROM t JOIN u ON (t.a, t.b) IS (u.k, u.v) ORDER BY 1, 2;
+}
+expect {
+    1
+    4
+    5
+    1|10
+    3|30
+    5|40
+}
+
+# `a IS TRUE` is true for each number that is not 0, but a row value is compared with 1.
+@setup rows
+test row-value-is-true {
+    SELECT id FROM t WHERE (a, id) IS (TRUE, 1);
+    SELECT id FROM t WHERE (a, id) IS (TRUE, 3);
+    SELECT id FROM t WHERE (id, a) IS (3, (TRUE));
+}
+expect {
+    1
+}
+
+# In HAVING and ON, the name of a result column can be an alias of TRUE.
+@setup rows
+test row-value-is-an-alias-of-true {
+    SELECT a, TRUE AS q FROM t WHERE a > 0 GROUP BY a HAVING (a, 2) IS (q, 2);
+    SELECT t.id, u.w, TRUE AS q FROM t JOIN u ON (t.a, u.k) IS (q, 1) ORDER BY 1, 2;
+    SELECT t.id, u.w, TRUE AS q FROM t LEFT JOIN u ON (t.id, u.k) IS ((q) COLLATE nocase, 1) WHERE t.id < 3 ORDER BY 1, 2;
+}
+expect {
+    1|1
+    1|10|1
+    1|20|1
+    2|10|1
+    2|20|1
+    4|10|1
+    4|20|1
+    1|10|1
+    1|20|1
+    2||1
+}
+
+# As a comparison of single columns, a row value proves the WHERE of a partial index.
+@setup rows
+test row-value-equality-proves-the-where-of-a-partial-index {
+    CREATE INDEX t_c ON t(c) WHERE b IS NOT NULL;
+    SELECT t.id, u.w FROM u JOIN t INDEXED BY t_c ON (t.b, t.c) = (u.v, 'a') ORDER BY 1, 2;
+}
+expect {
+    1|10
+    1|30
+    1|40
+    5|10
+    5|30
+    5|40
+}

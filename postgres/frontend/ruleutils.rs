@@ -8,8 +8,11 @@
 
 use std::sync::Arc;
 
-use crate::attributes::ColumnNumbers;
+use std::collections::BTreeMap;
+
+use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::functions::lsyscache::UNKNOWNOID;
+use crate::node_tree::NodeTree;
 use crate::typing::{Oid, TyperState};
 use turso_core::ast::{self, Expr, Typed};
 use turso_core::schema::Table;
@@ -88,18 +91,6 @@ pub(crate) fn print_stored_expression(
     Ok(deparse_expressions(conn, namespace, what, &[expr], mode)?.text)
 }
 
-/// `pg_index.indexprs` as pg_get_expr prints it: the keys joined by commas.
-pub(crate) fn print_index_expressions(
-    conn: &Connection,
-    namespace: NamespaceId,
-    table: &Table,
-    keys: &[&Expr],
-    mode: PrintMode,
-) -> Result<String> {
-    let what = AnalyzedExpression::IndexKey(table);
-    Ok(deparse_expressions(conn, namespace, what, keys, mode)?.text)
-}
-
 /// Prints one index key as pg_get_indexdef does: in parentheses unless it looks
 /// like a function call.
 /// Example: PostgreSQL prints the keys `lower((a)::text)` and `((a + b))`.
@@ -111,12 +102,27 @@ pub(crate) fn print_index_key(
     mode: PrintMode,
 ) -> Result<String> {
     let what = AnalyzedExpression::IndexKey(table);
-    let key = deparse_expressions(conn, namespace, what, &[expr], mode)?;
-    Ok(if looks_like_function(&key.analyzed[0]) {
+    deparse_expressions(conn, namespace, what, &[expr], mode).map(index_key_text)
+}
+
+/// [print_index_key] for the stored expression `tree` of a key of an index of
+/// the table `own`, whose columns have the numbers that come with it.
+pub(crate) fn print_index_key_tree(
+    conn: &Connection,
+    tree: &NodeTree,
+    own: (&Table, &ColumnNumbers),
+    mode: PrintMode,
+) -> Result<String> {
+    deparse_node_trees(conn, std::slice::from_ref(tree), Some(own), mode).map(index_key_text)
+}
+
+/// The text of the one index key that `key` has, as pg_get_indexdef prints it.
+fn index_key_text(key: Deparsed) -> String {
+    if looks_like_function(&key.analyzed[0]) {
         key.text
     } else {
         format!("({})", key.text)
-    })
+    }
 }
 
 /// Port of `looks_like_function`.
@@ -159,7 +165,8 @@ fn deparse_expressions(
         | AnalyzedExpression::Policy(table)
         | AnalyzedExpression::PolicySubqueryValue(table)
         | AnalyzedExpression::IndexKey(table)
-        | AnalyzedExpression::IndexPredicate(table) => Some(table),
+        | AnalyzedExpression::IndexPredicate(table)
+        | AnalyzedExpression::TriggerWhen(table) => Some(table),
         AnalyzedExpression::Default(_) | AnalyzedExpression::DomainCheck => None,
     };
     let mut sublinks = vec![];
@@ -215,6 +222,48 @@ fn deparse_expressions(
         }
         NamedRelation::None | NamedRelation::Oid(_) => None,
     };
+    let columns = Columns {
+        table,
+        types: None,
+        names,
+        numbers,
+    };
+    print_analyzed(conn, columns, analyzed, &sublinks, mode)
+}
+
+/// What the printer must know about the columns that an expression reads:
+/// the type of each column and its name.
+struct Columns<'a> {
+    /// The table of the expression. The printer takes the type of a column
+    /// from it, but only when `types` is None.
+    table: Option<&'a Table>,
+    /// The type of the column at each position. A saved tree brings the types
+    /// of its columns with it, and they are here.
+    types: Option<&'a BTreeMap<usize, ast::ValueType>>,
+    /// The relation that gives the names of the columns. It is `table`, or
+    /// the relation that the caller of `pg_get_expr` gave.
+    names: Option<&'a Table>,
+    /// Two lists of column numbers: first for the columns that the
+    /// expression reads, then for the columns of `names`.
+    ///
+    /// They are needed when the same column is at one position in the
+    /// expression and at another position in `names`. PostgreSQL saves the
+    /// number of a column in an expression, not its position. So the printer
+    /// takes the number of the column and looks for the column of `names`
+    /// that has this number.
+    numbers: Option<(ColumnNumbers, ColumnNumbers)>,
+}
+
+/// Prints the typed trees `analyzed` as SQL text. `columns` says what the
+/// printer must know about their columns. `sublinks` has the subqueries
+/// that the trees use.
+fn print_analyzed(
+    conn: &Connection,
+    columns: Columns<'_>,
+    analyzed: Vec<Expr>,
+    sublinks: &[SubLink],
+    mode: PrintMode,
+) -> Result<Deparsed> {
     let schema = conn.current_schema();
     let Some(state) = crate::schema_state::schema_state(&schema) else {
         unreachable!("a schema that stores an expression of PostgreSQL has its state");
@@ -226,10 +275,8 @@ fn deparse_expressions(
     let mut printer = Printer {
         conn,
         typer,
-        table,
-        names,
-        numbers,
-        sublinks: &sublinks,
+        columns,
+        sublinks,
         buf: String::new(),
         indent_level: 0,
         varprefix: false,
@@ -239,6 +286,154 @@ fn deparse_expressions(
     printer.get_rule_expr_list(&analyzed.iter().collect::<Vec<_>>(), false)?;
     let text = printer.buf;
     Ok(Deparsed { analyzed, text })
+}
+
+/// Prints the saved WHEN condition `when` of a trigger on `table`, as
+/// pg_get_triggerdef_worker does with get_rule_expr. `numbers` has the number
+/// of each column of the table.
+pub(crate) fn print_trigger_when(
+    conn: &Connection,
+    when: &NodeTree,
+    table: &Table,
+    numbers: &ColumnNumbers,
+    pretty: bool,
+) -> Result<String> {
+    let typer = crate::sql_functions::searching_typer(conn, &conn.current_schema());
+    let analyzed = when
+        .analyzed(numbers)
+        .expect("a column that a WHEN condition reads is not dropped");
+    let mut printer = Printer {
+        conn,
+        typer,
+        columns: Columns {
+            table: Some(table),
+            types: None,
+            names: Some(table),
+            numbers: None,
+        },
+        sublinks: &[],
+        buf: String::new(),
+        // The deparse context of pg_get_triggerdef_worker.
+        indent_level: PRETTYINDENT_STD,
+        varprefix: true,
+        pretty,
+        indent: true,
+    };
+    printer.get_rule_expr(&analyzed, false)?;
+    Ok(printer.buf)
+}
+
+/// Prints the saved tree `tree` as SQL text, as `pg_get_expr` does.
+///
+/// `own` is the table of the expression, with the number of each of its
+/// columns. It is needed only when `mode` says that the names of the columns
+/// come from the table of the expression.
+pub(crate) fn print_node_tree(
+    conn: &Connection,
+    tree: &NodeTree,
+    own: Option<(&Table, &ColumnNumbers)>,
+    mode: PrintMode,
+) -> Result<String> {
+    print_node_trees(conn, std::slice::from_ref(tree), own, mode)
+}
+
+/// The same as [print_node_tree], for several expressions of one table.
+/// The answer has the expressions with a comma between them.
+pub(crate) fn print_node_trees(
+    conn: &Connection,
+    trees: &[NodeTree],
+    own: Option<(&Table, &ColumnNumbers)>,
+    mode: PrintMode,
+) -> Result<String> {
+    Ok(deparse_node_trees(conn, trees, own, mode)?.text)
+}
+
+/// Does the work of [print_node_tree]. It is the port of
+/// `deparse_expression_pretty` of PostgreSQL for saved trees.
+///
+/// A saved tree has the number and the type of each column that it reads,
+/// as a `Var` of PostgreSQL has. So the printer does not need the table of
+/// the expression. It needs only a relation to get a name for each column
+/// number, and `mode` says which relation that is.
+fn deparse_node_trees(
+    conn: &Connection,
+    trees: &[NodeTree],
+    own: Option<(&Table, &ColumnNumbers)>,
+    mode: PrintMode,
+) -> Result<Deparsed> {
+    // To print, put each column at a simple position: the column with the
+    // number n goes to the position n - 1. Example: column 3 is at position 2.
+    let position = |number: AttrNumber| (number.stored() - 1) as usize;
+    let types: BTreeMap<usize, ast::ValueType> = trees
+        .iter()
+        .flat_map(NodeTree::column_types)
+        .map(|(number, ty)| (position(*number), *ty))
+        .collect();
+    let last = types.keys().next_back().map_or(0, |position| position + 1);
+    let numbers = ColumnNumbers::of_new_relation(last);
+    let analyzed: Vec<Expr> = trees
+        .iter()
+        .map(|tree| {
+            tree.analyzed(&numbers)
+                .expect("the numbers have each column of the expressions")
+        })
+        .collect();
+    let reads_a_table = analyzed.iter().any(|expr| reads_table(expr, |_| true));
+    let no_relation = || {
+        ereport(
+            ERRCODE_INVALID_PARAMETER_VALUE,
+            "expression contains variables",
+        )
+    };
+    let named;
+    let names = match (mode.relation, own) {
+        _ if !reads_a_table => None,
+        (NamedRelation::Own, Some((table, own_numbers))) => Some((table, own_numbers.clone())),
+        (NamedRelation::Own | NamedRelation::None, _) => return Err(no_relation()),
+        (NamedRelation::Oid(relid), _) => {
+            // pg_get_expr_worker takes only a tree that reads the first relation, which is OLD
+            // in tgqual.
+            if analyzed
+                .iter()
+                .any(|expr| reads_table(expr, |table| table == ast::TableInternalId::NEW_ROW))
+            {
+                return Err(ereport(
+                    ERRCODE_INVALID_PARAMETER_VALUE,
+                    "expression contains variables of more than one relation",
+                ));
+            }
+            let named_numbers;
+            (named, named_numbers) = named_relation(conn, relid)?;
+            Some((&*named, named_numbers))
+        }
+    };
+    let (names, named_numbers) = names.unzip();
+    let columns = Columns {
+        table: None,
+        types: Some(&types),
+        names,
+        numbers: named_numbers.map(|named| (numbers, named)),
+    };
+    print_analyzed(conn, columns, analyzed, &[], mode)
+}
+
+/// Whether `expr` reads a column or the whole row of a table that `is_table` accepts.
+fn reads_table(expr: &Expr, is_table: impl Fn(ast::TableInternalId) -> bool) -> bool {
+    let mut reads = false;
+    turso_core::walk_expr(expr, &mut |node: &Expr| {
+        let table = match node {
+            Expr::Column { table, .. } => Some(*table),
+            Expr::Typed(typed) => match &**typed {
+                Typed::WholeRow { table, .. } => Some(*table),
+                _ => None,
+            },
+            _ => None,
+        };
+        reads |= table.is_some_and(&is_table);
+        Ok(WalkControl::Continue)
+    })
+    .expect("the walk does not fail");
+    reads
 }
 
 /// The typed trees of the policy condition `expr` of `table`, which
@@ -486,15 +681,7 @@ struct Printer<'a> {
     conn: &'a Connection,
     /// Resolves names with the session's search_path.
     typer: TyperState,
-    /// The table whose columns the expression reads.
-    table: Option<&'a Table>,
-    /// The relation that names the columns: `table`, or pg_get_expr's relation.
-    names: Option<&'a Table>,
-    /// The numbers of the columns of `table` and of `names`, when `names` is
-    /// pg_get_expr's relation. PostgreSQL stores the number of a column in
-    /// the expression, so the relation names the column with that number,
-    /// which can be at another position.
-    numbers: Option<(ColumnNumbers, ColumnNumbers)>,
+    columns: Columns<'a>,
     sublinks: &'a [SubLink],
     buf: String,
     /// `indentLevel`.
@@ -512,14 +699,7 @@ impl<'a> Printer<'a> {
     fn get_rule_expr(&mut self, node: &Expr, showimplicit: bool) -> Result<()> {
         match node {
             Expr::Typed(typed) => self.get_typed_expr(node, typed, showimplicit),
-            Expr::Column { table, column, .. } => {
-                assert_eq!(
-                    *table,
-                    ast::TableInternalId::SELF_TABLE,
-                    "a stored expression reads the columns of its own table"
-                );
-                self.get_variable(*column)
-            }
+            Expr::Column { table, column, .. } => self.get_variable(*table, Some(*column)),
             Expr::Binary(left, op @ (ast::Operator::And | ast::Operator::Or), right) => {
                 let keyword = if *op == ast::Operator::And {
                     " AND "
@@ -739,10 +919,7 @@ impl<'a> Printer<'a> {
                 self.close_paren();
                 Ok(())
             }
-            // FIXME(pg-composite): get_variable prints a whole-row Var as the name of its table
-            // with `.*`, or the name alone. The typer refuses the row of the table of a stored
-            // expression, so no text that this printer writes has one.
-            Typed::WholeRow { .. } => Err(unprintable("a reference to a whole row")),
+            Typed::WholeRow { table, .. } => self.get_variable(*table, None),
             Typed::RowCompare {
                 operators,
                 left,
@@ -794,6 +971,10 @@ impl<'a> Printer<'a> {
             // FIXME(pg-ruleutils): get_agg_expr. Stored table expressions have no aggregates,
             // and pg_get_viewdef is not supported.
             Typed::Aggregate { .. } => Err(unprintable("an aggregate")),
+            // FIXME(pg-ruleutils): PostgreSQL prints window calls with get_windowfunc_expr. We
+            // never need to: a CHECK or DEFAULT cannot have one, and we do not support
+            // pg_get_viewdef.
+            Typed::WindowFunc { .. } => Err(unprintable("a window function call")),
             Typed::SubscriptingRef {
                 container,
                 upper,
@@ -912,6 +1093,7 @@ impl<'a> Printer<'a> {
             | Typed::SqlValueFunction { .. }
             | Typed::NullIf { .. }
             | Typed::Aggregate { .. }
+            | Typed::WindowFunc { .. }
             | Typed::Func { .. }
             | Typed::Case { .. } => Ok(true),
             // A cast is simple when its argument is.
@@ -994,23 +1176,35 @@ impl<'a> Printer<'a> {
         ) || separates_its_parts(parent)
     }
 
-    /// Port of `get_variable`.
-    fn get_variable(&mut self, column: usize) -> Result<()> {
-        let (relation, attname) = self.column_name(column)?;
-        if self.varprefix {
-            self.buf.push_str(&quote_identifier(relation));
+    /// Port of `get_variable`. The whole row, which `column` None gives, always has the name of
+    /// its table: `t.*`.
+    fn get_variable(&mut self, table: ast::TableInternalId, column: Option<usize>) -> Result<()> {
+        if self.varprefix || column.is_none() {
+            let refname = match table {
+                ast::TableInternalId::OLD_ROW if self.varprefix => "old",
+                ast::TableInternalId::NEW_ROW if self.varprefix => "new",
+                ast::TableInternalId::SELF_TABLE | ast::TableInternalId::OLD_ROW => {
+                    self.named_relation().name()
+                }
+                table => unreachable!("a stored expression reads its own table, not {table}"),
+            };
+            self.buf.push_str(&quote_identifier(refname));
             self.buf.push('.');
         }
-        self.buf.push_str(&quote_identifier(attname));
+        match column {
+            Some(column) => {
+                let attname = self.column_name(column)?;
+                self.buf.push_str(&quote_identifier(attname));
+            }
+            None => self.buf.push('*'),
+        }
         Ok(())
     }
 
-    /// The naming relation's name, and its name for column `column`.
-    fn column_name(&self, column: usize) -> Result<(&'a str, &'a str)> {
-        let Some(names) = self.names else {
-            unreachable!("an expression that reads a column has a relation that names it");
-        };
-        let (attnum, position) = match &self.numbers {
+    /// The naming relation's name for column `column`.
+    fn column_name(&self, column: usize) -> Result<&'a str> {
+        let names = self.named_relation();
+        let (attnum, position) = match &self.columns.numbers {
             Some((own, named)) => {
                 let number = own.number(column);
                 (number.stored(), named.position(number))
@@ -1018,7 +1212,7 @@ impl<'a> Printer<'a> {
             None => (column as i64 + 1, Some(column)),
         };
         match position.and_then(|position| names.columns().get(position)) {
-            Some(named) => Ok((names.name(), &named.name)),
+            Some(named) => Ok(&named.name),
             // pg_get_expr's relation has no column with the number.
             // FIXME(pg-ruleutils): get_variable of PostgreSQL prints the name
             // `?dropped?column?` when the number is that of a dropped column
@@ -1034,9 +1228,20 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The relation that names the columns of the expression.
+    fn named_relation(&self) -> &'a Table {
+        self.columns
+            .names
+            .expect("an expression that reads a column has a relation that names it")
+    }
+
     /// exprType and exprTypmod.
     fn expr_type(&self, expr: &Expr) -> Result<(Oid, i32)> {
-        match bound_value_type(expr, self.table) {
+        let stored_type = match (expr, self.columns.types) {
+            (Expr::Column { column, .. }, Some(types)) => types.get(column).copied(),
+            _ => None,
+        };
+        match stored_type.or_else(|| bound_value_type(expr, self.columns.table)) {
             Some(ty) => Ok((ty.ty.id.0, ty.ty.modifier.0)),
             None => Err(unprintable("an expression with no type of PostgreSQL")),
         }
@@ -1128,7 +1333,7 @@ impl<'a> Printer<'a> {
         let attname = match &sublink.value {
             Expr::Column { column, .. } => {
                 self.get_rule_expr(&sublink.value, true)?;
-                self.column_name(*column)?.1.to_string()
+                self.column_name(*column)?.to_string()
             }
             value => {
                 self.get_rule_expr(value, true)?;
@@ -1578,6 +1783,7 @@ fn separates_its_parts(parent: &Expr) -> bool {
         | Typed::MinMax { .. }
         | Typed::NullIf { .. }
         | Typed::Aggregate { .. }
+        | Typed::WindowFunc { .. }
         | Typed::Case { .. } => true,
         _ => false,
     }

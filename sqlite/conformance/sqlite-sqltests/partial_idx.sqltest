@@ -2300,6 +2300,93 @@ expect {
     5
 }
 
+setup partial_index_in_joins {
+    CREATE TABLE s(x);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, d);
+    CREATE TABLE u(b, e);
+    CREATE INDEX i ON t(a) WHERE d IS NOT NULL;
+    INSERT INTO s VALUES (1), (2);
+    INSERT INTO t VALUES (1, 1, 2), (2, 1, NULL), (3, 1, 3), (4, 2, 2);
+    INSERT INTO u VALUES (2, 1), (NULL, 1), (3, 2);
+}
+
+# A hash join reads the rows of t before it reads u. The join condition proves the WHERE of
+# the index, but that first read of t cannot evaluate the join condition.
+@setup partial_index_in_joins
+test partial-index-where-implied-by-inner-join-condition {
+    SELECT t.id, u.b FROM u JOIN t ON t.d = u.b WHERE t.a = 1 ORDER BY 1;
+    SELECT t.id, u.b FROM u JOIN t ON (t.d, 1) = (u.b, 1) WHERE t.a = 1 ORDER BY 1;
+    SELECT t.id, u.b FROM u JOIN t ON (t.d, t.a) = (u.b, 1) ORDER BY 1;
+    SELECT t.id, u.b, s.x FROM u, s, t WHERE t.d = u.b AND t.a = 1 AND s.x = u.e ORDER BY 1;
+    SELECT id FROM t WHERE a = 1 AND EXISTS (SELECT 1 FROM u WHERE t.d = u.b) ORDER BY 1;
+}
+expect {
+    1|2
+    3|3
+    1|2
+    3|3
+    1|2
+    3|3
+    1|2|1
+    3|3|2
+    1
+    3
+}
+
+@setup partial_index_in_joins
+test partial-index-indexed-by-inner-join-condition-can-prove-index {
+    SELECT t.id, u.b FROM u JOIN t INDEXED BY i ON t.d = u.b WHERE t.a = 1 ORDER BY 1;
+}
+expect {
+    1|2
+    3|3
+}
+
+# The LEFT JOIN keeps the row of t that has a NULL in d. Thus its condition does not prove the
+# WHERE of the index.
+@setup partial_index_in_joins
+test partial-index-where-not-implied-by-later-left-join-condition {
+    SELECT t.id, u.b FROM s JOIN t ON t.a = s.x LEFT JOIN u ON t.d = u.b WHERE t.a = 1 ORDER BY 1;
+    SELECT t.id, u.b FROM s JOIN t ON t.a = s.x LEFT JOIN u ON (t.d, u.e) = (u.b, 1) WHERE t.a = 1 ORDER BY 1;
+}
+expect {
+    1|2
+    2|
+    3|3
+    1|2
+    2|
+    3|
+}
+
+@setup partial_index_in_joins
+test partial-index-indexed-by-later-left-join-condition-cannot-prove-index {
+    SELECT t.id, u.b FROM s JOIN t INDEXED BY i ON t.a = s.x LEFT JOIN u ON t.d = u.b WHERE t.a = 1;
+}
+expect error {
+    no query solution
+}
+
+# NOT EXISTS keeps the row of t that has a NULL in d. Thus the conditions in its subquery do not
+# prove the WHERE of the index.
+@setup partial_index_in_joins
+test partial-index-where-not-implied-by-not-exists-condition {
+    SELECT id FROM t WHERE a = 1 AND NOT EXISTS (SELECT 1 FROM u WHERE t.d = u.b AND u.e = 1) ORDER BY 1;
+    SELECT id FROM t WHERE a = 1 AND NOT EXISTS (SELECT 1 FROM u WHERE (t.d, u.e) = (u.b, 1)) ORDER BY 1;
+    SELECT id FROM t WHERE a = 1 AND (SELECT count(*) FROM u WHERE t.d = u.b AND u.e = 1) = 0 ORDER BY 1;
+    DELETE FROM t WHERE a = 1 AND NOT EXISTS (SELECT 1 FROM u WHERE (t.d, u.e) = (u.b, 1));
+    SELECT id FROM t ORDER BY 1;
+}
+expect {
+    2
+    3
+    2
+    3
+    2
+    3
+    1
+    4
+}
+
 @cross-check-integrity
 test partial-index-rowid-where-update-through-covering-index {
     CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);

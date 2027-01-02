@@ -712,7 +712,6 @@ expect @tursopg error {
 }
 
 @setup t_and_u
-@compat-gap "operator:row-compare"
 test rows-of-a-table-are-equal {
     SELECT t = t, t IS DISTINCT FROM t, t IN (SELECT t FROM t) FROM t;
 }
@@ -721,9 +720,28 @@ expect {
     t|f|t
     t|f|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function record_eq\(record, record\) is not supported
+
+@setup t_and_u
+test rows-of-two-tables-with-other-column-types {
+    SELECT t = u FROM t, u;
+}
+@sqlstate 42804
+expect error {
+    cannot compare dissimilar column types text and boolean at record column 2
+}
+
+# The number of the columns counts only when the other columns are equal.
+test rows-of-two-tables-with-other-column-counts {
+    CREATE TABLE v (a int, b text);
+    CREATE TABLE w (a int);
+    INSERT INTO v VALUES (1, 'x');
+    INSERT INTO w VALUES (2);
+    SELECT v = w, v <> w, v IS DISTINCT FROM w FROM v, w;
+    SELECT v = w FROM v, (SELECT 1 AS a) w;
+}
+@sqlstate 42804
+expect error {
+    cannot compare record types with different numbers of columns
 }
 
 @setup t_and_u
@@ -786,7 +804,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    column "r" has unsupported type public.t
+    CREATE TABLE AS of a column of type public.t, which is not in pg_catalog, is not supported
 }
 
 @setup t_and_u

@@ -580,6 +580,28 @@ fn test_run_ignore_rows_nonblock_completes() {
     assert_eq!(stmt.metrics().rows_written, 2);
 }
 
+/// The text of a JSON aggregate can fail after the aggregate collected its
+/// elements. The next step of the statement must give the same error.
+#[test]
+fn json_aggregate_gives_its_error_again_at_the_next_step() -> anyhow::Result<()> {
+    let conn = open_test_connection()?;
+    // This blob has the JSONB header of a hexadecimal integer, but it has no digits.
+    for aggregate in [
+        "json_group_array(x'1458')",
+        "json_group_object('key', x'1458')",
+    ] {
+        let mut stmt = conn.prepare(format!("SELECT {aggregate}"))?;
+        for _ in 0..3 {
+            let error = stmt.step().unwrap_err();
+            assert!(
+                matches!(error, LimboError::MalformedJson),
+                "{aggregate}: {error:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn stmt_status_run_counts_each_run() {
     let conn = open_test_connection().unwrap();

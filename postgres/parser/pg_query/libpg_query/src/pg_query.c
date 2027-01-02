@@ -145,6 +145,7 @@ void pg_query_free_error(PgQueryError *error)
 	if (error->context) {
 		free(error->context);
 	}
+	free(error->hint);
 
 	free(error);
 }

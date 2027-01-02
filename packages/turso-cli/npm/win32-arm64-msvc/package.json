@@ -1,6 +1,6 @@
 {
   "name": "@tursodatabase/cli-win32-arm64-msvc",
-  "version": "0.7.0-pre.13",
+  "version": "0.9.0-pre.13",
   "description": "Turso CLI binary for Windows ARM64",
   "os": [
     "win32"

@@ -1,18 +1,7 @@
-//! How the functions that users define with `CREATE FUNCTION ... LANGUAGE
-//! sql` are stored.
-//!
-//! A function is one row of the `__turso_internal_functions` table of the
-//! main database: its oid, name, schema, number of parameters, owner and the
-//! text of the CREATE FUNCTION statement, as `sqlite_schema` stores the text
-//! of CREATE TABLE. The frontend's catalog writes the rows in the
-//! statement's transaction and then tells the in-memory [`FunctionCatalog`]
-//! of the schema state ([`crate::schema_state`]) what it wrote, as it does
-//! for relations and roles. So a rollback undoes a CREATE FUNCTION, and
-//! other connections see a function once its transaction commits.
-//!
-//! A function takes its oid from the counter of [`crate::oids`], as every
-//! object does, so no function and relation share one.
+//! How the functions that users define with `CREATE FUNCTION ... LANGUAGE sql` are stored: one row
+//! of the stored `pg_proc` table each, which the in-memory [`FunctionCatalog`] mirrors.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -20,75 +9,172 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CmdContext, CreateFunction, DropFunction, Insn, LimboError, Numeric,
-    ProgramBuilder, Value,
+    CatalogApply, CatalogEffect, CmdContext, DropSchema, Insn, LimboError, Numeric, ProgramBuilder,
+    Value,
 };
-use turso_pg_catalog::{CatalogTable as _, PgProc};
-use turso_pg_parser::errcodes::{
-    ERRCODE_DUPLICATE_FUNCTION, ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_FUNCTION,
+use turso_pg_catalog::{column_position, CatalogTable as _, PgNamespace, PgProc, PgTrigger};
+use turso_pg_parser::errcodes::{ERRCODE_DUPLICATE_FUNCTION, ERRCODE_FEATURE_NOT_SUPPORTED};
+use turso_pg_parser::translator::{
+    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
 };
 
-use crate::catalog_writer::{CatalogWriter, RowRegs};
-use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::catalog::{role_id_from_oid, role_oid};
+use crate::catalog_array::parse_text_array_of_texts;
+use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
+use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::sqlstate_error;
+use crate::functions::C_LANGUAGE;
+use crate::namespace::{namespace_of_oid, namespace_oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
-use crate::roles::stored_role_id;
-use crate::schema_init::TableInit;
 use crate::schema_state::{
     change_schema_state, emit_catalog_apply, emit_function_catalog_apply, schema_state,
 };
-use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
+use crate::sql_functions::{check_create, check_drop, Definition, SqlFunction};
+use crate::type_catalog::{plpgsql_language_oid, SQL_LANGUAGE_OID};
+use crate::typing::ProcRow;
 
-const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
-
-/// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
-/// number of parameters: a schema has one function of a name for each
-/// number of parameters.
-/// `proargtypes` (space-separated oids) and `prorettype` are as pg_proc keeps them.
-const CREATE_FUNCTIONS_TABLE_SQL: &str = "CREATE TABLE __turso_internal_functions (\
-    oid INTEGER PRIMARY KEY, \
-    proname TEXT NOT NULL, \
-    pronamespace INTEGER NOT NULL, \
-    pronargs INTEGER NOT NULL, \
-    proowner INTEGER NOT NULL, \
-    sql TEXT NOT NULL, \
-    proargtypes TEXT NOT NULL, \
-    prorettype INTEGER NOT NULL)";
-
-/// The positions of the columns of the functions table. `oid` is at 0.
-const PRONAME_COLUMN: usize = 1;
-const PRONAMESPACE_COLUMN: usize = 2;
-const PRONARGS_COLUMN: usize = 3;
-const PROOWNER_COLUMN: usize = 4;
-const SQL_COLUMN: usize = 5;
-const PROARGTYPES_COLUMN: usize = 6;
-const PRORETTYPE_COLUMN: usize = 7;
-
-pub(crate) const TABLE_INIT: TableInit = TableInit {
-    table: FUNCTIONS_TABLE_NAME,
-    statements: &[CREATE_FUNCTIONS_TABLE_SQL],
-};
+/// The positions of the columns of `pg_proc` that a function writes.
+const PRONAME_COLUMN: usize = column_position(PgProc::COLUMNS, "proname");
+const PRONAMESPACE_COLUMN: usize = column_position(PgProc::COLUMNS, "pronamespace");
+const PROOWNER_COLUMN: usize = column_position(PgProc::COLUMNS, "proowner");
+const PROLANG_COLUMN: usize = column_position(PgProc::COLUMNS, "prolang");
+const PROCOST_COLUMN: usize = column_position(PgProc::COLUMNS, "procost");
+const PROROWS_COLUMN: usize = column_position(PgProc::COLUMNS, "prorows");
+const PROVARIADIC_COLUMN: usize = column_position(PgProc::COLUMNS, "provariadic");
+const PROSUPPORT_COLUMN: usize = column_position(PgProc::COLUMNS, "prosupport");
+const PROKIND_COLUMN: usize = column_position(PgProc::COLUMNS, "prokind");
+const PROSECDEF_COLUMN: usize = column_position(PgProc::COLUMNS, "prosecdef");
+const PROLEAKPROOF_COLUMN: usize = column_position(PgProc::COLUMNS, "proleakproof");
+const PROISSTRICT_COLUMN: usize = column_position(PgProc::COLUMNS, "proisstrict");
+const PRORETSET_COLUMN: usize = column_position(PgProc::COLUMNS, "proretset");
+const PROVOLATILE_COLUMN: usize = column_position(PgProc::COLUMNS, "provolatile");
+const PROPARALLEL_COLUMN: usize = column_position(PgProc::COLUMNS, "proparallel");
+const PRONARGS_COLUMN: usize = column_position(PgProc::COLUMNS, "pronargs");
+const PRONARGDEFAULTS_COLUMN: usize = column_position(PgProc::COLUMNS, "pronargdefaults");
+const PRORETTYPE_COLUMN: usize = column_position(PgProc::COLUMNS, "prorettype");
+const PROARGTYPES_COLUMN: usize = column_position(PgProc::COLUMNS, "proargtypes");
+const PROARGNAMES_COLUMN: usize = column_position(PgProc::COLUMNS, "proargnames");
+const PROSRC_COLUMN: usize = column_position(PgProc::COLUMNS, "prosrc");
 
 /// The query that reads the functions for the frontend's schema state, or
-/// None when the database has no functions table, as in a read-only open
-/// of a database that has none.
+/// None when the database has no stored `pg_proc` table, as in a read-only
+/// open of a database that has none.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
-        .get_btree_table(NamespaceId::ROOT, FUNCTIONS_TABLE_NAME)
+        .get_btree_table(NamespaceId::ROOT, PgProc::NAME)
         .is_some()
         .then(|| {
-            format!(
-                "SELECT oid, proname, pronamespace, pronargs, proowner, sql, proargtypes, \
-                 prorettype FROM {FUNCTIONS_TABLE_NAME}"
-            )
+            "SELECT oid, proname, pronamespace, proowner, prolang, procost, proleakproof, \
+             proisstrict, provolatile, proparallel, pronargs, prorettype, proargtypes, \
+             proargnames, prosrc, provariadic, prokind, proretset, pronargdefaults, \
+             proallargtypes, proargmodes, proargdefaults, probin FROM pg_proc"
+                .to_string()
         })
+}
+
+/// A function of a database: one that a user defined in SQL, or one that an
+/// extension made.
+#[derive(Debug, Clone)]
+pub(crate) enum Function {
+    Sql(Arc<SqlFunction>),
+    Native(Arc<NativeFunction>),
+}
+
+impl Function {
+    pub(crate) fn oid(&self) -> i64 {
+        match self {
+            Self::Sql(function) => function.oid,
+            Self::Native(function) => function.oid,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Sql(function) => &function.name,
+            Self::Native(function) => &function.name,
+        }
+    }
+
+    pub(crate) fn namespace(&self) -> NamespaceId {
+        match self {
+            Self::Sql(function) => function.namespace,
+            Self::Native(function) => function.namespace,
+        }
+    }
+
+    pub(crate) fn owner(&self) -> RoleId {
+        match self {
+            Self::Sql(function) => function.owner,
+            Self::Native(function) => function.owner,
+        }
+    }
+
+    fn argument_count(&self) -> usize {
+        match self {
+            Self::Sql(function) => function.argument_count,
+            Self::Native(function) => function.row.proargtypes.len(),
+        }
+    }
+
+    /// The types of the parameters, as `pg_proc.proargtypes` lists them.
+    pub(crate) fn argument_types(&self) -> &[crate::typing::Oid] {
+        match self {
+            Self::Sql(function) => &function.definition.argument_types,
+            Self::Native(function) => &function.row.proargtypes,
+        }
+    }
+
+    pub(crate) fn as_sql(&self) -> Option<&Arc<SqlFunction>> {
+        match self {
+            Self::Sql(function) => Some(function),
+            Self::Native(_) => None,
+        }
+    }
+}
+
+/// A function that an extension made. `row` is its row of `pg_proc`, and `code` is the row of
+/// the extension that this build runs, which is None when the build does not have it.
+#[derive(Debug)]
+pub(crate) struct NativeFunction {
+    pub(crate) oid: i64,
+    pub(crate) name: String,
+    pub(crate) namespace: NamespaceId,
+    pub(crate) owner: RoleId,
+    pub(crate) row: ProcRow,
+    pub(crate) code: Option<&'static PgProc>,
+}
+
+impl NativeFunction {
+    /// The function that the install of an extension made from `member`, with the oid `oid`.
+    pub(crate) fn of_member(
+        member: &'static PgProc,
+        oid: i64,
+        namespace: NamespaceId,
+        owner: RoleId,
+    ) -> turso_core::Result<Self> {
+        let oid_of = |oid: i64| {
+            crate::typing::Oid::try_from(oid)
+                .map_err(|_| LimboError::InternalError(format!("{oid} is not an oid")))
+        };
+        let mut row = crate::typing::proc_row(member);
+        row.oid = oid_of(oid)?;
+        row.pronamespace = crate::type_catalog::pg_namespace_oid(namespace);
+        Ok(Self {
+            oid,
+            name: member.proname.to_string(),
+            namespace,
+            owner,
+            row,
+            code: Some(member),
+        })
+    }
 }
 
 /// The functions of a database.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FunctionCatalog {
-    by_oid: BTreeMap<i64, Arc<SqlFunction>>,
+    by_oid: BTreeMap<i64, Function>,
     oids_by_name: HashMap<(NamespaceId, String, usize), i64>,
 }
 
@@ -109,126 +195,231 @@ impl FunctionCatalog {
         namespace: NamespaceId,
         name: &str,
         argument_count: usize,
-    ) -> Option<&Arc<SqlFunction>> {
+    ) -> Option<&Function> {
         self.oids_by_name
             .get(&(namespace, name.to_string(), argument_count))
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Arc<SqlFunction>> {
+    pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Function> {
         self.by_oid.get(&i64::from(oid))
     }
 
     /// The functions in the order of their oids.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<SqlFunction>> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Function> {
         self.by_oid.values()
     }
 
-    /// The functions of schema `namespace`.
-    pub(crate) fn in_namespace(
-        &self,
-        namespace: NamespaceId,
-    ) -> impl Iterator<Item = &Arc<SqlFunction>> {
-        self.iter()
-            .filter(move |function| function.namespace == namespace)
+    /// The functions that users defined in SQL, in the order of their oids.
+    pub(crate) fn sql_functions(&self) -> impl Iterator<Item = &Arc<SqlFunction>> {
+        self.iter().filter_map(Function::as_sql)
     }
 
-    fn add(&mut self, function: SqlFunction) -> turso_core::Result<()> {
+    /// The functions of schema `namespace`.
+    pub(crate) fn in_namespace(&self, namespace: NamespaceId) -> impl Iterator<Item = &Function> {
+        self.iter()
+            .filter(move |function| function.namespace() == namespace)
+    }
+
+    pub(crate) fn add(&mut self, function: Function) -> turso_core::Result<()> {
         let key = (
-            function.namespace,
-            function.name.clone(),
-            function.argument_count,
+            function.namespace(),
+            function.name().to_string(),
+            function.argument_count(),
         );
-        if self.by_oid.contains_key(&function.oid) || self.oids_by_name.contains_key(&key) {
+        if self.by_oid.contains_key(&function.oid()) || self.oids_by_name.contains_key(&key) {
             return Err(LimboError::Corrupt(format!(
-                "{FUNCTIONS_TABLE_NAME} has a duplicate function: {function:?}"
+                "{} has a duplicate function: {function:?}",
+                PgProc::NAME
             )));
         }
-        self.oids_by_name.insert(key, function.oid);
-        self.by_oid.insert(function.oid, Arc::new(function));
+        self.oids_by_name.insert(key, function.oid());
+        self.by_oid.insert(function.oid(), function);
         Ok(())
     }
 
-    fn remove(&mut self, oid: i64) -> Option<Arc<SqlFunction>> {
+    fn remove(&mut self, oid: i64) -> Option<Function> {
         let function = self.by_oid.remove(&oid)?;
         self.oids_by_name.remove(&(
-            function.namespace,
-            function.name.clone(),
-            function.argument_count,
+            function.namespace(),
+            function.name().to_string(),
+            function.argument_count(),
         ));
         Some(function)
     }
 }
 
 /// The function of a row read with [`schema_state_query`].
-fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
-    let corrupt = || {
-        LimboError::Corrupt(format!(
-            "{FUNCTIONS_TABLE_NAME} has an invalid row: {row:?}"
-        ))
-    };
-    let [Value::Numeric(Numeric::Integer(oid)), Value::Text(name), Value::Numeric(Numeric::Integer(namespace)), Value::Numeric(Numeric::Integer(argument_count)), Value::Numeric(Numeric::Integer(owner)), Value::Text(sql), Value::Text(argument_types), Value::Numeric(Numeric::Integer(return_type))] =
+fn function_from_row(row: &[Value]) -> turso_core::Result<Function> {
+    let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgProc::NAME));
+    let [oid, name, namespace, owner, language, cost, leakproof, strict, volatility, parallel, argument_count, return_type, argument_types, argument_names, source, variadic, kind, returns_set, default_count, all_argument_types, argument_modes, argument_defaults, library] =
         row
     else {
         return Err(corrupt());
     };
-    let argument_types = argument_types
-        .as_str()
+    let integer = |value: &Value| match value {
+        Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
+        _ => None,
+    };
+    fn text(value: &Value) -> Option<&str> {
+        match value {
+            Value::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+    let oid = integer(oid)
+        .filter(|oid| *oid >= FIRST_NORMAL_OBJECT_ID)
+        .ok_or_else(corrupt)?;
+    let name = text(name).ok_or_else(corrupt)?.to_string();
+    let namespace = namespace_of_oid(
+        u32::try_from(integer(namespace).ok_or_else(corrupt)?).map_err(|_| corrupt())?,
+    );
+    let owner = role_id_from_oid(integer(owner).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+    let argument_types = text(argument_types)
+        .ok_or_else(corrupt)?
         .split_whitespace()
         .map(|oid| oid.parse::<crate::typing::Oid>().map_err(|_| corrupt()))
         .collect::<turso_core::Result<Vec<_>>>()?;
-    if *oid < FIRST_NORMAL_OBJECT_ID {
+    let argument_count =
+        usize::try_from(integer(argument_count).ok_or_else(corrupt)?).map_err(|_| corrupt())?;
+    if argument_types.len() != argument_count {
         return Err(corrupt());
     }
-    SqlFunction::from_stored(
-        *oid,
-        name.as_str().to_string(),
-        NamespaceId::new(u32::try_from(*namespace).map_err(|_| corrupt())?),
-        stored_role_id(*owner).ok_or_else(corrupt)?,
-        usize::try_from(*argument_count).map_err(|_| corrupt())?,
-        argument_types,
-        crate::typing::Oid::try_from(*return_type).map_err(|_| corrupt())?,
-        sql.as_str(),
-    )
+    let return_type = crate::typing::Oid::try_from(integer(return_type).ok_or_else(corrupt)?)
+        .map_err(|_| corrupt())?;
+    let names = match argument_names {
+        Value::Null => None,
+        value => Some(
+            parse_text_array_of_texts(text(value).ok_or_else(corrupt)?)
+                .filter(|names| names.len() == argument_count)
+                .ok_or_else(corrupt)?
+                .into_iter()
+                .map(|name| match name {
+                    Value::Text(name) => Some(name.as_str().to_string()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(corrupt)?,
+        ),
+    };
+    let volatility_letter =
+        single_letter(text(volatility).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+    let leakproof = flag(integer(leakproof).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+    let strict = flag(integer(strict).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+    match integer(language) {
+        Some(language)
+            if language == i64::from(SQL_LANGUAGE_OID)
+                || language == i64::from(plpgsql_language_oid()) =>
+        {
+            let Value::Numeric(Numeric::Float(cost)) = cost else {
+                return Err(corrupt());
+            };
+            let volatility = match volatility_letter {
+                'i' => FunctionVolatility::Immutable,
+                's' => FunctionVolatility::Stable,
+                'v' => FunctionVolatility::Volatile,
+                _ => return Err(corrupt()),
+            };
+            let hints = FunctionPlannerHints {
+                strict,
+                leakproof,
+                parallel: single_letter(text(parallel).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
+                cost: f64::from(*cost),
+            };
+            let parameter_names = match names {
+                Some(names) => names
+                    .into_iter()
+                    .map(|name| (!name.is_empty()).then_some(name))
+                    .collect(),
+                None => vec![None; argument_count],
+            };
+            let definition = Definition::from_stored(
+                &name,
+                crate::typing::Oid::try_from(language).map_err(|_| corrupt())?,
+                parameter_names,
+                argument_types,
+                return_type,
+                volatility,
+                text(source).ok_or_else(corrupt)?.to_string(),
+                hints,
+            )?;
+            Ok(Function::Sql(Arc::new(SqlFunction::new(
+                oid, name, namespace, owner, definition,
+            ))))
+        }
+        Some(language) if language == i64::from(C_LANGUAGE) => {
+            // The members of the extensions of this build have no OUT parameter and no default.
+            if !matches!(
+                (all_argument_types, argument_modes, argument_defaults),
+                (Value::Null, Value::Null, Value::Null)
+            ) {
+                return Err(corrupt());
+            }
+            let symbol = text(source).ok_or_else(corrupt)?;
+            let library = text(library).ok_or_else(corrupt)?;
+            let code = crate::extensions::member(library, symbol, &argument_types);
+            let row = ProcRow {
+                oid: crate::typing::Oid::try_from(oid).map_err(|_| corrupt())?,
+                proname: Cow::Owned(name.clone()),
+                pronamespace: crate::type_catalog::pg_namespace_oid(namespace),
+                provariadic: crate::typing::Oid::try_from(integer(variadic).ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?,
+                prokind: single_letter(text(kind).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
+                proleakproof: leakproof,
+                proisstrict: strict,
+                proretset: flag(integer(returns_set).ok_or_else(corrupt)?).ok_or_else(corrupt)?,
+                provolatile: volatility_letter,
+                pronargdefaults: usize::try_from(integer(default_count).ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?,
+                prorettype: return_type,
+                proargtypes: Cow::Owned(argument_types),
+                proallargtypes: None,
+                proargmodes: None,
+                proargnames: names.map(|names| names.into_iter().map(Cow::Owned).collect()),
+                proargdefaults: None,
+            };
+            Ok(Function::Native(Arc::new(NativeFunction {
+                oid,
+                name,
+                namespace,
+                owner,
+                row,
+                code,
+            })))
+        }
+        _ => Err(corrupt()),
+    }
 }
 
-/// Emits the bytecode that stores the function of `CREATE [OR REPLACE]
-/// FUNCTION`. Fails when the schema of the function does not exist, and
-/// when a function has the name and the statement is without OR REPLACE.
-/// The frontend makes the other checks of the statement before it gives the
-/// statement to the engine.
+fn flag(value: i64) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn single_letter(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+/// Checks `CREATE [OR REPLACE] FUNCTION` and emits the bytecode that stores the function.
 pub(crate) fn emit_create_function(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    create: &CreateFunction<'_>,
+    create: &PgCreateFunctionStmt,
 ) -> turso_core::Result<()> {
-    let namespace = function_namespace(ctx.connection, create.name)?;
-    let name = create.name.name.as_str();
-    let existing = schema_state(ctx.schema)
-        .and_then(|state| state.functions.get(namespace, name, create.argument_count))
-        .cloned();
+    let (namespace, existing, definition) = check_create(ctx, create)?;
+    let name = create.name.as_str();
     let writer = open_functions_writer(program, ctx.schema)?;
-    let definition = created_definition(ctx.connection, create.sql)?;
-    assert_eq!(
-        definition.parameters.len(),
-        create.argument_count,
-        "the statement of function {name} defines another number of parameters"
-    );
     match existing {
-        Some(_) if !create.or_replace => Err(sqlstate_error(
-            ERRCODE_DUPLICATE_FUNCTION,
-            format!("function \"{name}\" already exists with same argument types"),
-            None,
-        )),
         // The function keeps its oid, name, schema and owner.
         Some(function) => {
             let row = emit_seek_function(program, &writer, function.oid);
-            writer.update(
-                program,
-                &row,
-                &[SQL_COLUMN, PROARGTYPES_COLUMN, PRORETTYPE_COLUMN],
-                |program| emit_definition_columns(program, &row, create.sql, &definition),
-            );
+            writer.update(program, &row, &DEFINITION_COLUMNS, |program| {
+                emit_definition_columns(program, &row, &definition)
+            });
             // As ProcedureCreate does, the new definition replaces the dependencies.
             emit_delete_function_dependencies(program, ctx.schema, &[function.oid])?;
             emit_function_dependencies(
@@ -258,16 +449,10 @@ pub(crate) fn emit_create_function(
                 value: name.to_string(),
                 dest: row.column(PRONAME_COLUMN),
             });
-            program.emit_int(
-                i64::from(namespace.as_u32()),
-                row.column(PRONAMESPACE_COLUMN),
-            );
-            program.emit_int(
-                i64::try_from(create.argument_count).expect("a function has few parameters"),
-                row.column(PRONARGS_COLUMN),
-            );
-            program.emit_int(owner.get(), row.column(PROOWNER_COLUMN));
-            emit_definition_columns(program, &row, create.sql, &definition);
+            program.emit_int(namespace_oid(namespace), row.column(PRONAMESPACE_COLUMN));
+            program.emit_int(role_oid(owner), row.column(PROOWNER_COLUMN));
+            emit_constant_columns(program, &row, &definition);
+            emit_definition_columns(program, &row, &definition);
             writer.insert(program, &row);
             emit_function_dependencies(
                 program,
@@ -303,18 +488,29 @@ fn emit_function_dependencies(
     namespace: NamespaceId,
     definition: &Definition,
 ) -> turso_core::Result<()> {
+    depends::emit_dependencies(
+        program,
+        schema,
+        function_dependencies(
+            oid,
+            namespace,
+            &definition.argument_types,
+            definition.return_type,
+        ),
+    )
+}
+
+/// The rows of pg_depend of a function, as ProcedureCreate records them.
+pub(crate) fn function_dependencies(
+    oid: DependOid,
+    namespace: NamespaceId,
+    argument_types: &[crate::typing::Oid],
+    return_type: crate::typing::Oid,
+) -> Vec<Dependency> {
     let address = ObjectAddress::function(oid);
-    let of_namespace = Dependency {
-        dependent: address,
-        referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(namespace)),
-        kind: DependencyKind::Normal,
-    };
+    let of_namespace = Dependency::on_schema(address, namespace);
     let mut types: Vec<i64> = Vec::new();
-    for ty in definition
-        .argument_types
-        .iter()
-        .chain([&definition.return_type])
-    {
+    for ty in argument_types.iter().chain([&return_type]) {
         if !types.contains(&i64::from(*ty)) {
             types.push(i64::from(*ty));
         }
@@ -324,11 +520,7 @@ fn emit_function_dependencies(
         referenced: ObjectAddress::of_type(DependOid::Value(ty)),
         kind: DependencyKind::Normal,
     });
-    depends::emit_dependencies(
-        program,
-        schema,
-        std::iter::once(of_namespace).chain(of_types),
-    )
+    std::iter::once(of_namespace).chain(of_types).collect()
 }
 
 /// Emits the deletion of the rows of pg_depend of the functions `oids`.
@@ -340,91 +532,195 @@ fn emit_delete_function_dependencies(
     depends::emit_delete_dependencies_of(program, schema, i64::from(PgProc::OID), oids)
 }
 
-/// Emits the statement text and the type oids of `definition`.
-fn emit_definition_columns(
-    program: &mut ProgramBuilder,
-    row: &RowRegs,
-    sql: &str,
-    definition: &Definition,
-) {
-    program.emit_insn(Insn::String8 {
-        value: sql.to_string(),
-        dest: row.column(SQL_COLUMN),
-    });
+/// The columns of `pg_proc` that [`emit_definition_columns`] writes.
+const DEFINITION_COLUMNS: [usize; 9] = [
+    PROCOST_COLUMN,
+    PROLEAKPROOF_COLUMN,
+    PROISSTRICT_COLUMN,
+    PROVOLATILE_COLUMN,
+    PROPARALLEL_COLUMN,
+    PRORETTYPE_COLUMN,
+    PROARGTYPES_COLUMN,
+    PROARGNAMES_COLUMN,
+    PROSRC_COLUMN,
+];
+
+/// Emits the columns of `pg_proc` that every function of a user has, other than its definition.
+fn emit_constant_columns(program: &mut ProgramBuilder, row: &RowRegs, definition: &Definition) {
+    let argument_count =
+        i64::try_from(definition.parameter_names.len()).expect("a function has few parameters");
+    for (column, value) in [
+        (
+            PROLANG_COLUMN,
+            Value::from_i64(i64::from(definition.language())),
+        ),
+        (PROROWS_COLUMN, Value::from_f64(0.0)),
+        (PROVARIADIC_COLUMN, Value::from_i64(0)),
+        (PROSUPPORT_COLUMN, Value::from_i64(0)),
+        (PROKIND_COLUMN, Value::build_text("f")),
+        (PROSECDEF_COLUMN, Value::from_i64(0)),
+        (PRORETSET_COLUMN, Value::from_i64(0)),
+        (PRONARGS_COLUMN, Value::from_i64(argument_count)),
+        (PRONARGDEFAULTS_COLUMN, Value::from_i64(0)),
+    ] {
+        emit_stored_value(program, value, row.column(column));
+    }
+}
+
+/// Emits the columns of `pg_proc` that `definition` gives.
+fn emit_definition_columns(program: &mut ProgramBuilder, row: &RowRegs, definition: &Definition) {
+    let letter = |letter: char| Value::build_text(letter.to_string());
+    let flag = |flag: bool| Value::from_i64(i64::from(flag));
     let argument_types: Vec<String> = definition
         .argument_types
         .iter()
         .map(|oid| oid.to_string())
         .collect();
-    program.emit_insn(Insn::String8 {
-        value: argument_types.join(" "),
-        dest: row.column(PROARGTYPES_COLUMN),
-    });
-    program.emit_int(
-        i64::from(definition.return_type),
-        row.column(PRORETTYPE_COLUMN),
-    );
+    let argument_names = definition
+        .parameter_names
+        .iter()
+        .any(Option::is_some)
+        .then(|| {
+            let names: Vec<&str> = definition
+                .parameter_names
+                .iter()
+                .map(|name| name.as_deref().unwrap_or_default())
+                .collect();
+            let mut text = String::new();
+            turso_pg_catalog::push_array(&names, &mut text);
+            text
+        });
+    let volatility = match definition.volatility {
+        FunctionVolatility::Immutable => 'i',
+        FunctionVolatility::Stable => 's',
+        FunctionVolatility::Volatile => 'v',
+    };
+    for (column, value) in [
+        (PROCOST_COLUMN, Value::from_f64(definition.hints.cost)),
+        (PROLEAKPROOF_COLUMN, flag(definition.hints.leakproof)),
+        (PROISSTRICT_COLUMN, flag(definition.hints.strict)),
+        (PROVOLATILE_COLUMN, letter(volatility)),
+        (PROPARALLEL_COLUMN, letter(definition.hints.parallel)),
+        (
+            PRORETTYPE_COLUMN,
+            Value::from_i64(i64::from(definition.return_type)),
+        ),
+        (
+            PROARGTYPES_COLUMN,
+            Value::build_text(argument_types.join(" ")),
+        ),
+        (
+            PROARGNAMES_COLUMN,
+            argument_names.map_or(Value::Null, Value::build_text),
+        ),
+        (PROSRC_COLUMN, Value::build_text(definition.source.clone())),
+    ] {
+        emit_stored_value(program, value, row.column(column));
+    }
 }
 
-/// Emits the bytecode that deletes the functions of `DROP FUNCTION`. Fails
-/// for a function that does not exist, unless `IF EXISTS` skips it. The
-/// frontend looks each function up and writes the types of its parameters
-/// into the statement, so each function of the statement has them.
-#[turso_macros::spec(
-    requires: drop.functions.iter().all(|signature| signature.argument_types.is_some())
-)]
+/// Fails when `existing`, the function of a schema with the name and the number of parameters of
+/// a new function, has other parameter types, or the same ones when `or_replace` is false.
+pub(crate) fn check_signature_is_free(
+    existing: &Function,
+    name: &str,
+    argument_types: &[crate::typing::Oid],
+    or_replace: bool,
+) -> turso_core::Result<()> {
+    // FIXME(pg-catalog): `FunctionCatalog` finds a function by schema, name and number of
+    // parameters. PostgreSQL finds it by schema, name and parameter types, so a lookup in
+    // pg_proc by these would replace this.
+    if existing.argument_types() != argument_types {
+        return Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "function {name} already exists with other argument types; \
+                 two functions of a schema with the same name and number of arguments \
+                 are not supported"
+            ),
+            None,
+        ));
+    }
+    if !or_replace {
+        return Err(duplicate_function(name));
+    }
+    Ok(())
+}
+
+fn duplicate_function(name: &str) -> LimboError {
+    sqlstate_error(
+        ERRCODE_DUPLICATE_FUNCTION,
+        format!("function \"{name}\" already exists with same argument types"),
+        None,
+    )
+}
+
+/// Checks `DROP FUNCTION` and emits the bytecode that deletes its functions.
 pub(crate) fn emit_drop_function(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    drop: &DropFunction<'_>,
-) -> turso_core::Result<()> {
-    let mut oids = Vec::new();
-    for signature in drop.functions {
-        let namespace = function_namespace(ctx.connection, &signature.name)?;
-        let name = signature.name.name.as_str();
-        let argument_count = signature
-            .argument_types
-            .as_ref()
-            .expect("the frontend writes the parameter types of each function that it drops")
-            .len();
-        let function = schema_state(ctx.schema)
-            .and_then(|state| state.functions.get(namespace, name, argument_count));
-        match function {
-            Some(function) => oids.push(function.oid),
-            None if drop.if_exists => {}
-            None => {
-                return Err(sqlstate_error(
-                    ERRCODE_UNDEFINED_FUNCTION,
-                    format!("function {name} does not exist"),
-                    None,
-                ))
-            }
-        }
+    drop: &PgDropFunctionStmt,
+) -> turso_core::Result<CatalogEffect> {
+    let oids = check_drop(ctx, drop)?;
+    if oids.is_empty() {
+        return Ok(CatalogEffect::ChangesNothing);
     }
-    emit_delete_functions(program, ctx.schema, &oids)
+    emit_delete_functions(program, ctx.schema, &oids)?;
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
-/// Emits the bytecode that deletes the functions of schema `namespace`,
-/// which `DROP SCHEMA ... CASCADE` drops.
+/// Emits the bytecode that deletes the functions of `schema`, which `DROP SCHEMA ... CASCADE`
+/// drops. Fails if another object depends on the schema or on one of the functions. With
+/// CASCADE, the frontend already dropped the other objects of the schema that it found, so an
+/// object that is left in the schema is one that another connection created since then.
 pub(crate) fn emit_drop_schema_functions(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    namespace: NamespaceId,
+    schema: &DropSchema<'_>,
 ) -> turso_core::Result<()> {
-    let oids: Vec<i64> = schema_state(ctx.schema)
-        .map(|state| {
-            state
-                .functions
-                .in_namespace(namespace)
-                .map(|function| function.oid)
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(state) = schema_state(ctx.schema) else {
+        return Ok(());
+    };
+    let oids: Vec<i64> = state
+        .functions
+        .in_namespace(schema.id)
+        .map(Function::oid)
+        .collect();
+    let namespace = namespace_oid(schema.id);
+    let schema_address = Address::whole(i64::from(PgNamespace::OID), namespace);
+    let mut dropped = vec![schema_address];
+    // The frontend sets a removal scope only for CASCADE.
+    let cascade = ctx.connection.removal_scope().is_some();
+    if cascade {
+        dropped.extend(
+            oids.iter()
+                .map(|&oid| Address::whole(i64::from(PgProc::OID), oid)),
+        );
+    }
+    let mut dependents = state.depends.dependents(&dropped);
+    if cascade {
+        // The deletion of a function drops the triggers that execute it.
+        dependents
+            .normal
+            .retain(|(object, _)| object.catalog_oid != i64::from(PgTrigger::OID));
+    }
+    depends::refuse_drop_with_dependents(ctx.connection, state, &[schema_address], &dependents)?;
+    // An extension of the schema is an object that depends on the schema.
+    assert!(
+        state
+            .functions
+            .in_namespace(schema.id)
+            .all(|function| function.as_sql().is_some()),
+        "DROP SCHEMA cannot drop the functions of an extension"
+    );
     emit_delete_functions(program, ctx.schema, &oids)
 }
 
-/// Deletes the rows of the functions with `oids`.
-fn emit_delete_functions(
+/// Deletes the rows of the functions with `oids`, and drops the triggers
+/// that execute them, as PostgreSQL does for DROP FUNCTION ... CASCADE and
+/// DROP SCHEMA ... CASCADE. [`check_drop`] refuses DROP FUNCTION without
+/// CASCADE of a function that a trigger executes.
+pub(crate) fn emit_delete_functions(
     program: &mut ProgramBuilder,
     schema: &Schema,
     oids: &[i64],
@@ -432,6 +728,7 @@ fn emit_delete_functions(
     if oids.is_empty() {
         return Ok(());
     }
+    crate::triggers::emit_drop_triggers_of_functions(program, schema, oids)?;
     let writer = open_functions_writer(program, schema)?;
     emit_delete_function_dependencies(program, schema, oids)?;
     for (position, &oid) in oids.iter().enumerate() {
@@ -451,19 +748,12 @@ fn emit_delete_functions(
     Ok(())
 }
 
-/// Opens the functions table of the main database for writing. It has no
-/// index.
+/// Opens the stored `pg_proc` table of the main database for writing.
 fn open_functions_writer(
     program: &mut ProgramBuilder,
     schema: &Schema,
 ) -> turso_core::Result<CatalogWriter> {
-    CatalogWriter::open_table(program, schema, FUNCTIONS_TABLE_NAME, 0)?.ok_or_else(|| {
-        sqlstate_error(
-            ERRCODE_READ_ONLY_SQL_TRANSACTION,
-            "the database has no functions table",
-            None,
-        )
-    })
+    CatalogWriter::open_existing(program, schema, crate::catalog_table::catalog::<PgProc>())
 }
 
 /// Moves the cursor of `writer` to the row of the function with `oid` and
@@ -475,7 +765,7 @@ fn emit_seek_function(program: &mut ProgramBuilder, writer: &CatalogWriter, oid:
     writer.seek_row(
         program,
         oid_reg,
-        format!("{FUNCTIONS_TABLE_NAME} has no function with oid {oid}"),
+        format!("{} has no function with oid {oid}", PgProc::NAME),
     )
 }
 
@@ -496,13 +786,13 @@ impl CatalogApply for FunctionCreated {
                 "CREATE FUNCTION read back {values:?} where the function's oid was written"
             )));
         };
-        let function = SqlFunction::new(
+        let function = Function::Sql(Arc::new(SqlFunction::new(
             *oid,
             self.name.clone(),
             self.namespace,
             self.owner,
             self.definition.clone(),
-        );
+        )));
         change_schema_state(schema, |state| {
             Arc::make_mut(&mut state.functions).add(function)
         })
@@ -521,16 +811,19 @@ impl CatalogApply for FunctionReplaced {
     fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
         change_schema_state(schema, |state| {
             let functions = Arc::make_mut(&mut state.functions);
-            let old = functions.remove(self.oid).ok_or_else(|| {
-                LimboError::InternalError(format!("no function with oid {}", self.oid))
-            })?;
-            functions.add(SqlFunction::new(
+            let Some(Function::Sql(old)) = functions.remove(self.oid) else {
+                return Err(LimboError::InternalError(format!(
+                    "no SQL function with oid {}",
+                    self.oid
+                )));
+            };
+            functions.add(Function::Sql(Arc::new(SqlFunction::new(
                 old.oid,
                 old.name.clone(),
                 old.namespace,
                 old.owner,
                 self.definition.clone(),
-            ))
+            ))))
         })
     }
 }
@@ -547,5 +840,29 @@ impl CatalogApply for FunctionDropped {
             Arc::make_mut(&mut state.functions).remove(self.oid);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_function_of_an_extension_keeps_the_names_of_its_parameters() {
+        let member = &crate::extensions::extension("pgcrypto")
+            .expect("this build has pgcrypto")
+            .members[0];
+        let named: &'static PgProc = Box::leak(Box::new(PgProc {
+            proargnames: Some(&["len"]),
+            ..*member
+        }));
+        let owner = role_id_from_oid(10).expect("the bootstrap superuser is a role");
+        let function = NativeFunction::of_member(named, 16401, namespace_of_oid(2200), owner)
+            .expect("a member makes a function");
+        let names = function.row.proargnames.expect("the row has the names");
+        assert_eq!(
+            names.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            ["len"]
+        );
     }
 }

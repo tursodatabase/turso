@@ -413,3 +413,106 @@ test build-key-scalar-subquery-reads-later-table {
 expect {
     1|1|1
 }
+
+# The first NOT EXISTS is a hash join. It returns the rows of t that have no match, and each of them
+# must continue with the next subquery.
+setup two-outer-tables {
+    CREATE TABLE t(a);
+    CREATE TABLE o(b);
+    CREATE TABLE u(x, y);
+    CREATE TABLE v(z);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    INSERT INTO o VALUES (1), (2);
+    INSERT INTO u VALUES (1, 1), (3, 2);
+    INSERT INTO v VALUES (2), (7);
+}
+
+@setup two-outer-tables
+test not-exists-as-a-hash-join-and-a-later-exists {
+    SELECT o.b, t.a FROM o, t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.x = t.a AND u.y = o.b) AND EXISTS (SELECT 1 FROM v WHERE v.z = o.b) ORDER BY 1, 2;
+}
+expect {
+    2|1
+    2|2
+    2|4
+}
+
+@setup two-outer-tables
+test not-exists-as-a-hash-join-and-a-later-not-exists {
+    SELECT o.b, t.a FROM o, t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.x = t.a AND u.y = o.b) AND NOT EXISTS (SELECT 1 FROM v WHERE v.z = o.b) ORDER BY 1, 2;
+    SELECT o.b, t.a FROM o, t WHERE NOT EXISTS (SELECT 1 FROM u WHERE (u.x, u.y) = (t.a, o.b)) AND NOT EXISTS (SELECT 1 FROM v WHERE v.z = o.b) ORDER BY 1, 2;
+}
+expect {
+    1|2
+    1|3
+    1|4
+    1|2
+    1|3
+    1|4
+}
+
+@setup two-outer-tables
+test not-exists-as-a-hash-join-and-two-later-not-exists {
+    SELECT o.b, t.a FROM o, t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.x = t.a AND u.y = o.b) AND NOT EXISTS (SELECT 1 FROM v WHERE v.z = o.b + 9) AND NOT EXISTS (SELECT 1 FROM v WHERE v.z = t.a) ORDER BY 1, 2;
+}
+expect {
+    1|3
+    1|4
+    2|1
+    2|4
+}
+
+# A RIGHT or FULL JOIN has the code of a subquery in its WHERE clause two times: for the rows with a
+# match, and for the right rows without one. Each copy fills its own hash table, because one of
+# them can run without the other.
+setup right-join-with-a-hash-join-in-its-subquery {
+    CREATE TABLE p(x);
+    CREATE TABLE q(y);
+    CREATE TABLE r(z, k);
+    CREATE TABLE s(m);
+    INSERT INTO q VALUES (1), (2), (3);
+    INSERT INTO r VALUES (1, 5), (1, 5), (2, 5), (3, 6);
+    INSERT INTO s VALUES (5);
+}
+
+@setup right-join-with-a-hash-join-in-its-subquery
+test hash-join-in-the-where-of-a-right-join-without-a-match {
+    SELECT x, y FROM p RIGHT JOIN q ON x = y WHERE EXISTS (SELECT 1 FROM r, s WHERE z = y AND m = k) ORDER BY y;
+    SELECT x, y FROM p FULL JOIN q ON x = y WHERE EXISTS (SELECT 1 FROM r, s WHERE (z, m) = (y, k)) ORDER BY y;
+}
+expect {
+    |1
+    |2
+    |1
+    |2
+}
+
+# Both copies run here. The count is wrong if they fill the same hash table.
+@setup right-join-with-a-hash-join-in-its-subquery
+test hash-join-in-the-where-of-a-right-join-with-one-match {
+    INSERT INTO p VALUES (1);
+    SELECT x, y FROM p RIGHT JOIN q ON x = y WHERE (SELECT count(*) FROM r, s WHERE z = y AND m = k) = 1;
+    SELECT x, y FROM p RIGHT JOIN q ON x = y WHERE (SELECT count(*) FROM r, s WHERE z = y AND m = k) = 2;
+}
+expect {
+    |2
+    1|1
+}
+
+# The RIGHT JOIN runs one time for each row of o. The first time, only the second copy runs.
+@setup right-join-with-a-hash-join-in-its-subquery
+test hash-join-in-the-where-of-a-right-join-that-runs-again {
+    CREATE TABLE o(v);
+    INSERT INTO o VALUES (9), (0), (1);
+    INSERT INTO p VALUES (1), (2);
+    SELECT v, (SELECT 100 * count(*) + 10 * count(x) + sum(y) FROM p RIGHT JOIN q ON x = y + v WHERE (SELECT count(*) FROM r, s WHERE z = y AND m = k) = 1) FROM o;
+    SELECT v, (SELECT 100 * count(*) + 10 * count(x) + sum(y) FROM p RIGHT JOIN q ON x = y + v WHERE (SELECT count(*) FROM r, s WHERE z = y AND m = k) = 2) FROM o;
+}
+expect {
+    9|102
+    0|112
+    1|102
+    9|101
+    0|111
+    1|111
+}

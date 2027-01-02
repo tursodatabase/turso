@@ -69,9 +69,6 @@ expect {
     t|2
 }
 
-# The INSERT of fewer values than the table has columns fails for every
-# source, not only for a set operation.
-@compat-gap "syntax:insert-value-count"
 test fewer-columns-than-the-table {
     CREATE TABLE w (a int, b int, c text DEFAULT 'x');
     INSERT INTO w SELECT 1 UNION ALL SELECT 2;
@@ -80,10 +77,6 @@ test fewer-columns-than-the-table {
 expect {
     1|t|x
     2|t|x
-}
-@sqlstate 42601
-expect @tursopg error {
-    table w has 3 columns but 1 values were supplied
 }
 
 @setup tables

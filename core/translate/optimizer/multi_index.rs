@@ -738,14 +738,15 @@ impl<'p> AccessMethodSearch<'_, 'p> {
     /// a term silently drops it.
     fn multi_index_can_consume_term(&self, term: &WhereTerm) -> bool {
         let table_id = self.rhs_table.internal_id;
-        !self
-            .planning_context
-            .table_references
-            .outer_join_may_null_extend(table_id)
-            || term
-                .origin
-                .join_origin()
-                .is_some_and(|origin| origin.right_table() == table_id)
+        self.rhs_table.is_filtered_by(term)
+            && (!self
+                .planning_context
+                .table_references
+                .outer_join_may_null_extend(table_id)
+                || term
+                    .origin
+                    .join_origin()
+                    .is_some_and(|origin| origin.right_table() == table_id))
     }
 
     /// Analyze top-level AND terms to determine whether they can be executed as an
@@ -1411,7 +1412,7 @@ mod tests {
                 has_rowid: true,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             })]),
         );
@@ -1555,7 +1556,7 @@ mod tests {
                 has_rowid: true,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             })]),
         );
@@ -1660,7 +1661,7 @@ mod tests {
                 has_rowid: true,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             })]),
         );
@@ -1838,7 +1839,7 @@ mod tests {
                 has_rowid: true,
                 index_method: None,
                 on_conflict: None,
-                constraint_name: None,
+                constraint: None,
                 bound: None,
             })]),
         );

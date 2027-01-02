@@ -299,7 +299,8 @@ pg_query_create_function(CreateFunctionStmt *stmt,
 	Oid			variadicArgType;
 	Oid			requiredResultType;
 
-	funcname = strVal(linitial(stmt->funcname));
+	/* The last name is the function. The names before it are the schema. */
+	funcname = strVal(llast(stmt->funcname));
 
 	*is_dml_trigger = false;
 	*is_event_trigger = false;
@@ -518,6 +519,8 @@ PgQueryInternalPlpgsqlFuncAndError pg_query_raw_parse_plpgsql(Node* stmt)
 		error->context   = error_data->context ? strdup(error_data->context) : NULL;
 		error->lineno    = error_data->lineno;
 		error->cursorpos = error_data->cursorpos;
+		error->sqlerrcode = error_data->sqlerrcode;
+		error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
 		result.error = error;
 		FlushErrorState();
@@ -679,6 +682,8 @@ pg_query_plpgsql_catch_error(MemoryContext ctx)
 	error->context   = NULL;
 	error->lineno    = error_data->lineno;
 	error->cursorpos = error_data->cursorpos;
+	error->sqlerrcode = error_data->sqlerrcode;
+	error->hint      = error_data->hint ? strdup(error_data->hint) : NULL;
 
 	FlushErrorState();
 

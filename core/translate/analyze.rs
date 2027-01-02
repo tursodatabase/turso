@@ -9,11 +9,7 @@ use crate::{
     function::{Func, FuncCtx, ScalarFunc},
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
-    translate::{
-        catalog::CatalogContext,
-        emitter::Resolver,
-        schema::{emit_schema_entry, open_sqlite_schema_for_write, SchemaEntryType},
-    },
+    translate::{catalog::CatalogContext, emitter::Resolver, schema::emit_create_sqlite_stat1_row},
     util::normalize_ident,
     vdbe::{
         affinity::Affinity,
@@ -215,28 +211,15 @@ pub(super) fn translate_analyze(
             root: table_root_reg,
             flags: CreateBTreeFlags::new_table(),
         });
-        let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
-        // The root_page==0 is false, but we don't rely on it, and there's no
-        // way to initialize it with a correct value.
-        sqlite_stat1_btreetable = Arc::new(resolver.with_schema(database_id, |schema| {
-            resolver.catalog.dialect.parse_table_sql(schema, sql, 0)
-        })?);
-        sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
-
-        let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
-
-        // Add the table entry to sqlite_schema
-        emit_schema_entry(
+        // The root page of this table is 0. That is not its root page, but the cursor
+        // gets the root page from the register.
+        sqlite_stat1_btreetable = Arc::new(emit_create_sqlite_stat1_row(
             program,
             resolver,
-            sqlite_schema_cursor_id,
-            None,
-            SchemaEntryType::Table,
-            "sqlite_stat1",
-            "sqlite_stat1",
+            database_id,
             table_root_reg,
-            Some(sql.to_string()),
-        )?;
+        )?);
+        sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
 
         let parse_schema_where_clause =
             "tbl_name = 'sqlite_stat1' AND type != 'trigger'".to_string();

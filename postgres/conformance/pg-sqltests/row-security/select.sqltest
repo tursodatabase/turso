@@ -235,7 +235,6 @@ expect {
     alice
 }
 
-@compat-gap "syntax:window-function"
 test window-function {
     CREATE ROLE ra_role_16;
     CREATE TABLE ra_docs_16 (id INT PRIMARY KEY, owner TEXT, title TEXT);
@@ -250,10 +249,6 @@ expect {
     1|3
     2|2
     3|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 test case-on-exists {

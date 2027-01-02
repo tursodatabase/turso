@@ -6,8 +6,9 @@ use crate::typing::Oid;
 use turso_core::dialect::SqlFunctionBody;
 use turso_core::{ast, Result};
 use turso_pg_catalog::PgProc;
+use turso_pg_parser::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
 
-use crate::error::{not_supported, sql_parse_error};
+use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 use crate::type_catalog::PgCatalog;
 
 /// The `sql` language.
@@ -20,9 +21,21 @@ pub(crate) fn sql_body(
     function: ast::FunctionId,
 ) -> Result<Option<SqlFunctionBody>> {
     if let Some(function) = catalog.sql_function(function.0) {
+        // FIXME(pg-plpgsql): PostgreSQL refuses a call of a trigger function when the call runs,
+        // so a call that does not run, as in `SELECT f() WHERE false`, gives no error. tursopg
+        // puts the body of a function in place of each call when it prepares the statement,
+        // and a trigger function has no such body, so it refuses each call. A PL/pgSQL executor
+        // that runs a call of a function would replace this.
+        let Some(body) = function.definition.sql_body() else {
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                "trigger functions can only be called as triggers",
+                None,
+            ));
+        };
         return Ok(Some(SqlFunctionBody {
             name: function.name.clone(),
-            body: function.definition.body().clone(),
+            body: body.clone(),
         }));
     }
     let Some(row) = PgProc::by_oid(function.0) else {

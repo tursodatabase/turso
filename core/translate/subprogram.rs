@@ -51,6 +51,7 @@ pub(super) fn emit_subprogram_call(
     if callee.may_abort {
         program.mark_may_abort();
     }
+    program.mark_extra_write();
     // A subprogram emits no Transaction instruction, so the caller starts the
     // transactions of the subprogram before Insn::Program enters it: a write
     // transaction on each database that the subprogram writes, and a read

@@ -39,14 +39,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: emit Goto -> outer_next right after the body.
             // For semi-join: after body runs (one match found), skip inner's Next.
             // For anti-join: after body runs (inner exhausted), move to next outer row.
-            let is_hash_anti = matches!(table.op, Operation::HashJoin(ref hj) if
-                hj.join_type == HashJoinType::LeftAnti);
-            let uses_nested_semi_or_anti = !is_hash_anti
-                && table
-                    .join_info
-                    .as_ref()
-                    .is_some_and(|ji| ji.is_semi_or_anti());
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -197,7 +190,7 @@ impl CloseLoop {
             // SEMI/ANTI-JOIN: after loop_end (inner loop exhausted).
             // Semi-join: no match found -> skip outer row (Goto -> next_outer).
             // Anti-join: no match found -> run body (Goto -> label_body, jumps backward).
-            if uses_nested_semi_or_anti {
+            if table.is_nested_semi_or_anti_join() {
                 let sa_meta = t_ctx.meta_semi_anti_joins[table_index]
                     .as_ref()
                     .expect("semi/anti-join must have SemiAntiJoinMetadata");
@@ -268,7 +261,7 @@ impl CloseLoop {
                 let table = &tables.joined_tables()[table_index];
                 if let Operation::HashJoin(hash_join_op) = &table.op {
                     let build_table = &tables.joined_tables()[hash_join_op.build_table_idx];
-                    let hash_table_reg: usize = build_table.internal_id.into();
+                    let hash_table_reg = program.hash_join_table_id(build_table.internal_id);
                     if !program.should_keep_hash_table_open(hash_table_reg) {
                         program.emit_insn(Insn::HashClose {
                             hash_table_id: hash_table_reg,
@@ -508,23 +501,13 @@ fn emit_unmatched_right_rows(
     // SQLite checks its copied WHERE clause before it looks for the row in the
     // matched-row set. The shared body checks these conditions again.
     program.with_cursor_overrides(&cursor_overrides, |program| {
-        for condition in &unmatched_rows_conditions {
-            let condition_is_true = program.allocate_label();
-            translate_condition_expr(
-                program,
-                tables,
-                condition,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true: condition_is_true,
-                    jump_target_when_false: next_row,
-                    jump_target_when_null: next_row,
-                },
-                &t_ctx.resolver,
-            )?;
-            program.preassign_label_to_next_insn(condition_is_true);
-        }
-        Ok(())
+        translate_jump_if_not_all_true(
+            program,
+            tables,
+            &unmatched_rows_conditions,
+            next_row,
+            &t_ctx.resolver,
+        )
     })?;
 
     emit_right_join_key(program, right_join, table_cursor_id, index_cursor_id);
@@ -1057,14 +1040,16 @@ fn emit_unmatched_rows_subquery(
     cursor_overrides: &[(CursorKey, CursorID)],
 ) -> Result<()> {
     let subquery_plan = subquery.consume_plan(EvalAt::Loop(table_index));
-    program.with_cursor_overrides(cursor_overrides, |program| {
-        emit_non_from_clause_subquery(
-            program,
-            resolver,
-            *subquery_plan,
-            &subquery.query_type,
-            subquery.correlated,
-        )
+    program.with_own_hash_tables(|program| {
+        program.with_cursor_overrides(cursor_overrides, |program| {
+            emit_non_from_clause_subquery(
+                program,
+                resolver,
+                *subquery_plan,
+                &subquery.query_type,
+                subquery.correlated,
+            )
+        })
     })?;
     Ok(())
 }
@@ -1126,25 +1111,19 @@ pub(super) fn emit_autoindex(
     program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
     let label_ephemeral_build_loop_next = program.allocate_label();
     if let Some(filter) = &index.prefilter {
-        let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.
         program.set_table_cursor_override(table_ref_id, table_cursor_id);
-        let result = translate_condition_expr(
+        let result = translate_jump_if_not_true(
             program,
-            table_references,
+            Some(table_references),
             filter,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: filter_passed,
-                jump_target_when_false: label_ephemeral_build_loop_next,
-                jump_target_when_null: label_ephemeral_build_loop_next,
-            },
+            ConditionKind::Clause,
+            label_ephemeral_build_loop_next,
             resolver,
         );
         program.clear_table_cursor_override(table_ref_id);
         result?;
-        program.preassign_label_to_next_insn(filter_passed);
     }
     // Emit all columns from source table that are needed in the ephemeral index.
     // Also reserve a register for the rowid if the source table has rowids.

@@ -23,11 +23,30 @@
 //!   bytes of a string (UTF8), the stored form of the `numeric` of a number
 //!   (see `numeric.rs`), or a container.
 //!
-//! PostgreSQL adds padding before a number and before a container, so that
-//! each starts at a multiple of 4 bytes, and a number has a varlena header.
-//! Here they have no padding and no header: no code reads the bytes as a C
-//! struct. So the limit of 268435455 bytes for the children of one
-//! container is reached a little later here.
+//! # Why this is not exactly PostgreSQL's `jsonb`
+//!
+//! PostgreSQL has two more things, and all the other bytes are the same:
+//! - a varlena header of 4 bytes before the `numeric` of a number,
+//! - alignment padding: zero bytes before a number and before a container, so
+//!   that each starts at a multiple of 4 bytes. The length in the `JEntry`
+//!   includes them.
+//!
+//! PostgreSQL needs them because C code reads the bytes in place as a
+//! `NumericData` and a `JsonbContainer`. The code here reads bytes at any
+//! offset, and the `JEntry` has the length of the number.
+//!
+//! The bytes of a `jsonb`, without its varlena header:
+//!
+//! | Value | Here | PostgreSQL |
+//! |-------|------|------------|
+//! | `{"a": 1, "b": [1, 2, 3]}` | 54 | 72 |
+//! | an array of 100 integers from 1 to 99 | 804 | 1204 |
+//! | an array of 768 numbers with 8 decimals | 7684 | 12290 |
+//! | an object with only texts | the same | the same |
+//!
+//! The cost: the limit of 268435455 bytes for the children of one container
+//! is reached a little later here, so a very large value that PostgreSQL
+//! refuses can be accepted.
 //!
 //! The module `jsonb_util` (the port of `jsonb_util.c`) reads and writes
 //! the form.
@@ -55,9 +74,7 @@ use crate::functions::error::{
     ereport, Report, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
-use crate::functions::json::jsonapi::{
-    check_stack_depth, JsonLexContext, JsonSemAction, JsonTokenType,
-};
+use crate::functions::json::jsonapi::{JsonLexContext, JsonSemAction, JsonTokenType};
 use crate::functions::json::{
     check_key_and_value_arrays, check_pairs_array, escape_json_with_len, extract_variadic_args,
     json_encode_date_time, VariadicArg,
@@ -69,12 +86,13 @@ use crate::functions::lsyscache::lookup_rowtype_tupdesc;
 use crate::functions::numeric::numeric_in_internal;
 use crate::functions::pqformat::{pq_getmsgbyte, pq_getmsgtext};
 use crate::functions::rowtypes::HeapTupleHeader;
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::varlena::enlarge_string_info;
 use crate::functions::{ports, Port};
 use jsonb_util::{
     convert_open_array, convert_open_object, jsonb_iterator_init, jsonb_iterator_next, jsonb_str,
-    jsonb_value_to_jsonb, numeric_text, push_jsonb_value, with_numeric_datum, JbvType,
-    JsonbContainer, JsonbIteratorToken, JsonbParseState, JsonbValue, JENTRY_OFFLENMASK,
+    jsonb_value_to_jsonb, numeric_datum, numeric_text, push_jsonb_value, JbvType, JsonbContainer,
+    JsonbIteratorToken, JsonbParseState, JsonbValue, JENTRY_OFFLENMASK,
 };
 
 pub(super) const PORTS: &[Port] = ports![
@@ -674,7 +692,7 @@ fn datum_to_jsonb_internal<'a>(
     outfuncoid: Oid,
     key_scalar: bool,
 ) -> Result<()> {
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let output = |function: Oid| -> Result<Value> {
         call.oid_function_call(function, INVALID_OID, &[val.to_value()])
@@ -867,7 +885,8 @@ fn composite_to_jsonb<'a>(
 fn jsonb_object(call: &Call<'_>) -> Result<Value> {
     let in_array = getarg_arraytype(call, 0);
     check_pairs_array(in_array)?;
-    let pairs = (0..in_array.nitems() / 2).map(|i| (in_array.get(i * 2), in_array.get(i * 2 + 1)));
+    let mut elements = in_array.iter();
+    let pairs = std::iter::from_fn(|| Some((elements.next()?, elements.next()?)));
     jsonb_object_of_pairs(pairs)
 }
 
@@ -1272,9 +1291,9 @@ fn scalar_to_cast<'a>(call: &Call<'a>, sqltype: &str) -> Result<Option<JsonbValu
 fn cast_of_numeric(call: &Call<'_>, sqltype: &str, function: Oid) -> Result<Value> {
     match scalar_to_cast(call, sqltype)? {
         None => Ok(Value::Null),
-        Some(JsonbValue::Numeric(ref bytes)) => with_numeric_datum(bytes, |datum| {
-            call.oid_function_call(function, INVALID_OID, std::slice::from_ref(datum))
-        }),
+        Some(JsonbValue::Numeric(ref bytes)) => {
+            call.oid_function_call(function, INVALID_OID, &[numeric_datum(bytes)])
+        }
         Some(ref v) => Err(cannot_cast_jsonb_value(v.type_(), sqltype)),
     }
 }
@@ -1334,6 +1353,7 @@ fn jsonb_float8(call: &Call<'_>) -> Result<Value> {
 mod tests {
     use super::test_values::CASES;
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::json::tests::{
         aggregate, call_typed, error_typed, jsonb, num, t, BOOL, BPCHAR, BYTEA, CHAR, FLOAT4,
@@ -1342,7 +1362,7 @@ mod tests {
     };
     use crate::functions::rowtypes::heap_form_tuple;
     use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
-    use crate::functions::tests::{error_of, i, run};
+    use crate::functions::tests::{error_of, i, run, Raised};
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -1436,6 +1456,46 @@ mod tests {
         );
     }
 
+    /// The bytes that the module documentation specifies.
+    #[test]
+    fn a_stored_value_has_the_documented_bytes() {
+        let stored = |text: &str| datum::get_bytea(&run("jsonb_in", &[t(text)])).to_vec();
+        let number = |digit: u8| [0x00, 0x80, digit, 0x00];
+        let array = [
+            // JB_FARRAY and 3 elements.
+            &[3, 0, 0, 0x40][..],
+            // The first JEntry of a container has an offset, and the others have a length.
+            &[4, 0, 0, 0x90],
+            &[4, 0, 0, 0x10],
+            &[4, 0, 0, 0x10],
+            &number(1),
+            &number(2),
+            &number(3),
+        ]
+        .concat();
+        let object = [
+            // JB_FOBJECT and 2 pairs.
+            &[2, 0, 0, 0x20][..],
+            // The keys.
+            &[1, 0, 0, 0x80],
+            &[1, 0, 0, 0],
+            // The number, and the array of 28 bytes.
+            &[4, 0, 0, 0x10],
+            &[28, 0, 0, 0x50],
+            b"ab",
+            &number(1),
+            &array,
+        ]
+        .concat();
+        assert_eq!(stored(r#"{"a": 1, "b": [1, 2, 3]}"#), object);
+        assert_eq!(object.len(), 54);
+        // The sizes in the module documentation.
+        assert_eq!(
+            stored(&format!("[{}]", vec!["7"; 100].join(","))).len(),
+            804
+        );
+    }
+
     /// `select length((repeat('[', 300) || repeat(']', 300))::jsonb::text)`
     /// is 600, and
     /// `select length((repeat('{"a":', 300) || '1' || repeat('}', 300))::jsonb::text)`
@@ -1451,15 +1511,12 @@ mod tests {
         assert_eq!(run_deep(arrays(300)).unwrap(), 600);
         let objects = format!("{}1{}", "{\"a\":".repeat(300), "}".repeat(300));
         assert_eq!(run_deep(objects).unwrap(), 2101);
-        match run_deep(arrays(1_000_000)).unwrap_err() {
-            LimboError::Dialect(error) => {
-                assert_eq!(
-                    (error.code, error.message.as_str()),
-                    ("54001", "stack depth limit exceeded")
-                );
-            }
-            other => panic!("{other:?}"),
-        }
+        let error = run_deep(arrays(1_000_000)).unwrap_err();
+        let error = PgError::expect(&error);
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            ("54001", "stack depth limit exceeded")
+        );
     }
 
     /// `select to_jsonb(1::int4), to_jsonb(-5::int2), ..`.
@@ -1502,7 +1559,11 @@ mod tests {
         }
         let error = error_typed("to_jsonb", &[(JSON, t("{\"a\":"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.detail.as_deref()),
+            (
+                error.code.as_str(),
+                error.message.as_str(),
+                error.detail.as_deref()
+            ),
             (
                 "22P02",
                 "invalid input syntax for type json",
@@ -1537,7 +1598,7 @@ mod tests {
         assert_eq!(error_typed("to_jsonb", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_jsonb", &[(INVALID_OID, i(0))]);
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "could not determine input data type")
         );
     }
@@ -1601,7 +1662,7 @@ mod tests {
     fn jsonb_build_object_refuses_a_bad_key() {
         let error = error_typed("jsonb_build_object", &[(UNKNOWN, t("a"))]);
         assert_eq!(
-            (error.code, error.message.as_str(), error.hint.as_deref()),
+            (error.code.as_str(), error.message.as_str(), error.hint.as_deref()),
             (
                 "22023",
                 "argument list must have even number of elements",
@@ -1620,7 +1681,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            (error.code, error.message.as_str()),
+            (error.code.as_str(), error.message.as_str()),
             ("22023", "argument 3: key must not be null")
         );
         for (oid, key) in [
@@ -1630,7 +1691,7 @@ mod tests {
         ] {
             let error = error_typed("jsonb_build_object", &[(oid, key), (INT4, i(1))]);
             assert_eq!(
-                (error.code, error.message.as_str()),
+                (error.code.as_str(), error.message.as_str()),
                 (
                     "22023",
                     "key value must be scalar, not array, composite, or json"
@@ -1661,11 +1722,10 @@ mod tests {
         final_function: &str,
         types: &[Oid],
         rows: &[&[Value]],
-    ) -> (&'static str, String) {
-        match aggregate(transition, final_function, types, rows).unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    ) -> Raised {
+        aggregate(transition, final_function, types, rows)
+            .unwrap_err()
+            .into()
     }
 
     /// `select jsonb_agg(x) from (values (1),(null),(3)) v(x)` and the

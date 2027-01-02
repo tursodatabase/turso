@@ -265,19 +265,19 @@ where
     }
 }
 
-/// The comments of the instructions in the rows of `EXPLAIN`.
-trait ProgramComments {
-    fn program_comments(&self) -> Vec<String>;
+/// The texts in one column of the rows of `EXPLAIN`.
+trait ProgramColumn {
+    fn program_column(&self, name: &str) -> Vec<String>;
 }
 
-impl ProgramComments for Vec<Vec<rusqlite::types::Value>> {
-    fn program_comments(&self) -> Vec<String> {
-        let comment = turso_core::vdbe::explain::EXPLAIN_COLUMNS
+impl ProgramColumn for Vec<Vec<rusqlite::types::Value>> {
+    fn program_column(&self, name: &str) -> Vec<String> {
+        let column = turso_core::vdbe::explain::EXPLAIN_COLUMNS
             .iter()
-            .position(|&name| name == "comment")
-            .expect("EXPLAIN has a comment column");
+            .position(|&column| column == name)
+            .expect("EXPLAIN has this column");
         self.iter()
-            .filter_map(|row| match row.get(comment) {
+            .filter_map(|row| match row.get(column) {
                 Some(rusqlite::types::Value::Text(text)) if !text.is_empty() => Some(text.clone()),
                 _ => None,
             })
@@ -287,20 +287,34 @@ impl ProgramComments for Vec<Vec<rusqlite::types::Value>> {
 
 pub(crate) trait AssertProgram {
     fn has_comment_containing(self, text: &str) -> Self;
+    fn has_calls_of_function(self, function: &str, count: usize) -> Self;
 }
 
 impl<S, D, R> AssertProgram for Spec<'_, S, D, R>
 where
-    S: ProgramComments,
+    S: ProgramColumn,
     R: FailingStrategy,
 {
     fn has_comment_containing(mut self, text: &str) -> Self {
-        let comments = self.subject().program_comments();
+        let comments = self.subject().program_column("comment");
         if !comments.iter().any(|c| c.contains(text)) {
             let expression = self.expression().to_string();
             let program = comments.join("\n            ");
             self.do_fail_with_message(format!(
                 "expected {expression} to have an instruction comment that contains {text:?}\n  comments: {program}"
+            ));
+        }
+        self
+    }
+
+    fn has_calls_of_function(mut self, function: &str, count: usize) -> Self {
+        let mut calls = self.subject().program_column("p4");
+        calls.retain(|p4| p4 == function);
+        if calls.len() != count {
+            let expression = self.expression().to_string();
+            self.do_fail_with_message(format!(
+                "expected {expression} to have {count} calls of {function}(), but it has {}",
+                calls.len()
             ));
         }
         self

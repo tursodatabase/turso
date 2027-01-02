@@ -937,8 +937,6 @@ expect {
     7
 }
 
-# The body of obj_description reads pg_class and pg_description of pg_catalog. The body of
-# col_description also has the constant 'pg_class'::regclass.
 @compat-gap "syntax:catalog-dml"
 test pg-catalog-listed-last-delete-with-an-index-that-has-the-name-of-a-catalog {
     CREATE SCHEMA sp_index;
@@ -956,6 +954,161 @@ expect @tursopg error {
     pg_catalog table "pg_am"
 }
 
+test pg-catalog-listed-last-comment-on-an-index-that-has-the-name-of-a-catalog {
+    CREATE SCHEMA sp_index;
+    CREATE TABLE sp_index.t (a int);
+    CREATE INDEX pg_am ON sp_index.t (a);
+    SET search_path = sp_index, pg_catalog;
+    COMMENT ON INDEX pg_am IS 'mine';
+    SELECT obj_description('sp_index.pg_am'::regclass, 'pg_class');
+}
+expect {
+    mine
+}
+
+# The first schema of the path that has the name decides, also when the name there is the index
+# of a constraint.
+test comment-on-an-index-that-the-index-of-a-constraint-hides {
+    CREATE SCHEMA sp_first;
+    CREATE SCHEMA sp_second;
+    CREATE TABLE sp_first.u (a int, CONSTRAINT sp_same UNIQUE (a));
+    CREATE TABLE sp_second.t (a int);
+    CREATE INDEX sp_same ON sp_second.t (a);
+    SET search_path = sp_first, sp_second;
+    COMMENT ON INDEX sp_same IS 'mine';
+    SELECT obj_description('sp_first.sp_same'::regclass, 'pg_class'), obj_description('sp_second.sp_same'::regclass, 'pg_class');
+}
+expect {
+    mine|
+}
+
+test pg-catalog-listed-last-comment-on-an-index-that-the-index-of-a-constraint-hides {
+    CREATE SCHEMA sp_first;
+    CREATE SCHEMA sp_second;
+    CREATE TABLE sp_first.u (a int, CONSTRAINT pg_am UNIQUE (a));
+    CREATE TABLE sp_second.t (a int);
+    CREATE INDEX pg_am ON sp_second.t (a);
+    SET search_path = sp_first, sp_second, pg_catalog;
+    COMMENT ON INDEX pg_am IS 'mine';
+    SELECT obj_description('sp_first.pg_am'::regclass, 'pg_class'), obj_description('sp_second.pg_am'::regclass, 'pg_class');
+}
+expect {
+    mine|
+}
+
+test pg-catalog-listed-last-comment-on-the-index-of-a-constraint-with-the-name-of-a-catalog {
+    CREATE SCHEMA sp_first;
+    CREATE TABLE sp_first.u (a int, CONSTRAINT pg_am UNIQUE (a));
+    SET search_path = sp_first, pg_catalog;
+    COMMENT ON INDEX pg_am IS 'mine';
+    SELECT obj_description('sp_first.pg_am'::regclass, 'pg_class');
+}
+expect {
+    mine
+}
+
+# The index of a constraint in a later schema does not hide the relation.
+test comment-on-an-index-before-the-index-of-a-constraint {
+    CREATE SCHEMA sp_first;
+    CREATE SCHEMA sp_second;
+    CREATE TABLE sp_first.t (a int);
+    CREATE INDEX sp_same ON sp_first.t (a);
+    CREATE TABLE sp_second.u (a int, CONSTRAINT sp_same UNIQUE (a));
+    SET search_path = sp_first, sp_second;
+    COMMENT ON INDEX sp_same IS 'mine';
+    SELECT obj_description('sp_first.sp_same'::regclass, 'pg_class');
+}
+expect {
+    mine
+}
+
+# PostgreSQL finds the index of the constraint. tursopg skips it and finds the table of the later
+# schema, which belongs to another role. Both refuse the statement: PostgreSQL with "must be owner
+# of index sp_same", tursopg with "must be owner of table sp_same".
+test alter-table-on-a-table-of-another-role-that-the-index-of-a-constraint-hides {
+    CREATE ROLE sp_table_owner;
+    CREATE ROLE sp_table_other;
+    CREATE SCHEMA sp_first;
+    CREATE SCHEMA sp_second;
+    CREATE TABLE sp_first.u (a int, CONSTRAINT sp_same UNIQUE (a));
+    CREATE TABLE sp_second.sp_same (a int);
+    ALTER TABLE sp_second.sp_same OWNER TO sp_table_owner;
+    GRANT USAGE, CREATE ON SCHEMA sp_first, sp_second TO sp_table_other;
+    SET search_path = sp_first, sp_second;
+    SET ROLE sp_table_other;
+    ALTER TABLE sp_same ADD COLUMN b int;
+}
+@sqlstate 42501
+expect error {
+    must be owner of
+}
+
+test create-index-on-a-table-of-another-role-that-the-index-of-a-constraint-hides {
+    CREATE ROLE sp_index_owner;
+    CREATE ROLE sp_index_other;
+    CREATE SCHEMA sp_first;
+    CREATE SCHEMA sp_second;
+    CREATE TABLE sp_first.u (a int, CONSTRAINT sp_same UNIQUE (a));
+    CREATE TABLE sp_second.sp_same (a int);
+    ALTER TABLE sp_second.sp_same OWNER TO sp_index_owner;
+    GRANT USAGE, CREATE ON SCHEMA sp_first, sp_second TO sp_index_other;
+    SET search_path = sp_first, sp_second;
+    SET ROLE sp_index_other;
+    CREATE INDEX sp_new ON sp_same (a);
+}
+@sqlstate 42501
+expect error {
+    must be owner of
+}
+
+test create-policy-on-a-table-of-another-role-that-the-index-of-a-constraint-hides {
+    CREATE ROLE sp_policy_owner;
+    CREATE ROLE sp_policy_other;
+    CREATE SCHEMA sp_first;
+    CREATE SCHEMA sp_second;
+    CREATE TABLE sp_first.u (a int, CONSTRAINT sp_same UNIQUE (a));
+    CREATE TABLE sp_second.sp_same (a int);
+    ALTER TABLE sp_second.sp_same OWNER TO sp_policy_owner;
+    GRANT USAGE, CREATE ON SCHEMA sp_first, sp_second TO sp_policy_other;
+    SET search_path = sp_first, sp_second;
+    SET ROLE sp_policy_other;
+    CREATE POLICY p ON sp_same USING (true);
+}
+@sqlstate 42501
+expect error {
+    must be owner of
+}
+
+# tursopg does not find pg_aggregate as the table of a statement that changes a table.
+@compat-gap "syntax:catalog"
+test alter-table-of-a-catalog-that-is-not-in-the-list-of-names {
+    ALTER TABLE pg_aggregate ADD COLUMN x int;
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_aggregate" is a system catalog
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "pg_aggregate" does not exist
+}
+
+# pg_am is the name of a relation of pg_catalog, so IF NOT EXISTS must not hide the error.
+@compat-gap "syntax:catalog"
+test create-index-if-not-exists-on-a-catalog-that-is-not-in-the-list-of-names {
+    CREATE INDEX IF NOT EXISTS pg_am ON pg_aggregate (aggfnoid);
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_aggregate" is a system catalog
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "pg_aggregate" does not exist
+}
+
+# The body of obj_description reads pg_class and pg_description of pg_catalog. The body of
+# col_description also has the constant 'pg_class'::regclass.
 test pg-catalog-listed-last-does-not-change-the-tables-of-a-built-in-body {
     CREATE SCHEMA sp_body;
     CREATE TABLE sp_body.pg_class (id int);

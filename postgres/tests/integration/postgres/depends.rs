@@ -388,3 +388,24 @@ fn a_refused_drop_of_a_column_names_an_object_that_uses_it_after_a_constant(db: 
         "policy q on table p depends on column b of table p"
     );
 }
+
+#[turso_macros::test(mvcc)]
+fn a_database_with_a_row_of_an_extension_member_opens(db: TempDatabase) {
+    db.connect_limbo()
+        .prepare_engine_schema_statement(
+            "INSERT INTO pg_depend VALUES (1255, 16999, 0, 3079, 13643, 0, 'e')",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    assert_eq!(
+        rows(
+            &pg,
+            "SELECT deptype::text FROM pg_depend WHERE objid = 16999"
+        ),
+        [[Value::build_text("e")]]
+    );
+}

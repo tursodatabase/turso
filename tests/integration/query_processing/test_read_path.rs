@@ -1,10 +1,10 @@
-use crate::assertions::{AssertColumn, Cell};
+use crate::assertions::{AssertColumn, AssertProgram, AssertQueryPlan, Cell};
 use crate::common::{limbo_exec_rows, sqlite_exec_rows, ExecRows, TempDatabase};
 use asserting::prelude::*;
 use rusqlite::Connection as SqliteConnection;
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::vdbe::insn::{HaltAction, Insn};
+use turso_core::vdbe::insn::{HaltOutcome, Insn};
 use turso_core::{ConnectOpts, LimboError, SessionRole, StepResult, Value};
 use turso_core::{Database, DatabaseOpts, MemoryIO, OpenFlags, IO};
 use turso_sqlite::SqliteDialect;
@@ -1637,8 +1637,7 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
         matches!(
             &instructions[missing_row_target],
             Insn::Halt {
-                on_error: HaltAction::ABORT,
-                ..
+                outcome: HaltOutcome::Fail(_),
             }
         ),
         "a missing saved row must stop execution instead of returning NULL"
@@ -1650,4 +1649,63 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
         )),
         "nth_value must not keep another copy of saved values in an accumulator"
     );
+}
+
+/// If two terms of a clause compare the same expression, the program computes it one time.
+#[turso_macros::test]
+fn terms_of_a_clause_compute_a_shared_operand_one_time(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE a(x, y)",
+        "CREATE TABLE b(x, y)",
+        "CREATE TABLE c(x, y, z)",
+        "CREATE INDEX c_x ON c(x)",
+        "CREATE INDEX c_y ON c(y)",
+        "INSERT INTO a SELECT value, value FROM generate_series(1, 1000)",
+        "INSERT INTO b SELECT value, value FROM generate_series(1, 1000)",
+        "ANALYZE",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (query, step, calls) in [
+        (
+            "SELECT * FROM a WHERE length(y) > 1 AND length(y) < 3",
+            "SCAN a",
+            1,
+        ),
+        // The filter of b runs while the hash table is filled, and the filter of a after it.
+        (
+            "SELECT a.y, b.y FROM a JOIN b ON a.x = b.x \
+             WHERE length(a.y) > 1 AND length(a.y) < 3 AND length(b.y) > 1 AND length(b.y) < 3",
+            "HASH JOIN b",
+            2,
+        ),
+        // The search of each index has its own remaining terms.
+        (
+            "SELECT * FROM c WHERE (x = 1 AND length(z) > 1 AND length(z) < 3) \
+             OR (y = 2 AND length(z) > 4 AND length(z) < 9)",
+            "MULTI-INDEX OR c",
+            2,
+        ),
+        (
+            "SELECT x FROM a GROUP BY x HAVING length(max(y)) > 1 AND length(max(y)) < 3",
+            "SCAN a",
+            1,
+        ),
+        (
+            "SELECT max(y) FROM a HAVING length(max(y)) > 1 AND length(max(y)) < 3",
+            "SCAN a",
+            1,
+        ),
+    ] {
+        assert_that!(limbo_exec_rows(
+            &conn,
+            &format!("EXPLAIN QUERY PLAN {query}")
+        ))
+        .named(query)
+        .has_step_containing(step);
+        assert_that!(limbo_exec_rows(&conn, &format!("EXPLAIN {query}")))
+            .named(query)
+            .has_calls_of_function("length", calls);
+    }
 }

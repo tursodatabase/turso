@@ -45,8 +45,8 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   27  Copy            6  15   0           0  r[15]=r[6]
   28  Copy            2  16   0           0  r[16]=r[2]
   29  MakeRecord     15   2  17           0  r[17]=mkrec(r[15..16]); for tc
-  30  IdxInsert       0  17  15           2  key=r[17]
-  31  MakeRecord     13   2  18           0  r[18]=mkrec(r[13..14]); for sqlite_autoindex_t_1
+  30  MakeRecord     13   2  18           0  r[18]=mkrec(r[13..14]); for sqlite_autoindex_t_1
+  31  IdxInsert       0  17  15           2  key=r[17]
   32  IdxInsert       1  18  13           2  key=r[18]
   33  Insert          2   8   2  t        8  intkey=r[2] data=r[8]
   34  Goto            0  73   0           0
@@ -76,17 +76,17 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   58  IdxRowId        1  41   0           0  r[41]=cursor 1.rowid
   59  Eq              1  41  61  Binary   0  if r[1]==r[41] goto 61
   60  Halt         2067   0   0  t.e      0  ABORT
-  61  Copy           22  42   0           0  r[42]=r[22]
-  62  Copy            1  43   0           0  r[43]=r[1]
-  63  IdxDelete       0  42   2           1
-  64  IdxInsert       0  37  35           2  key=r[37]
-  65  Copy           23  44   0           0  r[44]=r[23]
-  66  Copy            1  45   0           0  r[45]=r[1]
-  67  IdxDelete       1  44   2           1
-  68  IdxInsert       1  40  38           2  key=r[40]
-  69  Null            0  27   0           0  r[27]=NULL
-  70  MakeRecord     27   3  46           0  r[46]=mkrec(r[27..29])
-  71  Insert          2  46   1  t        0  intkey=r[1] data=r[46]
+  61  Null            0  27   0           0  r[27]=NULL
+  62  MakeRecord     27   3  42           0  r[42]=mkrec(r[27..29])
+  63  Copy           22  43   0           0  r[43]=r[22]
+  64  Copy            1  44   0           0  r[44]=r[1]
+  65  IdxDelete       0  43   2           1
+  66  IdxInsert       0  37  35           2  key=r[37]
+  67  Copy           23  45   0           0  r[45]=r[23]
+  68  Copy            1  46   0           0  r[46]=r[1]
+  69  IdxDelete       1  45   2           1
+  70  IdxInsert       1  40  38           2  key=r[40]
+  71  Insert          2  42   1  t        0  intkey=r[1] data=r[42]
   72  Goto            0  73   0           0
   73  Goto            0  74   0           0
   74  Halt            0   0   0           0

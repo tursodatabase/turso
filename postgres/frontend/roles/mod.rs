@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use turso_core::ast::{self, RoleOptions};
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema};
+use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
     CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
@@ -36,9 +36,10 @@ use turso_pg_parser::errcodes::{
 };
 
 use crate::auth_members::{emit_memberships_delete, Membership, Memberships};
-use crate::catalog::{pg_role_by_name, relation_name, PgRole};
+use crate::catalog::{class_name, pg_role_by_name, PgRole};
 use crate::catalog_writer::CatalogWriter;
-use crate::classes::class_catalog;
+use crate::classes::{class_catalog, ClassKind};
+use crate::depends::reported_lines;
 use crate::error::sqlstate_error;
 use crate::namespace::acl::schemas_naming_role;
 use crate::schema_init::TableInit;
@@ -387,10 +388,6 @@ impl CatalogApply for RoleCreated {
     }
 }
 
-/// The most objects that the DETAIL of a role that other objects depend on
-/// lists, as in PostgreSQL.
-const MAX_REPORTED_DEPENDENTS: usize = 100;
-
 /// `DROP ROLE roles`. The roles are checked as PostgreSQL checks them, in
 /// two passes. First each role must be named, not given as `CURRENT_USER`
 /// or the like, exist unless `IF EXISTS` skips it, and not be the current or
@@ -462,7 +459,7 @@ pub(crate) fn translate_drop_role(
             return Err(sqlstate_error(
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                 format!("role \"{name}\" cannot be dropped because some objects depend on it"),
-                Some(dependents_detail(dependents)),
+                Some(reported_lines(dependents).join("\n")),
             ));
         }
         dropped.push(role);
@@ -500,11 +497,11 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
     // created in. Relations and policies take their oids from one counter.
     let mut dependents: Vec<(i64, String)> = Vec::new();
     for class in catalog.classes() {
-        if class.relkind == RelationKind::Index {
+        if class.relkind == ClassKind::Index {
             continue;
         }
-        let name = relation_name(connection, schema, class.relnamespace, &class.relname);
-        let kind = class.relkind.name();
+        let kind = class.relkind.name_for_role();
+        let name = class_name(connection, schema, class);
         if class.relowner == role {
             dependents.push((class.oid, format!("owner of {kind} {name}")));
         } else if class
@@ -547,27 +544,6 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
     }
     dependents.sort_by_key(|(oid, _)| *oid);
     dependents.into_iter().map(|(_, line)| line).collect()
-}
-
-/// The DETAIL that lists `dependents`, at most [`MAX_REPORTED_DEPENDENTS`]
-/// of them.
-fn dependents_detail(dependents: Vec<String>) -> String {
-    if dependents.len() <= MAX_REPORTED_DEPENDENTS {
-        return dependents.join("\n");
-    }
-    // PostgreSQL writes the whole list to the server log.
-    tracing::info!(
-        "objects that depend on the role:\n{}",
-        dependents.join("\n")
-    );
-    let others = dependents.len() - MAX_REPORTED_DEPENDENTS;
-    let mut lines = dependents;
-    lines.truncate(MAX_REPORTED_DEPENDENTS);
-    let objects = if others == 1 { "object" } else { "objects" };
-    lines.push(format!(
-        "and {others} other {objects} (see server log for list)"
-    ));
-    lines.join("\n")
 }
 
 /// Opens [`AUTHID_TABLE_NAME`] and its name index for writing.
@@ -645,26 +621,6 @@ mod tests {
         assert_eq!(stored_role_id(RoleId::PUBLIC.get()), None);
         assert_eq!(stored_role_id(-5), None);
         assert_eq!(stored_role_id(i64::MIN), None);
-    }
-
-    #[test]
-    fn dependents_detail_counts_the_objects_it_leaves_out() {
-        let dependents = |count: usize| {
-            (1..=count)
-                .map(|i| format!("privileges for table t{i}"))
-                .collect::<Vec<_>>()
-        };
-
-        let one_more = dependents_detail(dependents(MAX_REPORTED_DEPENDENTS + 1));
-        assert_eq!(
-            one_more.lines().last(),
-            Some("and 1 other object (see server log for list)")
-        );
-        let two_more = dependents_detail(dependents(MAX_REPORTED_DEPENDENTS + 2));
-        assert_eq!(
-            two_more.lines().last(),
-            Some("and 2 other objects (see server log for list)")
-        );
     }
 
     #[test]

@@ -34,7 +34,7 @@ impl TyperState {
         TypeId(BOOLOID)
     }
 
-    /// Reads the strictness, volatility, leakproof flag and return type of `function` from
+    /// Reads the strictness, volatility and return type of `function` from
     /// pg_proc. [FunctionProperties::sequence] is always None here. Fails only for an id with no
     /// pg_proc row. Core's hook returns no Result, so the dialect asserts that this succeeds.
     pub(crate) fn function_info(&self, function: FunctionId) -> Result<FunctionProperties> {
@@ -48,7 +48,6 @@ impl TyperState {
         Ok(FunctionProperties {
             strict: procform.proisstrict,
             volatility,
-            leakproof: procform.proleakproof,
             result: DialectType::plain(TypeId(procform.prorettype)),
             sequence: None,
         })
@@ -111,7 +110,8 @@ impl StatementTyperState {
     }
 
     /// Converts `expr` to the type of the column `target`.
-    /// Port of `transformAssignedExpr` and `cookDefault`.
+    /// Port of `transformAssignedExpr`, `cookDefault` and the conversion of
+    /// `transformPLAssignStmt`, which uses [CoercionContext::Plpgsql].
     /// Example: `INSERT INTO t (i) VALUES (2.5)` stores 3 in an int4 column.
     pub(crate) fn coerce_to_column(
         &mut self,
@@ -126,25 +126,39 @@ impl StatementTyperState {
         let mut parse = self.parse_state(context);
         let type_id = parse.expr_type(expr)?;
         let (attrtype, attrtypmod) = (target.ty.ty.id.0, target.ty.ty.modifier.0);
+        let ccontext = match target.kind {
+            AssignKind::NewRow => CoercionContext::Plpgsql,
+            AssignKind::Insert
+            | AssignKind::Update
+            | AssignKind::Default
+            | AssignKind::Generated => CoercionContext::Assignment,
+        };
         let node = std::mem::take(expr);
         let coerced = parse.coerce_to_target_type(
             node,
             type_id,
             attrtype,
             attrtypmod,
-            CoercionContext::Assignment,
+            ccontext,
             CoercionForm::ImplicitCast,
         )?;
         let Some(coerced) = coerced else {
-            let what = match target.kind {
-                AssignKind::Insert | AssignKind::Update => "expression",
-                AssignKind::Default | AssignKind::Generated => "default expression",
+            let (stored_in, what) = match target.kind {
+                AssignKind::Insert | AssignKind::Update => {
+                    (format!("column \"{}\"", target.column), "expression")
+                }
+                AssignKind::Default | AssignKind::Generated => (
+                    format!("column \"{}\"", target.column),
+                    "default expression",
+                ),
+                // transformPLAssignStmt names the variable that the assignment sets, and a
+                // column of NEW is a field of the variable NEW.
+                AssignKind::NewRow => ("variable \"new\"".to_string(), "expression"),
             };
             return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
-                    "column \"{}\" is of type {} but {what} is of type {}",
-                    target.column,
+                    "{stored_in} is of type {} but {what} is of type {}",
                     format_type_be(&parse, attrtype)?,
                     format_type_be(&parse, type_id)?
                 ),
@@ -684,6 +698,7 @@ impl crate::typing::typer::ParseState<'_> {
                 | Typed::RowNullTest { .. }
                 | Typed::RowCompare { .. }
                 | Typed::Aggregate { .. }
+                | Typed::WindowFunc { .. }
                 | Typed::ArraySubLink { .. }
                 // The binder inlines such a call before this runs.
                 | Typed::InlinableCall { .. } => return Ok(true),
@@ -724,18 +739,20 @@ fn value_type(typid: Oid, typmod: i32, collation: Oid) -> ValueType {
 // FIXME(pg-composite): PostgreSQL computes a record value. Core has no stored
 // form for a record and fails with "row value misused".
 fn refuse_row_value(expr: &Expr) -> Result<()> {
-    let Expr::Typed(node) = expr else {
-        return Ok(());
-    };
-    match node.as_ref() {
-        Typed::Row { .. } => {
-            return Err(Report::unsupported("a row value as a value is not supported").into());
-        }
-        Typed::RowNullTest { .. } => return Ok(()),
+    match expr {
+        Expr::Typed(node) => match node.as_ref() {
+            Typed::Row { .. } => {
+                return Err(Report::unsupported("a row value as a value is not supported").into());
+            }
+            Typed::RowNullTest { .. } => return Ok(()),
+            _ => {}
+        },
+        // `(a, b) IN (subquery)` compares the fields of the row.
+        Expr::SubqueryResult { .. } => return Ok(()),
         _ => {}
     }
     let mut result = Ok(());
-    node.for_each_child(&mut |child| {
+    nodes::for_each_child(expr, &mut |child| {
         if result.is_ok() {
             result = refuse_row_value(child);
         }

@@ -347,8 +347,10 @@ impl DatabaseMetadata {
 
 /// [DatabaseChange] struct represents data from CDC table as-i
 /// (see `turso_cdc_table_columns` definition in turso-core)
+///
+/// It borrows the binary records from the row of the CDC table, because a record can be large.
 #[derive(Clone)]
-pub struct DatabaseChange {
+pub struct DatabaseChange<'a> {
     /// Monotonically incrementing change number
     pub(crate) change_id: i64,
     /// Unix timestamp of the change (not guaranteed to be strictly monotonic as host clocks can drift)
@@ -362,14 +364,14 @@ pub struct DatabaseChange {
     /// Rowid of changed row
     pub id: i64,
     /// Binary record of the row before the change, if CDC pragma set to either 'before' or 'full'
-    pub before: Option<Vec<u8>>,
+    pub before: Option<&'a [u8]>,
     /// Binary record of the row after the change, if CDC pragma set to either 'after' or 'full'
-    after: Option<Vec<u8>>,
+    after: Option<&'a [u8]>,
     /// Binary record from "updates" column, if CDC pragma set to 'full'
-    updates: Option<Vec<u8>>,
+    updates: Option<&'a [u8]>,
 }
 
-impl DatabaseChange {
+impl<'a> DatabaseChange<'a> {
     /// Converts [DatabaseChange] into the operation which effect will be the application of the change
     pub(crate) fn into_apply(self) -> Result<DatabaseTapeRowChange> {
         let tape_change = match self.change_type {
@@ -460,7 +462,7 @@ impl DatabaseChange {
     }
 }
 
-impl std::fmt::Debug for DatabaseChange {
+impl std::fmt::Debug for DatabaseChange<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DatabaseChange")
             .field("change_id", &self.change_id)
@@ -475,11 +477,11 @@ impl std::fmt::Debug for DatabaseChange {
     }
 }
 
-impl TryFrom<&turso_core::Row> for DatabaseChange {
+impl<'a> TryFrom<&'a turso_core::Row> for DatabaseChange<'a> {
     type Error = Error;
 
     /// Parse a CDC row using v1 layout (8 columns, no change_txn_id).
-    fn try_from(row: &turso_core::Row) -> Result<Self> {
+    fn try_from(row: &'a turso_core::Row) -> Result<Self> {
         Self::from_row_v1(row)
     }
 }
@@ -496,9 +498,9 @@ fn parse_change_type(value: i64) -> Result<DatabaseChangeType> {
     }
 }
 
-impl DatabaseChange {
+impl<'a> DatabaseChange<'a> {
     /// Parse a CDC row using v1 layout (8 columns, no change_txn_id).
-    fn from_row_v1(row: &turso_core::Row) -> Result<Self> {
+    fn from_row_v1(row: &'a turso_core::Row) -> Result<Self> {
         let change_id = get_core_value_i64(row, 0)?;
         let change_time = get_core_value_i64(row, 1)? as u64;
         let change_type = get_core_value_i64(row, 2)?;
@@ -522,7 +524,7 @@ impl DatabaseChange {
     }
 
     /// Parse a CDC row using v2 layout (9 columns, with change_txn_id).
-    fn from_row_v2(row: &turso_core::Row) -> Result<Self> {
+    fn from_row_v2(row: &'a turso_core::Row) -> Result<Self> {
         let change_id = get_core_value_i64(row, 0)?;
         let change_time = get_core_value_i64(row, 1)? as u64;
         let change_txn_id = get_core_value_i64_or_null(row, 2)?;
@@ -556,7 +558,7 @@ impl DatabaseChange {
     }
 
     pub(crate) fn from_row(
-        row: &turso_core::Row,
+        row: &'a turso_core::Row,
         cdc_version: turso_core::CdcVersion,
     ) -> Result<Self> {
         match cdc_version {
@@ -734,10 +736,10 @@ fn get_core_value_text_or_null(row: &turso_core::Row, index: usize) -> Result<Op
     }
 }
 
-fn get_core_value_blob_or_null(row: &turso_core::Row, index: usize) -> Result<Option<Vec<u8>>> {
+fn get_core_value_blob_or_null(row: &turso_core::Row, index: usize) -> Result<Option<&[u8]>> {
     match row.get_value(index) {
         turso_core::Value::Null => Ok(None),
-        turso_core::Value::Blob(x) => Ok(Some(x.to_vec())),
+        turso_core::Value::Blob(x) => Ok(Some(x)),
         v => Err(Error::DatabaseTapeError(format!(
             "column {index} type mismatch: expected blob, got '{v:?}'"
         ))),

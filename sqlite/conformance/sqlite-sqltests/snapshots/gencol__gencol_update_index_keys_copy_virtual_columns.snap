@@ -39,21 +39,21 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   22  IdxRowId        2  18   0           0  r[18]=cursor 2.rowid
   23  Eq              4  18  25  Binary   0  if r[4]==r[18] goto 25
   24  Halt         2067   0   0  t.e      0  ABORT
-  25  IfNullRow       0  28  19           0  if 0.nullRow then r[19]=NULL, goto 28
-  26  ColumnRange     0   1  21  2        0  r[21..22]=t.a..b
-  27  Add            21  22  19           0  r[19]=r[21]+r[22]
-  28  RowId           0  20   0           0  r[20]=t.rowid
-  29  IdxDelete       1  19   2           1
-  30  IfNullRow       0  34  23           0  if 0.nullRow then r[23]=NULL, goto 34
-  31  Column          0   1  25           0  r[25]=t.a
-  32  Integer         3  26   0           0  r[26]=3
-  33  Multiply       25  26  23           0  r[23]=r[25]*r[26]
-  34  RowId           0  24   0           0  r[24]=t.rowid
-  35  IdxDelete       2  23   2           1
-  36  IdxInsert       1   1  14           2  key=r[1]
-  37  IdxInsert       2   2  16           2  key=r[2]
-  38  MakeRecord      5   3  27           0  r[27]=mkrec(r[5..7])
-  39  Insert          0  27   4  t        0  intkey=r[4] data=r[27]
+  25  MakeRecord      5   3  19           0  r[19]=mkrec(r[5..7])
+  26  IfNullRow       0  29  20           0  if 0.nullRow then r[20]=NULL, goto 29
+  27  ColumnRange     0   1  22  2        0  r[22..23]=t.a..b
+  28  Add            22  23  20           0  r[20]=r[22]+r[23]
+  29  RowId           0  21   0           0  r[21]=t.rowid
+  30  IdxDelete       1  20   2           1
+  31  IfNullRow       0  35  24           0  if 0.nullRow then r[24]=NULL, goto 35
+  32  Column          0   1  26           0  r[26]=t.a
+  33  Integer         3  27   0           0  r[27]=3
+  34  Multiply       26  27  24           0  r[24]=r[26]*r[27]
+  35  RowId           0  25   0           0  r[25]=t.rowid
+  36  IdxDelete       2  24   2           1
+  37  IdxInsert       1   1  14           2  key=r[1]
+  38  IdxInsert       2   2  16           2  key=r[2]
+  39  Insert          0  19   4  t        0  intkey=r[4] data=r[19]
   40  Halt            0   0   0           0
   41  Transaction     0   2   2           0  iDb=0 tx_mode=Write
   42  Integer         1   3   0           0  r[3]=1

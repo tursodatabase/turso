@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use crate::error::PgError;
 use crate::functions::{oid_function_call, FixedSession, Site};
 use crate::typing::{
     Builtins, Catalog, Environment, ForeignKeyOperators, SearchPath, StatementTyperState,
@@ -24,7 +25,7 @@ use turso_ast::{
     SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
 use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
-use turso_core::{DialectError, LimboError, Numeric, Value, ValueBlob};
+use turso_core::{LimboError, Numeric, Value, ValueBlob};
 use turso_pg_catalog::PgProc;
 
 /// The columns of test table `t`: name, type, typmod, collation.
@@ -976,7 +977,15 @@ fn render_typed(node: &Typed) -> String {
         } => {
             // The port computes no sort operator for an aggregate's ORDER BY (core picks it),
             // so the line has the sort keys and not their direction.
-            let order: Vec<Expr> = order_by.iter().map(|term| (*term.expr).clone()).collect();
+            // The typer also adds a key for DISTINCT, with NULLS LAST and no direction. PostgreSQL
+            // keeps it in aggdistinct, which the line does not have.
+            let order: Vec<Expr> = order_by
+                .iter()
+                .filter(|term| {
+                    term.order.is_some() || term.nulls != Some(turso_ast::NullsOrder::Last)
+                })
+                .map(|term| (*term.expr).clone())
+                .collect();
             // PostgreSQL keeps WITHIN GROUP's direct arguments apart. Its aggregated arguments
             // are the sort keys.
             let (direct, aggregated): (&[Expr], &[Expr]) = if *within_group {
@@ -1000,16 +1009,8 @@ fn render_typed(node: &Typed) -> String {
     }
 }
 
-/// The SQLSTATE, message, detail and hint of a typer error.
-pub(super) fn dialect_error(error: &LimboError) -> &DialectError {
-    match error {
-        LimboError::Dialect(error) => error,
-        other => panic!("the typer failed with no SQLSTATE: {other}"),
-    }
-}
-
 fn render_error(error: &LimboError) -> String {
-    let error = dialect_error(error);
+    let error = PgError::expect(error);
     let mut text = format!("ERROR {}: {}", error.code, error.message);
     if let Some(detail) = &error.detail {
         text.push_str(&format!(" | DETAIL: {detail}"));
@@ -1744,7 +1745,7 @@ fn output_text(value: &Datum, ty: u32) -> String {
         Ok(Value::Text(text)) => text.as_str().to_string(),
         Ok(other) => panic!("the output function of type {ty} returned {other:?}"),
         Err(error) => {
-            let error = dialect_error(&error);
+            let error = PgError::expect(&error);
             format!("<{} {}>", error.code, error.message)
         }
     }

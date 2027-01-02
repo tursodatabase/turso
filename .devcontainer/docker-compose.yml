@@ -44,9 +44,17 @@ services:
       # run them too. Set PG_DSN=$DEVCONTAINER_PG_DSN for a command that needs
       # PostgreSQL, such as `make -C postgres/conformance run-postgres`.
       DEVCONTAINER_PG_DSN: "postgres://postgres@postgres:5432/postgres"
+      # On arm64, link with the LLD of the Rust toolchain, as .cargo/config.toml
+      # does on x86_64. GNU ld takes minutes to link the large debug binaries.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "/workspace/scripts/link-with-rust-lld.sh"
     networks: [sandbox]
     volumes:
       - ..:/workspace:delegated
+      # Keep build output off the bind mount. On macOS, the mount goes through
+      # virtiofs, where each file operation is about 20 times slower.
+      # `cargo clean` empties the volume, but then fails with "Device or resource
+      # busy", because it cannot remove a mount point.
+      - cargo-target:/workspace/target
       # bind the main worktree, in case this is a linked worktree
       - ${MAIN_GIT_DIR:?run .devcontainer/init-env.sh to generate .devcontainer/.env}:${MAIN_GIT_DIR}:delegated
       - claude-code-bashhistory:/commandhistory
@@ -89,6 +97,7 @@ services:
 volumes:
   claude-code-bashhistory:
   claude-code-config:
+  cargo-target:
 networks:
   sandbox:
     internal: true

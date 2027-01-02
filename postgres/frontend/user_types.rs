@@ -1,46 +1,47 @@
 //! User types: the `pg_type` and `pg_enum` rows that CREATE TYPE, CREATE DOMAIN
-//! and DROP TYPE write. The frontend parses the statement again, checks it and
+//! and DROP TYPE write. The frontend's catalog checks the statement and
 //! emits the bytecode that writes the rows. [`TypeCatalog`] keeps the same rows in
 //! memory for the typer. Each write changes it through a [`CatalogApply`], so a
 //! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::EnumType;
-use crate::typing::{Builtins, Catalog as _, Oid, TyperState};
+use crate::typing::{Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema, Table};
+use turso_core::schema::{Schema, Table};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    ast, CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
-    MAIN_DB_ID,
+    ast, CatalogApply, CatalogEffect, CmdContext, Connection, Insn, LimboError, Numeric,
+    ProgramBuilder, Value, MAIN_DB_ID,
 };
 use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
+    column_position, CatalogTable, PgClass, PgConstraint, PgEnum, PgType, StoredRow,
     PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::errcodes::{
-    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_NAME,
-    ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_COLUMN,
+    ERRCODE_DUPLICATE_OBJECT, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INVALID_NAME, ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::{PgCompositeField, PgDomainElement, PgTypeName, PgTypeStmt};
 
-use crate::attributes::ColumnNumbers;
-use crate::catalog_columns::PrintedRow;
+use crate::attributes::{Attribute, ColumnNumbers};
+use crate::catalog_columns::{stored_values, PrintedRow};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
-use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
+use crate::classes::{class_kind_of_stored_row, ClassCatalog, ClassKind, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
-use crate::namespace::acl::lookup_explicit_namespace;
+use crate::namespace::acl::check_schema_privilege;
 use crate::namespace::namespace_oid;
+use crate::node_tree::NodeTree;
 use crate::oids::emit_allocate_oid;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state, SchemaState};
 
@@ -70,6 +71,10 @@ pub(crate) struct TypeCatalog {
     oids_by_name: HashMap<(Oid, String), Oid>,
     /// Row types by `typrelid`.
     oids_by_relation: HashMap<Oid, Oid>,
+    /// The oids of the relations that are composite types, whose rows in `pg_class` have the
+    /// kind `c`. The rows of the tables that use a composite type name it, so the load needs
+    /// them before it has the classes.
+    composite_relations: BTreeSet<Oid>,
     /// Each enum's labels, by `enumsortorder`.
     labels: HashMap<Oid, Vec<EnumLabel>>,
     /// The enum of each label oid.
@@ -98,7 +103,12 @@ impl TypeCatalog {
     /// Applies the type rows that a logical log transaction wrote or deleted, in
     /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
+        // Most transactions change no type, and then the catalog stays as it is.
+        if !rows.iter().any(|row| self.is_changed_by(row, rows)) {
+            return Ok(self.clone());
+        }
         let mut types = self.by_oid.clone();
+        let mut composites = self.composite_relations.clone();
         let mut labels = BTreeMap::new();
         for (type_oid, labels_of_type) in &self.labels {
             for label in labels_of_type {
@@ -112,7 +122,7 @@ impl TypeCatalog {
             }
         }
         for row in rows {
-            if ![PgType::NAME, PgEnum::NAME, PgConstraint::NAME].contains(&row.table) {
+            if !self.is_changed_by(row, rows) {
                 continue;
             }
             let oid = Oid::try_from(row.rowid).map_err(|_| {
@@ -133,6 +143,18 @@ impl TypeCatalog {
                         types.insert(oid, stored_type_from_row(&values)?);
                     }
                 }
+                PgClass::NAME => {
+                    composites.remove(&oid);
+                    if let Some(values) = values {
+                        if is_composite_class_row(&values).ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "the logical log has an invalid row: {row:?}"
+                            ))
+                        })? {
+                            composites.insert(oid);
+                        }
+                    }
+                }
                 PgEnum::NAME => {
                     labels.remove(&oid);
                     if let Some(values) = values {
@@ -150,7 +172,10 @@ impl TypeCatalog {
                 }
             }
         }
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            composite_relations: composites,
+            ..Self::default()
+        };
         for stored in types.into_values() {
             catalog.add_type(stored)?;
         }
@@ -161,6 +186,35 @@ impl TypeCatalog {
             catalog.add_domain_constraint(domain, constraint)?;
         }
         Ok(catalog)
+    }
+
+    /// Whether `row`, one of `rows`, changes the types, the labels, the constraints of the
+    /// domains or the set of composite relations. A row of `pg_class` does so only when it is, or
+    /// was, the row of a composite type: a deleted row may be of one that an earlier row of `rows`
+    /// wrote.
+    fn is_changed_by(&self, row: &SchemaStateRow, rows: &[SchemaStateRow]) -> bool {
+        if row.table == PgType::NAME || row.table == PgEnum::NAME || row.table == PgConstraint::NAME
+        {
+            return true;
+        }
+        if row.table != PgClass::NAME {
+            return false;
+        }
+        match &row.values {
+            // An invalid row is corruption, which the change reports.
+            Some(values) => is_composite_class_row(values).unwrap_or(true),
+            None => {
+                Oid::try_from(row.rowid).map_or(true, |oid| self.composite_relations.contains(&oid))
+                    || rows.iter().any(|other| {
+                        other.table == PgClass::NAME
+                            && other.rowid == row.rowid
+                            && other
+                                .values
+                                .as_deref()
+                                .is_some_and(|values| is_composite_class_row(values) != Some(false))
+                    })
+            }
+        }
     }
 
     /// Ordered by name.
@@ -204,8 +258,28 @@ impl TypeCatalog {
         Ok(())
     }
 
+    /// Whether the class `relation` is a composite type.
+    pub(crate) fn is_composite_relation(&self, relation: Oid) -> bool {
+        self.composite_relations.contains(&relation)
+    }
+
+    /// Whether `stored` is the row type of a relation that is not a composite type. It goes with
+    /// its relation, which is the only object that a statement can drop.
+    fn is_row_type_of_relation(&self, stored: &StoredType) -> bool {
+        stored.typrelid != 0 && !self.is_composite_relation(stored.typrelid)
+    }
+
     pub(crate) fn by_oid(&self, oid: Oid) -> Option<&StoredType> {
         self.by_oid.get(&oid)
+    }
+
+    /// The pg_type row `oid`, which must exist.
+    fn user_or_builtin(&self, oid: Oid) -> PgType<&str> {
+        match self.by_oid(oid) {
+            Some(stored) => stored.as_ref(),
+            None => *PgType::by_oid(oid)
+                .unwrap_or_else(|| panic!("pg_type has no row with the oid {oid}")),
+        }
     }
 
     /// Checks that the row types match `classes`: one per relation that needs one,
@@ -227,6 +301,18 @@ impl TypeCatalog {
                 self.oids_by_relation
             )));
         }
+        let composites: BTreeSet<Oid> = classes
+            .classes()
+            .filter(|class| class.relkind == ClassKind::CompositeType)
+            .map(|class| Oid::try_from(class.oid).expect("the oid of a class row is an oid"))
+            .collect();
+        if composites != self.composite_relations {
+            return Err(LimboError::Corrupt(format!(
+                "the composite types of {} are not those of the relations: {:?} and {composites:?}",
+                PgClass::NAME,
+                self.composite_relations
+            )));
+        }
         Ok(())
     }
 
@@ -237,23 +323,23 @@ impl TypeCatalog {
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    /// The types that DROP SCHEMA drops in `namespace`. Array types and row types are
-    /// left out, because they go with their owner. Domains come first, because a
-    /// domain depends on its base type.
-    pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
-        let mut names: Vec<(bool, String)> = self
+    /// The types that DROP SCHEMA drops in `namespace`, by name. Array types and the row types
+    /// of tables are left out, because they go with their owner.
+    fn types_in_schema(&self, namespace: Oid) -> Vec<&StoredType> {
+        let mut types: Vec<&StoredType> = self
             .by_oid
             .values()
-            .filter(|stored| stored.typnamespace == namespace && stored.typrelid == 0)
+            .filter(|stored| {
+                stored.typnamespace == namespace && !self.is_row_type_of_relation(stored)
+            })
             .filter(|stored| {
                 self.by_oid
                     .get(&stored.typelem)
                     .is_none_or(|element| element.typarray != stored.oid)
             })
-            .map(|stored| (stored.typtype != 'd', stored.typname.clone()))
             .collect();
-        names.sort();
-        names.into_iter().map(|(_, name)| name).collect()
+        types.sort_by(|a, b| a.typname.cmp(&b.typname));
+        types
     }
 
     pub(crate) fn by_name(&self, namespace: Oid, name: &str) -> Option<&StoredType> {
@@ -327,6 +413,7 @@ impl TypeCatalog {
             .by_oid
             .remove(&oid)
             .expect("a dropped type is in the catalog");
+        self.composite_relations.remove(&stored.typrelid);
         self.oids_by_name
             .remove(&(stored.typnamespace, stored.typname));
         self.oids_by_relation.remove(&stored.typrelid);
@@ -462,14 +549,14 @@ fn new_enum_type(name: &str, namespace: Oid, owner: RoleId) -> StoredType {
     }
 }
 
-/// A domain row without its oids yet, as `DefineDomain` makes it. `typmod` is
-/// the base type's modifier.
+/// A domain row without its oids yet, as `DefineDomain` makes it. `declared` has the
+/// modifier of the base type and the collation of the domain.
 fn new_domain_type(
     name: &str,
     namespace: Oid,
     owner: RoleId,
     base: &PgType<&str>,
-    typmod: i32,
+    declared: ast::ValueType,
 ) -> StoredType {
     StoredType {
         oid: 0,
@@ -498,9 +585,9 @@ fn new_domain_type(
         typstorage: base.typstorage,
         typnotnull: false,
         typbasetype: base.oid,
-        typtypmod: typmod,
+        typtypmod: declared.ty.modifier.0,
         typndims: 0,
-        typcollation: base.typcollation,
+        typcollation: declared.collation.0,
         typdefaultbin: None,
         typdefault: None,
         typacl: None,
@@ -584,20 +671,17 @@ fn new_array_type(element: &StoredType, name: String) -> StoredType {
     }
 }
 
+/// Whether a stored `pg_class` row is the row of a composite type. None when the row has no
+/// `relkind` that is the letter of a kind.
+fn is_composite_class_row(row: &[Value]) -> Option<bool> {
+    Some(class_kind_of_stored_row(row)? == ClassKind::CompositeType)
+}
+
 /// A stored pg_type row of a user type. The rowid is the oid, so `row[0]` is the
 /// oid and not the NULL of the record.
 fn stored_type_from_row(row: &[Value]) -> turso_core::Result<StoredType> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgType::NAME));
-    let values = row
-        .iter()
-        .map(|value| match value {
-            Value::Null => Ok(StoredValue::Null),
-            Value::Numeric(Numeric::Integer(integer)) => Ok(StoredValue::Integer(*integer)),
-            Value::Numeric(Numeric::Float(float)) => Ok(StoredValue::Real(f64::from(*float))),
-            Value::Text(text) => Ok(StoredValue::Text(text.as_str())),
-            Value::Blob(_) => Err(corrupt()),
-        })
-        .collect::<turso_core::Result<Vec<_>>>()?;
+    let values = stored_values(row).ok_or_else(corrupt)?;
     let stored = PgType::from_values(&values).ok_or_else(corrupt)?;
     let owner = crate::catalog::role_id_from_oid(i64::from(stored.typowner));
     if owner.is_none_or(|owner| owner == RoleId::PUBLIC)
@@ -632,12 +716,13 @@ fn array_type_name(name: &str) -> String {
     format!("_{}", &name[..end])
 }
 
-/// Emits the bytecode of a user type statement. `sql` is the source text.
+/// Emits the bytecode of a user type statement with the text `sql`.
 pub(crate) fn emit_type_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
+    stmt: &PgTypeStmt,
     sql: &str,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     assert_eq!(
         ctx.database_id, MAIN_DB_ID,
         "a statement about a type changes the main database"
@@ -649,45 +734,101 @@ pub(crate) fn emit_type_statement(
             None,
         )
     })?;
-    match parse_type_statement(sql).map_err(sql_parse_error)? {
+    match stmt {
         PgTypeStmt::CreateEnum { name, labels } => {
-            emit_create_enum(program, ctx, state, &name, &labels)
+            emit_create_enum(program, ctx, state, name, labels)?
+        }
+        PgTypeStmt::CreateComposite { name, fields } => {
+            emit_create_composite(program, ctx, state, name, fields)?
         }
         PgTypeStmt::DropType {
             names,
             if_exists,
             cascade,
             domain,
-        } => emit_drop_types(program, ctx, state, &names, if_exists, cascade, domain),
-        PgTypeStmt::CreateDomain {
-            name,
-            base,
-            base_text,
-            collate,
-            elements,
-        } => emit_create_domain(
-            program, ctx, state, &name, &base, &base_text, collate, &elements,
-        ),
+        } => {
+            return emit_drop_types(program, ctx, state, names, *if_exists, *cascade, *domain);
+        }
+        PgTypeStmt::CreateDomain { name, .. } => {
+            emit_create_domain(program, ctx, state, name, sql)?
+        }
         PgTypeStmt::AddEnumValue {
             name,
             label,
             neighbor,
             if_not_exists,
-        } => emit_add_enum_value(
-            program,
-            ctx,
-            state,
-            &name,
-            &label,
-            neighbor
-                .as_ref()
-                .map(|(label, after)| (label.as_str(), *after)),
-            if_not_exists,
-        ),
+        } => {
+            return emit_add_enum_value(
+                program,
+                ctx,
+                state,
+                name,
+                label,
+                neighbor
+                    .as_ref()
+                    .map(|(label, after)| (label.as_str(), *after)),
+                *if_not_exists,
+            );
+        }
         PgTypeStmt::RenameEnumValue { name, old, new } => {
-            emit_rename_enum_value(program, ctx, state, &name, &old, &new)
+            emit_rename_enum_value(program, ctx, state, name, old, new)?
         }
     }
+    Ok(CatalogEffect::ChangesCatalog)
+}
+
+/// Port of `DefineCompositeType`.
+fn emit_create_composite(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    state: &SchemaState,
+    name: &PgTypeName,
+    fields: &[PgCompositeField],
+) -> turso_core::Result<()> {
+    let namespace = creation_namespace(ctx, name)?;
+    if let Some(existing) = state
+        .types
+        .by_name(pg_namespace_oid(namespace), &name.name)
+        .filter(|existing| !is_array_of_its_element(state, existing))
+    {
+        return Err(sqlstate_error(
+            ERRCODE_DUPLICATE_OBJECT,
+            format!("type \"{}\" already exists", existing.typname),
+            None,
+        ));
+    }
+    let typer = state
+        .typer()
+        .typer()
+        .searching(crate::typer::session_search_path(ctx.connection));
+    // PostgreSQL counts the fields before it looks at their types.
+    ColumnNumbers::of_new_table(fields.len())?;
+    for (index, field) in fields.iter().enumerate() {
+        if fields[..index].iter().any(|other| other.name == field.name) {
+            return Err(sqlstate_error(
+                ERRCODE_DUPLICATE_COLUMN,
+                format!("column \"{}\" specified more than once", field.name),
+                None,
+            ));
+        }
+    }
+    // FIXME(pg-usage-check): PostgreSQL needs USAGE on the schema of the type of a field, and
+    // refuses with 42501. This lookup does not know the role of the statement, because
+    // `CmdContext` does not give the usage role of the resolver to a dialect statement.
+    // CREATE DOMAIN and CREATE FUNCTION read their types the same way.
+    let types = fields
+        .iter()
+        .map(|field| typer.type_of_declaration(&field.ty, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (field, ty) in fields.iter().zip(&types) {
+        typer.check_attribute_type(&field.name, ty.ty.id.0)?;
+    }
+    let attributes: Vec<Attribute> = fields
+        .iter()
+        .zip(types)
+        .map(|(field, ty)| Attribute::of_field(field.name.clone(), ty, field.ty.array_dimensions))
+        .collect();
+    crate::classes::emit_new_composite_type(program, ctx, namespace, &name.name, &attributes)
 }
 
 /// Port of `DefineEnum`.
@@ -698,9 +839,7 @@ fn emit_create_enum(
     name: &PgTypeName,
     labels: &[String],
 ) -> turso_core::Result<()> {
-    let namespace =
-        crate::sql_functions::creation_namespace(ctx.connection, name.schema.as_deref(), "a type")?
-            .1;
+    let namespace = creation_namespace(ctx, name)?;
     let typnamespace = pg_namespace_oid(namespace);
     let type_name = name.name.as_str();
     let array_name = new_type_array_name(
@@ -867,10 +1006,13 @@ const RELATION_TYPE_NAME_HINT: &str = "A relation has an associated type of the 
      so you must use a name that doesn't conflict with any existing type.";
 
 /// Every relation but an index or a sequence has a row type.
-fn has_row_type(kind: RelationKind) -> bool {
+fn has_row_type(kind: ClassKind) -> bool {
     match kind {
-        RelationKind::Table | RelationKind::View | RelationKind::MaterializedView => true,
-        RelationKind::Index | RelationKind::Sequence => false,
+        ClassKind::Table
+        | ClassKind::View
+        | ClassKind::MaterializedView
+        | ClassKind::CompositeType => true,
+        ClassKind::Index | ClassKind::Sequence => false,
     }
 }
 
@@ -880,7 +1022,7 @@ fn has_row_type(kind: RelationKind) -> bool {
 pub(crate) fn emit_new_row_type(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    kind: RelationKind,
+    kind: ClassKind,
     namespace: NamespaceId,
     name: &str,
     owner: RoleId,
@@ -926,7 +1068,7 @@ pub(crate) fn emit_new_row_type(
         &row_type,
         type_oid_reg,
         array_oid_reg,
-        Some(relation_oid_reg),
+        Some((relation_oid_reg, kind)),
     )?;
 
     emit_catalog_apply(
@@ -934,6 +1076,7 @@ pub(crate) fn emit_new_row_type(
         RowTypeCreated {
             row_type,
             array_type,
+            composite: kind.is_standalone_type(),
         },
         vec![relation_oid_reg, array_oid_reg, type_oid_reg],
     );
@@ -1092,9 +1235,10 @@ fn is_array_of_its_element(state: &SchemaState, stored: &StoredType) -> bool {
 /// Emits a pg_type row. The caller fills in the other type oids and inserts it.
 /// Emits the rows of pg_depend of a new type, whose oid is in
 /// `type_oid_reg`, and of its array type, whose oid is in `array_oid_reg`,
-/// as `GenerateTypeDependencies` records them. The row type of a relation
-/// is a part of the relation in `relation_oid_reg`. Any other type depends
-/// on its schema, and a domain on its base type. The array type is a part
+/// as `GenerateTypeDependencies` records them. The row type of a table or
+/// a view is a part of the relation in `relation`. The class of a composite
+/// type is a part of its row type, which depends on its schema, as any other
+/// type does. A domain depends on its base type. The array type is a part
 /// of its element type.
 fn emit_new_type_dependencies(
     program: &mut ProgramBuilder,
@@ -1102,7 +1246,7 @@ fn emit_new_type_dependencies(
     stored: &StoredType,
     type_oid_reg: usize,
     array_oid_reg: usize,
-    relation_oid_reg: Option<usize>,
+    relation: Option<(usize, ClassKind)>,
 ) -> turso_core::Result<()> {
     let address = ObjectAddress::of_type(DependOid::Register(type_oid_reg));
     let mut dependencies = vec![Dependency {
@@ -1110,8 +1254,22 @@ fn emit_new_type_dependencies(
         referenced: address,
         kind: DependencyKind::Internal,
     }];
-    match relation_oid_reg {
-        Some(relation_oid_reg) => dependencies.push(Dependency {
+    match relation {
+        // The class of a composite type has the row type as its part, and the row type
+        // belongs to a schema.
+        Some((relation_oid_reg, kind)) if kind.is_standalone_type() => dependencies.extend([
+            Dependency {
+                dependent: ObjectAddress::relation(DependOid::Register(relation_oid_reg)),
+                referenced: address,
+                kind: DependencyKind::Internal,
+            },
+            Dependency {
+                dependent: address,
+                referenced: ObjectAddress::namespace(i64::from(stored.typnamespace)),
+                kind: DependencyKind::Normal,
+            },
+        ]),
+        Some((relation_oid_reg, _)) => dependencies.push(Dependency {
             dependent: address,
             referenced: ObjectAddress::relation(DependOid::Register(relation_oid_reg)),
             kind: DependencyKind::Internal,
@@ -1200,21 +1358,25 @@ fn pg_namespace_oid(namespace: NamespaceId) -> Oid {
     Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
 }
 
-/// Port of `DefineDomain`.
-#[expect(clippy::too_many_arguments)]
+/// Port of `DefineDomain`. `sql` is the text of the CREATE DOMAIN statement.
 fn emit_create_domain(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     state: &SchemaState,
     name: &PgTypeName,
-    base: &turso_core::ast::Type,
-    base_text: &str,
-    collate: bool,
-    elements: &[PgDomainElement],
+    sql: &str,
 ) -> turso_core::Result<()> {
-    let namespace =
-        crate::sql_functions::creation_namespace(ctx.connection, name.schema.as_deref(), "a type")?
-            .1;
+    let namespace = creation_namespace(ctx, name)?;
+    let PgTypeStmt::CreateDomain {
+        base,
+        base_text,
+        collation,
+        elements,
+        ..
+    } = crate::session::create_domain_with_resolved_names(ctx.connection, sql)?
+    else {
+        unreachable!("`{sql}` is a CREATE DOMAIN statement");
+    };
     let typnamespace = pg_namespace_oid(namespace);
     let domain_name = name.name.as_str();
     let array_name = new_type_array_name(
@@ -1226,16 +1388,12 @@ fn emit_create_domain(
         "a domain",
         None,
     )?;
-    let base_type = state
+    let typer = state
         .typer()
         .typer()
-        .searching(crate::typer::session_search_path(ctx.connection))
-        .type_of_declaration(base, None)?;
-    let (base_oid, base_typmod) = (base_type.ty.id.0, base_type.ty.modifier.0);
-    let base_row = match state.types.by_oid(base_oid) {
-        Some(stored) => stored.as_ref(),
-        None => *PgType::by_oid(base_oid).expect("the typer found the base type in pg_type"),
-    };
+        .searching(crate::typer::session_search_path(ctx.connection));
+    let base_type = typer.type_of_declaration(&base, None)?;
+    let base_row = state.types.user_or_builtin(base_type.ty.id.0);
     match base_row.typtype {
         'b' | 'e' | 'd' | 'c' | 'r' | 'm' => {}
         _ => {
@@ -1246,10 +1404,9 @@ fn emit_create_domain(
             ))
         }
     }
-    // FIXME(pg-domains): PostgreSQL accepts a domain over a domain, an array, a
-    // composite type or a range. Each needs its own code here.
+    // FIXME(pg-domains): PostgreSQL accepts a domain over an array, a composite type or a
+    // range. Each needs its own code here.
     let refused_base = match base_row.typtype {
-        'd' => Some("another domain"),
         'c' => Some("a composite type"),
         'r' | 'm' => Some("a range type"),
         _ if base_row.typelem != 0 && base_row.typlen == -1 => Some("an array type"),
@@ -1262,34 +1419,25 @@ fn emit_create_domain(
             None,
         ));
     }
-    state
-        .typer()
-        .typer()
-        .check_type_is_ported(base_oid, |name| {
-            format!("domain \"{domain_name}\" has unsupported base type {name}")
-        })?;
-    if collate {
-        // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS text COLLATE "C"`. This
-        // frontend fails with 0A000, because the domain's typcollation, which the typer reads,
-        // is always the base type's.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "CREATE DOMAIN with COLLATE is not supported",
-            None,
-        ));
-    }
+    typer.check_type_is_ported(base_row.oid, |name| {
+        format!("domain \"{domain_name}\" has unsupported base type {name}")
+    })?;
+    let declared = match &collation {
+        Some(collation) => typer.type_with_collation(base_type, collation)?,
+        None => base_type,
+    };
     let mut domain = new_domain_type(
         domain_name,
         typnamespace,
         ctx.connection.current_role(),
         &base_row,
-        base_typmod,
+        declared,
     );
     // The first loop of DefineDomain.
     let mut default_uses = None;
     let mut null_defined = false;
     let mut not_null = false;
-    for element in elements {
+    for element in &elements {
         match element {
             PgDomainElement::Default { .. } if default_uses.is_some() => {
                 return Err(sqlstate_error(
@@ -1338,16 +1486,21 @@ fn emit_create_domain(
             }
             PgDomainElement::Check { .. } => {}
             PgDomainElement::Refused { sqlstate, message } => {
-                return Err(sqlstate_error(sqlstate, *message, None))
+                return Err(sqlstate_error(*sqlstate, *message, None))
             }
         }
     }
     domain.typnotnull = not_null;
+    // DefineDomain starts with the DEFAULT of the base type, which a DEFAULT element replaces.
+    let default_uses = match default_uses {
+        Some(uses) => uses,
+        None => inherit_default(ctx, namespace, &mut domain, &base_row)?,
+    };
     // The second loop of DefineDomain: the constraints, in statement order.
     let constraint_names = std::cell::OnceCell::new();
     let mut constraints: Vec<DomainConstraint> = Vec::new();
     let mut check_uses = Vec::new();
-    for element in elements {
+    for element in &elements {
         let (written_name, check, label) = match element {
             PgDomainElement::NotNull { name, .. } => (name, None, "not_null"),
             PgDomainElement::Check {
@@ -1388,16 +1541,15 @@ fn emit_create_domain(
         };
         let check = match check {
             Some(condition) => {
-                let expr = domain_check_expr(condition, &domain)?;
-                check_uses.push(crate::depends::ExpressionUses::of(
-                    ctx.analyze_new_expression(
-                        namespace,
-                        turso_core::AnalyzedExpression::DomainCheck,
-                        &expr,
-                    )?,
-                    // A domain CHECK reads no column.
-                    &ColumnNumbers::default(),
-                )?);
+                let expr = domain_check_expr(condition, &domain, &state.types)?;
+                let analyzed = ctx.analyze_new_expression(
+                    namespace,
+                    turso_core::AnalyzedExpression::DomainCheck,
+                    &expr,
+                )?;
+                // A domain CHECK reads no column.
+                let stored = NodeTree::of_analyzed(analyzed, &[], &ColumnNumbers::default())?;
+                check_uses.push(crate::depends::ExpressionUses::of(&stored));
                 ctx.check_domain_constraint(expr)?;
                 Some(condition.clone())
             }
@@ -1435,11 +1587,7 @@ fn emit_create_domain(
     )?;
     // GenerateTypeDependencies: the type depends on what its DEFAULT uses.
     let address = ObjectAddress::of_type(DependOid::Register(type_oid_reg));
-    let uses = default_uses.unwrap_or_default().dependencies(
-        address,
-        DependOid::Value(0),
-        DependencyKind::Normal,
-    );
+    let uses = default_uses.dependencies(address, DependOid::Value(0), DependencyKind::Normal);
     depends::emit_dependencies(program, ctx.schema, uses)?;
 
     let constraint_oid_regs = constraints
@@ -1473,6 +1621,14 @@ fn emit_create_domain(
     Ok(())
 }
 
+/// The schema to create the type `name` in. Fails if the current role does not have CREATE on it.
+fn creation_namespace(ctx: &CmdContext<'_>, name: &PgTypeName) -> turso_core::Result<NamespaceId> {
+    let (schema, namespace) =
+        crate::sql_functions::creation_namespace(ctx.connection, name.schema.as_deref(), "a type")?;
+    check_schema_privilege(ctx.connection, &schema, turso_core::ast::Privilege::Create)?;
+    Ok(namespace)
+}
+
 fn conflicting_null_constraints() -> LimboError {
     sqlstate_error(
         ERRCODE_SYNTAX_ERROR,
@@ -1482,7 +1638,10 @@ fn conflicting_null_constraints() -> LimboError {
 }
 
 /// The stored form of `pg_type.typdefaultbin`.
-// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin.
+// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin. The tree is already
+// converted to the base type, so the checks of `d1` run first for the DEFAULT of `d2 AS d1`. Here
+// the DEFAULT is converted only to `d2`, so the error names `d2`, and a NOT NULL of `d2` fails
+// before a CHECK of `d1`.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDomainDefault {
@@ -1497,6 +1656,26 @@ struct StoredDomainDefault {
 }
 
 impl StoredDomainDefault {
+    /// The DEFAULT of the type `row`. None when it has none.
+    fn of_type(row: &PgType<&str>) -> Option<Self> {
+        let text = row.typdefault?;
+        if PgType::by_oid(row.oid).is_some() {
+            // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault,
+            // which PostgreSQL printed from it, is parsed again. Example:
+            // `CURRENT_TIMESTAMP(2)` of information_schema.time_stamp.
+            return Some(Self {
+                domaindefault: text.to_string(),
+                basetype: row.typbasetype,
+                basetypmod: row.typtypmod,
+                basecollation: row.typcollation,
+            });
+        }
+        let stored = row
+            .typdefaultbin
+            .expect("a domain with typdefault has typdefaultbin");
+        Some(serde_json::from_str(stored).expect("typdefaultbin of a domain is its stored form"))
+    }
+
     fn expr(&self) -> turso_core::Result<ast::Expr> {
         turso_pg_parser::type_stmt::domain_default(&self.domaindefault).map_err(sql_parse_error)
     }
@@ -1521,6 +1700,18 @@ impl StoredDomainDefault {
             collation: ast::CollationId(self.basecollation),
         });
         column
+    }
+
+    /// The DEFAULT bound and typed for the domain `domain_name`, which a new statement stores.
+    fn analyze(
+        &self,
+        ctx: &CmdContext<'_>,
+        namespace: NamespaceId,
+        domain_name: &str,
+    ) -> turso_core::Result<ast::Expr> {
+        let column = self.column(domain_name);
+        let what = turso_core::AnalyzedExpression::Default(&column);
+        ctx.analyze_new_expression(namespace, what, &self.expr()?)
     }
 
     /// The DEFAULT as PostgreSQL prints it.
@@ -1554,19 +1745,48 @@ fn set_domain_default(
         basetypmod: domain.typtypmod,
         basecollation: domain.typcollation,
     };
-    let expr = default.expr()?;
-    let column = default.column(&domain.typname);
-    ctx.check_domain_default(expr.clone(), &column)?;
-    let what = turso_core::AnalyzedExpression::Default(&column);
-    let analyzed = ctx.analyze_new_expression(namespace, what, &expr)?;
+    ctx.check_domain_default(default.expr()?, &default.column(&domain.typname))?;
+    let analyzed = default.analyze(ctx, namespace, &domain.typname)?;
     if is_null_constant(&analyzed) {
         return Ok(crate::depends::ExpressionUses::default());
     }
-    domain.typdefault = Some(default.print(ctx.connection, crate::ruleutils::PrintMode::ONE_LINE)?);
+    let text = default.print(ctx.connection, crate::ruleutils::PrintMode::ONE_LINE)?;
+    store_domain_default(domain, &default, text, analyzed)
+}
+
+/// Gives `domain` the DEFAULT of its base type, and returns what that uses. Example: a column of
+/// `d2` gets 7 after `CREATE DOMAIN d1 AS int DEFAULT 7` and `CREATE DOMAIN d2 AS d1`.
+fn inherit_default(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    domain: &mut StoredType,
+    base: &PgType<&str>,
+) -> turso_core::Result<crate::depends::ExpressionUses> {
+    let Some(default) = StoredDomainDefault::of_type(base) else {
+        return Ok(crate::depends::ExpressionUses::default());
+    };
+    let text = base.typdefault.expect("a type with a DEFAULT has its text");
+    let analyzed = default.analyze(ctx, namespace, &domain.typname)?;
+    // PostgreSQL copies the text. Printing it again could give another text, because a printed
+    // name has its schema only when the current search_path does not find it.
+    store_domain_default(domain, &default, text.to_string(), analyzed)
+}
+
+/// Sets `typdefault` and `typdefaultbin` of `domain`, and returns what the DEFAULT uses.
+/// - `text`: `default` as PostgreSQL prints it.
+/// - `analyzed`: `default` after [`StoredDomainDefault::analyze`].
+fn store_domain_default(
+    domain: &mut StoredType,
+    default: &StoredDomainDefault,
+    text: String,
+    analyzed: ast::Expr,
+) -> turso_core::Result<crate::depends::ExpressionUses> {
+    domain.typdefault = Some(text);
     domain.typdefaultbin =
-        Some(serde_json::to_string(&default).expect("strings and numbers serialize"));
+        Some(serde_json::to_string(default).expect("strings and numbers serialize"));
     // A DEFAULT reads no column.
-    crate::depends::ExpressionUses::of(analyzed, &ColumnNumbers::default())
+    let stored = NodeTree::of_analyzed(analyzed, &[], &ColumnNumbers::default())?;
+    Ok(crate::depends::ExpressionUses::of(&stored))
 }
 
 /// Whether `expr` is a NULL constant, as the DEFAULT `NULL` of a domain over int is.
@@ -1575,8 +1795,9 @@ fn is_null_constant(expr: &ast::Expr) -> bool {
         if matches!(**typed, ast::Typed::Const { value: ast::Datum::Null, .. }))
 }
 
-/// The domain's constraints for the typer. Checks are sorted by name, as in
-/// PostgreSQL's type cache.
+/// The constraints that a value of `domain` must pass, as `load_domaintype_info` collects them:
+/// those of `domain` and of each domain under it. The checks of a base domain come before
+/// those of the domain over it, and the checks of one domain are sorted by name.
 pub(crate) fn domain_constraints(
     types: &TypeCatalog,
     domain: Oid,
@@ -1588,50 +1809,34 @@ pub(crate) fn domain_constraints(
         .by_oid(domain)
         .filter(|stored| stored.typtype == 'd')
         .unwrap_or_else(|| panic!("a CoerceToDomain node names the domain {domain}"));
-    assert!(
-        types
-            .by_oid(stored.typbasetype)
-            .is_none_or(|base| base.typtype != 'd'),
-        "CREATE DOMAIN refuses a domain over a domain"
-    );
+    let mut constraints = if types.user_or_builtin(stored.typbasetype).typtype == 'd' {
+        domain_constraints(types, stored.typbasetype)?
+    } else {
+        turso_core::dialect::DomainConstraints {
+            not_null: false,
+            checks: Vec::new(),
+        }
+    };
+    constraints.not_null |= stored.typnotnull;
     // FIXME(pg-catalog): PostgreSQL stores a check as a tree with oids. Here each
     // statement parses the text and binds the names again.
-    let checks = types
-        .domain_constraints(domain)
-        .iter()
-        .filter_map(|constraint| {
-            let condition = constraint.check.as_deref()?;
-            Some(domain_check_expr(condition, stored).map(|expr| {
-                turso_core::dialect::DomainCheck {
-                    name: constraint.name.clone(),
-                    expr,
-                }
-            }))
-        })
-        .collect::<turso_core::Result<_>>()?;
-    Ok(turso_core::dialect::DomainConstraints {
-        not_null: stored.typnotnull,
-        checks,
-    })
+    for constraint in types.domain_constraints(domain) {
+        let Some(condition) = constraint.check.as_deref() else {
+            continue;
+        };
+        constraints.checks.push(turso_core::dialect::DomainCheck {
+            name: constraint.name.clone(),
+            expr: domain_check_expr(condition, stored, types)?,
+        });
+    }
+    Ok(constraints)
 }
 
 /// Port of `get_typdefault`: the unbound DEFAULT of a type. None when it has no DEFAULT.
 pub(crate) fn type_default(types: &TypeCatalog, ty: Oid) -> turso_core::Result<Option<ast::Expr>> {
-    if let Some(builtin) = PgType::by_oid(ty) {
-        // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault, which
-        // PostgreSQL printed from it, is parsed again. Example: `CURRENT_TIMESTAMP(2)` of
-        // information_schema.time_stamp.
-        return builtin
-            .typdefault
-            .map(|text| turso_pg_parser::type_stmt::domain_default(text).map_err(sql_parse_error))
-            .transpose();
-    }
-    let Some(stored) = types.by_oid(ty).and_then(|ty| ty.typdefaultbin.as_deref()) else {
-        return Ok(None);
-    };
-    let default: StoredDomainDefault =
-        serde_json::from_str(stored).expect("typdefaultbin of a domain is its stored form");
-    default.expr().map(Some)
+    StoredDomainDefault::of_type(&types.user_or_builtin(ty))
+        .map(|default| default.expr())
+        .transpose()
 }
 
 /// The DEFAULT of a domain as PostgreSQL prints it. None when `stored` is not a value of
@@ -1652,10 +1857,7 @@ fn builtin_domain_constraints(
     assert_eq!(domain.typtype, 'd', "a CoerceToDomain node names a domain");
     // FIXME(pg-catalog): built-in domain CHECKs are only in conbin, which nothing
     // here reads.
-    if turso_pg_catalog::PG_CONSTRAINT
-        .iter()
-        .any(|constraint| constraint.contypid == domain.oid)
-    {
+    if builtin_domain_has_check(domain.oid) {
         return Err(LimboError::NotSupported(format!(
             "a value of the domain {} is not supported",
             domain.typname
@@ -1667,19 +1869,24 @@ fn builtin_domain_constraints(
     })
 }
 
-/// The unbound CHECK condition, with `VALUE` typed as the domain's base type.
+/// The unbound CHECK condition, with `VALUE` typed as the domain's base type. `types` has the
+/// base type when a user made it.
 pub(crate) fn domain_check_expr(
     condition: &str,
     domain: &StoredType,
+    types: &TypeCatalog,
 ) -> turso_core::Result<turso_core::ast::Expr> {
     use turso_core::ast;
     let mut expr = turso_pg_parser::type_stmt::domain_check(condition).map_err(sql_parse_error)?;
+    // domainAddCheckConstraint: VALUE has the collation of the base type, not the one of the
+    // COLLATE clause of the domain.
+    let base_collation = types.user_or_builtin(domain.typbasetype).typcollation;
     let value = ast::Typed::CoerceToDomainValue {
         ty: ast::DialectType {
             id: ast::TypeId(domain.typbasetype),
             modifier: ast::TypeMod(domain.typtypmod),
         },
-        collation: ast::CollationId(domain.typcollation),
+        collation: ast::CollationId(base_collation),
     };
     turso_core::walk_expr_mut(&mut expr, &mut |node: &mut ast::Expr| {
         if matches!(node, ast::Expr::Id(name) if name.as_str() == "value") {
@@ -1690,35 +1897,49 @@ pub(crate) fn domain_check_expr(
     Ok(expr)
 }
 
-/// DROP TYPE: checks each type's owner and dependents, then deletes its rows.
+/// DROP TYPE: deletes the rows of the types. As in PostgreSQL, first finds all the names and checks
+/// the owners, and then reports the first type, in the order of the names, that cannot be dropped.
 fn emit_drop_types(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     state: &SchemaState,
-    names: &[PgTypeName],
+    names: &[turso_core::ast::Type],
     if_exists: bool,
     cascade: bool,
     domain: bool,
-) -> turso_core::Result<()> {
-    let mut dropped: Vec<&StoredType> = Vec::new();
+) -> turso_core::Result<CatalogEffect> {
+    let mut found: Vec<FoundType<'_>> = Vec::new();
     for name in names {
-        let Some(found) = find_type(ctx.connection, state, name, if_exists)? else {
+        let Some(ty) = find_type(ctx.connection, state, name, if_exists)? else {
             continue;
         };
-        let is_domain = matches!(found, FoundType::User(stored) if stored.typtype == 'd');
+        let is_domain = matches!(ty, FoundType::User(stored) if stored.typtype == 'd');
         if domain && !is_domain {
             // get_object_address_type: TypeNameToString of the written name.
-            let written = match &name.schema {
-                Some(schema) => format!("{schema}.{}", name.name),
-                None => name.name.clone(),
-            };
             return Err(sqlstate_error(
                 ERRCODE_WRONG_OBJECT_TYPE,
-                format!("\"{written}\" is not a domain"),
+                format!(
+                    "\"{}\" is not a domain",
+                    crate::typing::type_name_to_string(name)
+                ),
                 None,
             ));
         }
-        let stored = match found {
+        if let FoundType::User(stored) = ty {
+            check_owner(ctx.connection, ctx.schema, state, stored)?;
+        }
+        found.push(ty);
+    }
+    let named: Vec<Address> = found
+        .iter()
+        .map(|ty| match ty {
+            FoundType::User(stored) => type_address(stored.oid),
+            FoundType::Builtin(oid) => type_address(*oid),
+        })
+        .collect();
+    let mut dropped: Vec<&StoredType> = Vec::new();
+    for ty in found {
+        let stored = match ty {
             FoundType::User(stored) => stored,
             FoundType::Builtin(oid) => {
                 return Err(sqlstate_error(
@@ -1731,8 +1952,17 @@ fn emit_drop_types(
                 ))
             }
         };
-        check_owner(ctx.connection, ctx.schema, state, stored)?;
         if is_array_of_its_element(state, stored) {
+            // CASCADE of an earlier name can reach the element, and then the array type goes with it.
+            let earlier: Vec<Address> = dropped.iter().map(|ty| type_address(ty.oid)).collect();
+            let goes_with_an_earlier_type = state
+                .depends
+                .dependents(&earlier)
+                .parts
+                .contains(&type_address(stored.oid));
+            if named.contains(&type_address(stored.typelem)) || goes_with_an_earlier_type {
+                continue;
+            }
             let element = format_type(ctx.connection, state, stored.typelem)?;
             return Err(dialect_error(
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -1744,7 +1974,7 @@ fn emit_drop_types(
                 Some(format!("You can drop type {element} instead.")),
             ));
         }
-        if stored.typrelid != 0 {
+        if state.types.is_row_type_of_relation(stored) {
             // A row type belongs to its relation, so only the relation can drop it.
             let relation = crate::depends::relation_description(
                 ctx.connection,
@@ -1765,15 +1995,21 @@ fn emit_drop_types(
             dropped.push(stored);
         }
     }
-    for stored in &dropped {
-        check_no_dependents(ctx.connection, state, stored, cascade)?;
-    }
     if dropped.is_empty() {
-        return Ok(());
+        return Ok(CatalogEffect::ChangesNothing);
     }
+    let dropped = with_dependent_domains(ctx.connection, state, &named, dropped, cascade)?;
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     for stored in dropped {
+        if state.types.is_composite_relation(stored.typrelid) {
+            let class = state
+                .classes
+                .get_by_oid(i64::from(stored.typrelid))
+                .expect("a composite type has a class row");
+            crate::classes::emit_drop_composite_type(program, ctx, class)?;
+            continue;
+        }
         // Labels and domain constraints go with the type.
         for label in state.types.labels(stored.oid) {
             let row = emit_seek(program, &enums, label.oid);
@@ -1796,7 +2032,7 @@ fn emit_drop_types(
         emit_delete_type_dependencies(program, ctx.schema, stored)?;
         emit_catalog_apply(program, TypeDropped { oid: stored.oid }, vec![]);
     }
-    Ok(())
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
 /// ALTER TYPE ... ADD VALUE.
@@ -1808,14 +2044,14 @@ fn emit_add_enum_value(
     label: &str,
     neighbor: Option<(&str, bool)>,
     if_not_exists: bool,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<CatalogEffect> {
     let stored = find_enum_to_alter(ctx, state, name)?;
     check_label_length(label)?;
     let labels = state.types.labels(stored.oid);
     if labels.iter().any(|existing| existing.label == label) {
         // FIXME(pg-notice): PostgreSQL sends a "skipping" NOTICE. The frontend sends no notices.
         if if_not_exists {
-            return Ok(());
+            return Ok(CatalogEffect::ChangesNothing);
         }
         return Err(label_exists(label));
     }
@@ -1851,7 +2087,7 @@ fn emit_add_enum_value(
         },
         vec![oid_reg],
     );
-    Ok(())
+    Ok(CatalogEffect::ChangesCatalog)
 }
 
 /// Workaround: fails when an index key has this enum's type, or a domain over it.
@@ -2002,7 +2238,14 @@ fn find_enum_to_alter<'a>(
     state: &'a SchemaState,
     name: &PgTypeName,
 ) -> turso_core::Result<&'a StoredType> {
-    let found = find_type(ctx.connection, state, name, false)?
+    // ALTER TYPE names the type with any_name, which has no array bounds and no modifiers.
+    let written = turso_core::ast::Type {
+        namespace: name.schema.clone(),
+        name: name.name.clone(),
+        size: None,
+        array_dimensions: 0,
+    };
+    let found = find_type(ctx.connection, state, &written, false)?
         .expect("a type lookup without IF EXISTS finds a type or fails");
     let not_an_enum = |oid: Oid| -> turso_core::Result<&'a StoredType> {
         Err(sqlstate_error(
@@ -2118,7 +2361,7 @@ fn refuse_stored_expressions_with_label(
             let Some(condition) = constraint.check.as_deref() else {
                 continue;
             };
-            let condition = domain_check_expr(condition, domain)?;
+            let condition = domain_check_expr(condition, domain, &state.types)?;
             let owner = format!(
                 "constraint {} of domain {}",
                 constraint.name, domain.typname
@@ -2154,57 +2397,32 @@ enum FoundType<'a> {
     Builtin(Oid),
 }
 
-/// The type that DROP TYPE names. None when it is missing and `if_exists` is set.
+/// The type that DROP TYPE or ALTER TYPE names, as `LookupTypeName` finds it: `t[]` names the
+/// array type of `t`, and a type modifier goes to the typmodin function of the type. None when
+/// it is missing and `if_exists` is set.
 fn find_type<'a>(
     conn: &Connection,
     state: &'a SchemaState,
-    name: &PgTypeName,
+    written: &turso_core::ast::Type,
     if_exists: bool,
 ) -> turso_core::Result<Option<FoundType<'a>>> {
-    let builtin = || {
-        Builtins
-            .type_by_name(&name.name, PG_CATALOG_NAMESPACE)
-            .map(FoundType::Builtin)
-    };
-    let found = match name.schema.as_deref() {
-        Some("pg_catalog") => builtin(),
-        Some(schema) => match lookup_explicit_namespace(conn, schema, if_exists)? {
-            Some(namespace) => state
-                .types
-                .by_name(pg_namespace_oid(namespace), &name.name)
-                .map(FoundType::User),
-            None => return Ok(None),
-        },
-        // The root namespace of main is pg_catalog, at its place in the search_path.
-        None => conn
-            .search_order_with_catalog()
-            .into_iter()
-            .filter(|namespace| namespace.database_id == MAIN_DB_ID)
-            .find_map(|namespace| {
-                if namespace.id.is_root() {
-                    builtin()
-                } else {
-                    state
-                        .types
-                        .by_name(pg_namespace_oid(namespace.id), &name.name)
-                        .map(FoundType::User)
-                }
-            }),
-    };
-    match found {
-        Some(found) => Ok(Some(found)),
+    let typer = state
+        .typer()
+        .role_typer(conn.current_role(), crate::typer::session_search_path(conn));
+    match typer.lookup_type_name(written, if_exists)? {
+        Some((row, _)) => Ok(Some(match state.types.by_oid(row.oid) {
+            Some(stored) => FoundType::User(stored),
+            None => FoundType::Builtin(row.oid),
+        })),
         None if if_exists => Ok(None),
-        None => {
-            let written = match &name.schema {
-                Some(schema) => format!("{schema}.{}", name.name),
-                None => name.name.clone(),
-            };
-            Err(sqlstate_error(
-                ERRCODE_UNDEFINED_OBJECT,
-                format!("type \"{written}\" does not exist"),
-                None,
-            ))
-        }
+        None => Err(sqlstate_error(
+            ERRCODE_UNDEFINED_OBJECT,
+            format!(
+                "type \"{}\" does not exist",
+                crate::typing::type_name_to_string(written)
+            ),
+            None,
+        )),
     }
 }
 
@@ -2287,45 +2505,116 @@ fn check_owner(
     ))
 }
 
-/// Fails as PostgreSQL does when the rows of pg_depend say that another
-/// object depends on the type `stored` or on its array type: with 2BP01, or
-/// with 0A000 for CASCADE, which would drop the other objects too.
-fn check_no_dependents(
+/// The types that DROP TYPE of the types `dropped` deletes: `dropped`, and with CASCADE the
+/// domains that depend on them in pg_depend. Without CASCADE, fails with 2BP01 when another
+/// object depends on one of them. With CASCADE, fails with 0A000 when an object that is not a
+/// domain depends on one of them. `named` has each name of the statement, also an array type and
+/// a type that is named twice, because PostgreSQL chooses the text of the error by their number.
+fn with_dependent_domains<'a>(
     conn: &Connection,
-    state: &SchemaState,
-    stored: &StoredType,
+    state: &'a SchemaState,
+    named: &[Address],
+    mut dropped: Vec<&'a StoredType>,
     cascade: bool,
-) -> turso_core::Result<()> {
-    let type_address = |oid: Oid| Address::whole(i64::from(PgType::OID), i64::from(oid));
-    let dependents = state.depends.dependents(&[type_address(stored.oid)]);
-    let name = format_type(conn, state, stored.oid)?;
-    if dependents.normal.is_empty() {
-        let constraints = state.types.domain_constraints(stored.oid);
-        assert!(
-            dependents.parts.iter().all(|part| {
-                *part == type_address(stored.typarray)
-                    || part.catalog_oid == i64::from(PgConstraint::OID)
-                        && constraints
-                            .iter()
-                            .any(|constraint| i64::from(constraint.oid) == part.oid)
-            }),
-            "only the array type and the constraints of a domain go with it: {:?}",
-            dependents.parts
-        );
+) -> turso_core::Result<Vec<&'a StoredType>> {
+    let targets: Vec<Address> = dropped
+        .iter()
+        .map(|stored| type_address(stored.oid))
+        .collect();
+    let mut dependents = state.depends.dependents(&targets);
+    depends::ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
+    let as_domain = |object: Address| {
+        if object.catalog_oid != i64::from(PgType::OID) {
+            return None;
+        }
+        let oid = Oid::try_from(object.oid).expect("the oid of a type is an oid");
+        state
+            .types
+            .by_oid(oid)
+            .filter(|stored| stored.typtype == 'd')
+    };
+    // None when an object that is not a domain depends on the types.
+    let domains: Option<Vec<&StoredType>> = dependents
+        .normal
+        .iter()
+        .map(|(object, _)| as_domain(*object))
+        .collect();
+    // DROP SCHEMA ... CASCADE runs this statement in a removal scope, and replaces a 2BP01 error
+    // with an error that names the schema.
+    if !cascade || (domains.is_none() && conn.removal_scope().is_some()) {
+        depends::refuse_drop_with_dependents(conn, state, named, &dependents)?;
     }
-    if cascade && !dependents.normal.is_empty() {
+    let Some(domains) = domains else {
+        // FIXME(pg-depend): PostgreSQL drops each object that depends on the type. Here
+        // CASCADE drops only domains. The drop of a column, a default, a constraint and the
+        // other kinds of objects replaces this refusal.
         let objects = dependents
             .normal
             .iter()
-            .map(|(object, _)| crate::depends::object_description(conn, state, *object))
+            .map(|(object, _)| depends::object_description(conn, state, *object))
+            .collect::<turso_core::Result<Vec<_>>>()?;
+        let names = dropped
+            .iter()
+            .map(|stored| format_type(conn, state, stored.oid))
             .collect::<turso_core::Result<Vec<_>>>()?;
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!("DROP TYPE {name} of a type that other objects may depend on is not supported"),
+            format!(
+                "DROP TYPE {} of a type that other objects may depend on is not supported",
+                names.join(", ")
+            ),
             Some(objects.join("\n")),
         ));
-    }
-    crate::depends::refuse_drop_with_dependents(conn, state, &format!("type {name}"), &dependents)
+    };
+    dropped.extend(domains);
+    assert!(
+        dependents
+            .parts
+            .iter()
+            .all(|part| dropped.iter().any(|stored| goes_with(state, stored, part))),
+        "only the array types, the classes of composite types and the constraints of domains go \
+         with the types: {:?}",
+        dependents.parts
+    );
+    Ok(dropped)
+}
+
+/// Whether the object `part` goes with the type `stored` when a DROP drops it: its array type, the
+/// class of a composite type, or a constraint of a domain.
+fn goes_with(state: &SchemaState, stored: &StoredType, part: &Address) -> bool {
+    *part == type_address(stored.typarray)
+        || state.types.is_composite_relation(stored.typrelid)
+            && *part == Address::whole(i64::from(PgClass::OID), i64::from(stored.typrelid))
+        || part.catalog_oid == i64::from(PgConstraint::OID)
+            && state
+                .types
+                .domain_constraints(stored.oid)
+                .iter()
+                .any(|constraint| i64::from(constraint.oid) == part.oid)
+}
+
+/// The names of the types that DROP SCHEMA drops in `namespace`, each after the types of the
+/// schema that depend on it.
+pub(crate) fn types_in_drop_order(state: &SchemaState, namespace: Oid) -> Vec<String> {
+    let types = state.types.types_in_schema(namespace);
+    let address = |stored: &StoredType| type_address(stored.oid);
+    let targets: Vec<Address> = types.iter().map(|stored| address(stored)).collect();
+    state
+        .depends
+        .drop_order(&targets)
+        .into_iter()
+        .map(|target| {
+            let stored = types.iter().find(|stored| address(stored) == target);
+            stored
+                .expect("a target of the order is a type of the schema")
+                .typname
+                .clone()
+        })
+        .collect()
+}
+
+fn type_address(oid: Oid) -> Address {
+    Address::whole(i64::from(PgType::OID), i64::from(oid))
 }
 
 /// The `count` oids that `statement` wrote, from the values of its
@@ -2392,6 +2681,7 @@ impl CatalogApply for EnumCreated {
 struct RowTypeCreated {
     row_type: StoredType,
     array_type: StoredType,
+    composite: bool,
 }
 
 impl CatalogApply for RowTypeCreated {
@@ -2411,6 +2701,9 @@ impl CatalogApply for RowTypeCreated {
         };
         change_schema_state(schema, |state| {
             let types = Arc::make_mut(&mut state.types);
+            if self.composite {
+                types.composite_relations.insert(relation_oid);
+            }
             types.add_type(row_type)?;
             types.add_type(array_type)
         })
@@ -2611,14 +2904,19 @@ pub(crate) fn enum_type(
     }))
 }
 
-/// See [crate::functions::Session::domain_check_constraints].
-pub(crate) fn domain_check_constraints(types: &TypeCatalog, domain: Oid) -> Vec<String> {
-    types
-        .domain_constraints(domain)
+/// See [crate::functions::Session::domain_has_check].
+pub(crate) fn domain_has_check(types: &TypeCatalog, domain: Oid) -> bool {
+    builtin_domain_has_check(domain)
+        || types
+            .domain_constraints(domain)
+            .iter()
+            .any(|constraint| constraint.check.is_some())
+}
+
+fn builtin_domain_has_check(domain: Oid) -> bool {
+    turso_pg_catalog::PG_CONSTRAINT
         .iter()
-        .filter(|constraint| constraint.check.is_some())
-        .map(|constraint| constraint.name.clone())
-        .collect()
+        .any(|constraint| constraint.contypid == domain)
 }
 
 /// [enum_type] of the enum that has this label oid.

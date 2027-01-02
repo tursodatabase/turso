@@ -2873,3 +2873,74 @@ test returning-star-then-unknown-column {
 expect error {
     no such column: nosuch
 }
+
+# ============================================================================
+# RETURNING of a statement that writes at most one row
+# ============================================================================
+# The statement does not write a row
+@cross-check-integrity
+test one-row-returning-without-a-row {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, u UNIQUE, v);
+    INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20);
+    INSERT OR IGNORE INTO t VALUES (1, 'c', 30) RETURNING 'ignored id', *;
+    INSERT OR IGNORE INTO t VALUES (3, 'a', 30) RETURNING 'ignored u', *;
+    UPDATE t SET v = 30 WHERE id = 3 RETURNING 'updated id', *;
+    UPDATE t SET v = 30 WHERE u = 'c' RETURNING 'updated u', *;
+    UPDATE OR IGNORE t SET u = 'a' WHERE id = 2 RETURNING 'update ignored', *;
+    DELETE FROM t WHERE id = 3 RETURNING 'deleted id', *;
+    DELETE FROM t WHERE u = 'c' RETURNING 'deleted u', *;
+    SELECT * FROM t;
+}
+expect {
+    1|a|10
+    2|b|20
+}
+
+@cross-check-integrity
+test one-row-returning-with-a-row {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, u UNIQUE, v);
+    INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20);
+    INSERT OR IGNORE INTO t VALUES (3, 'c', 30) RETURNING *, id + v;
+    INSERT OR REPLACE INTO t VALUES (1, 'b', 40) RETURNING rowid, u, v;
+    UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v, typeof(v);
+    UPDATE t SET id = 5 WHERE u = 'c' RETURNING id, rowid;
+    DELETE FROM t WHERE id = 5 RETURNING *;
+    DELETE FROM t WHERE u = 'b' RETURNING v / 2.0;
+    CREATE TABLE d (id INTEGER PRIMARY KEY, v DEFAULT 5);
+    INSERT INTO d DEFAULT VALUES RETURNING *;
+    SELECT count(*) FROM t;
+}
+expect {
+    3|c|30|33
+    1|b|40
+    41|integer
+    5|5
+    5|c|30
+    20.5
+    1|5
+    0
+}
+
+# RETURNING has the row that the statement wrote. A trigger that changes the
+# row, and the changes that the trigger makes, come after it.
+@cross-check-integrity
+test one-row-returning-with-triggers {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, v);
+    CREATE TABLE log (x);
+    CREATE TRIGGER ai AFTER INSERT ON t BEGIN
+        UPDATE t SET v = v * 10 WHERE id = new.id;
+        INSERT INTO log VALUES ('inserted ' || new.v);
+    END;
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES ('deleted ' || old.v); END;
+    INSERT INTO t VALUES (1, 7) RETURNING v, (SELECT count(*) FROM log);
+    SELECT v FROM t;
+    DELETE FROM t WHERE id = 1 RETURNING v, (SELECT count(*) FROM log);
+    SELECT x FROM log;
+}
+expect {
+    7|0
+    70
+    70|1
+    inserted 7
+    deleted 70
+}

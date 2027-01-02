@@ -1,0 +1,251 @@
+# Aggregates over a frame whose first row moves. When a row leaves the frame, PostgreSQL takes it out
+# of the sum with the aggregate's inverse function (aggminvtransfn).
+
+@database :memory:
+
+setup moving {
+    CREATE TABLE mv (id int, g int, k int, i2 smallint, i4 int, i8 bigint, n numeric, iv interval, m money, b bool);
+    INSERT INTO mv VALUES
+        (1, 1, 1, 1, 10, 9223372036854775807, 1.00, '1 day', '1.50', true),
+        (2, 1, 1, 2, NULL, 9223372036854775807, 2.0, '2 hours', '-2.00', false),
+        (3, 1, 3, NULL, NULL, -5, 3, NULL, NULL, NULL),
+        (4, 2, 4, 32767, 2147483647, NULL, NULL, '1 mon', '1000', true),
+        (5, 2, 4, 32767, 2147483647, 7, 'NaN', '-3 days', '0.25', true),
+        (6, 2, NULL, -4, -3, 8, 4.5, '90 min', '4.00', false),
+        (7, 1, 8, 5, 6, 9, 'Infinity', 'infinity', '5.00', NULL),
+        (8, 1, 9, 6, 7, 10, 0.125, '1 year', '6.00', true);
+}
+
+@setup moving
+test window-moving-sum-and-avg-of-integers {
+    SELECT id, sum(i2) OVER w, sum(i4) OVER w, sum(i8) OVER w, avg(i2) OVER w, avg(i4) OVER w, avg(i8) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1|10|9223372036854775807|1.00000000000000000000|10.0000000000000000|9223372036854775807
+    2|3|10|18446744073709551614|1.5000000000000000|10.0000000000000000|9223372036854775807
+    3|2||9223372036854775802|2.0000000000000000||4611686018427387901
+    4|32767|2147483647|-5|32767.000000000000|2147483647.00000000|-5.0000000000000000
+    5|65534|4294967294|7|32767.000000000000|2147483647.00000000|7.0000000000000000
+    6|32763|2147483644|15|16381.500000000000|1073741822.00000000|7.5000000000000000
+    7|1|3|17|0.50000000000000000000|1.5000000000000000|8.5000000000000000
+    8|11|13|19|5.5000000000000000|6.5000000000000000|9.5000000000000000
+}
+
+# A frame with no rows left gives 0 for count and NULL for sum.
+@setup moving
+test window-moving-count {
+    SELECT id, count(*) OVER w, count(i4) OVER w, sum(i4) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) ORDER BY id;
+}
+expect {
+    1|2|1|2147483647
+    2|2|2|4294967294
+    3|2|2|2147483644
+    4|2|2|3
+    5|2|2|13
+    6|1|1|7
+    7|0|0|
+    8|0|0|
+}
+
+# An infinite value leaves the sum again.
+@setup moving
+test window-moving-interval-money-and-bool {
+    SELECT id, sum(iv) OVER w, avg(iv) OVER w, sum(m) OVER w, bool_and(b) OVER w, bool_or(b) OVER w, every(b) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1 day|1 day|$1.50|t|t|t
+    2|1 day 02:00:00|13:00:00|-$0.50|f|t|f
+    3|02:00:00|02:00:00|-$2.00|f|f|f
+    4|1 mon|1 mon|$1,000.00|t|t|t
+    5|1 mon -3 days|14 days -12:00:00|$1,000.25|t|t|t
+    6|-3 days +01:30:00|-1 days -11:15:00|$4.25|f|t|f
+    7|infinity|infinity|$9.00|f|f|f
+    8|infinity|infinity|$11.00|t|t|t
+}
+
+@setup moving
+test window-moving-variance {
+    SELECT id, variance(i2) OVER w, var_pop(i4) OVER w, stddev(i8) OVER w, stddev_pop(n) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id;
+}
+expect {
+    1||0||0
+    2|0.50000000000000000000|0|0|0.50000000000000000000
+    3|0.50000000000000000000|0|5325116328314171703|0.81649658092772603273
+    4|536772612.50000000|0|6521908912666391109|0.50000000000000000000
+    5|0|0|8.4852813742385703|NaN
+    6|357979480.33333333|1024819117114960556|0.70710678118654752440|NaN
+    7|357881194.33333333|1024819112819993274|1.00000000000000000000|NaN
+    8|30.3333333333333333|20.2222222222222222|1.00000000000000000000|NaN
+}
+
+# When 1.00 leaves, 2.0 is left, and its sum must have one decimal and not two. The inverse function
+# cannot know that, so it returns NULL, and the sum starts again.
+@setup moving
+test window-moving-numeric-that-starts-again {
+    SELECT id, n, sum(n) OVER w, avg(n) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1.00|1.00|1.00000000000000000000
+    2|2.0|3.00|1.5000000000000000
+    3|3|5.0|2.5000000000000000
+    4||3|3.0000000000000000
+    5|NaN|NaN|NaN
+    6|4.5|NaN|NaN
+    7|Infinity|Infinity|Infinity
+    8|0.125|Infinity|Infinity
+}
+
+# Only sum(n) starts again. The other two must not count a row twice.
+@setup moving
+test window-moving-numeric-that-starts-again-beside-other-aggregates {
+    SELECT id, sum(n) OVER w, sum(i2) OVER w, count(*) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1.00|1|1
+    2|3.00|3|2
+    3|5.0|2|2
+    4|3|32767|2
+    5|NaN|65534|2
+    6|NaN|32763|2
+    7|Infinity|1|2
+    8|Infinity|11|2
+}
+
+@setup moving
+test window-moving-aggregate-with-filter {
+    SELECT id, sum(n) FILTER (WHERE b) OVER w, count(*) FILTER (WHERE i4 > 6) OVER w, sum(i2) FILTER (WHERE false) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1.00|1|
+    2|1.00|1|
+    3|1.00|1|
+    4||1|
+    5|NaN|2|
+    6|NaN|2|
+    7|NaN|1|
+    8|0.125|1|
+}
+
+@setup moving
+test window-moving-aggregate-by-groups-and-range {
+    SELECT id, k, sum(n) OVER (ORDER BY k GROUPS 1 PRECEDING), sum(i2) OVER (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING),
+           sum(n) OVER (ORDER BY k RANGE 2 PRECEDING), avg(i2) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING)
+    FROM mv ORDER BY id;
+}
+expect {
+    1|1|3.00|3|3.00|32767.000000000000
+    2|1|3.00|3|3.00|32767.000000000000
+    3|3|6.00|65534|6.00|32767.000000000000
+    4|4|NaN|65539|NaN|
+    5|4|NaN|65539|NaN|
+    6||4.625|-4|4.5|-4.0000000000000000
+    7|8|NaN|11|Infinity|6.0000000000000000
+    8|9|Infinity|2|Infinity|
+}
+
+@setup moving
+test window-moving-aggregate-per-partition {
+    SELECT id, g, sum(n) OVER w, sum(i2) OVER w
+    FROM mv WINDOW w AS (PARTITION BY g ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1|1.00|1
+    2|1|3.00|3
+    3|1|5.0|2
+    4|2||32767
+    5|2|NaN|65534
+    6|2|NaN|32763
+    7|1|Infinity|5
+    8|1|Infinity|11
+}
+
+@setup moving
+test window-moving-aggregate-with-exclude {
+    SELECT id, sum(n) OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE CURRENT ROW), sum(n) OVER (ORDER BY id ROWS 1 PRECEDING EXCLUDE NO OTHERS)
+    FROM mv ORDER BY id;
+}
+expect {
+    1||1.00
+    2|1.00|3.00
+    3|3.00|5.0
+    4|5.0|3
+    5|3|NaN
+    6|NaN|NaN
+    7|NaN|Infinity
+    8|Infinity|Infinity
+}
+
+# max has no inverse function, so it looks at the whole frame again. sum does not.
+@setup moving
+test window-moving-aggregate-beside-max {
+    SELECT id, sum(i2) OVER w, max(i2) OVER w, first_value(i2) OVER w, max(n) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1|1|1|1.00
+    2|3|2|1|2.0
+    3|3|2|1|3
+    4|32769|32767|2|3
+    5|65534|32767||NaN
+    6|65530|32767|32767|NaN
+    7|32768|32767|32767|NaN
+    8|7|6|-4|Infinity
+}
+
+@setup moving
+test window-moving-aggregate-with-a-subquery {
+    SELECT id, sum(i2 * (SELECT 2)) OVER w, count(*) FILTER (WHERE i2 IN (SELECT i2 FROM mv WHERE id < 5)) OVER w
+    FROM mv WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|2|1
+    2|6|2
+    3|4|1
+    4|65534|1
+    5|131068|2
+    6|65526|1
+    7|2|0
+    8|22|0
+}
+
+# A row that FILTER drops must not compute the argument, also not when the row leaves the frame.
+test window-moving-sum-with-an-argument-that-fails-for-a-filtered-row {
+    SELECT id, sum(6 / a) FILTER (WHERE a <> 0) OVER (ORDER BY id ROWS 1 PRECEDING), sum(a) OVER (ORDER BY id ROWS 1 PRECEDING)
+    FROM (VALUES (1, 0), (2, 1), (3, 2), (4, 0), (5, 3)) t(id, a) ORDER BY id;
+}
+expect {
+    1||0
+    2|6|1
+    3|9|3
+    4|3|2
+    5|2|3
+}
+
+test window-moving-sum-with-an-argument-that-fails-for-a-row-in-no-frame {
+    SELECT id, sum(6 / a) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING), first_value(id) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE NO OTHERS)
+    FROM (VALUES (1, 0), (2, 1), (3, 2), (4, 3)) t(id, a) ORDER BY id;
+}
+expect {
+    1|9|2
+    2|5|3
+    3|2|4
+    4||
+}
+
+test window-moving-aggregate-next-to-a-window-function-in-one-frame {
+    SELECT a, sum(a) OVER w, max(a) OVER w, first_value(a) OVER w, nth_value(a, 2) OVER w FROM (VALUES (1), (2), (3), (4)) t(a)
+    WINDOW w AS (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) ORDER BY a;
+}
+expect {
+    1|1|1|1|
+    2|3|2|1|2
+    3|5|3|2|3
+    4|7|4|3|4
+}

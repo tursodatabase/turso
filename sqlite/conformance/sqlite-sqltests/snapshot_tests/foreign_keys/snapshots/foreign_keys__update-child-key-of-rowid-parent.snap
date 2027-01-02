@@ -21,25 +21,25 @@ addr  opcode       p1  p2  p3  p4        p5  comment
    4  IsNull        2  26   0             0  if (r[2]==NULL) goto 26
    5  Null          0   3   0             0  r[3]=NULL
    6  Affinity      3   2   0             0  r[3..5] = D, D
-   7  FkIfZero     17   0   0             0
-   8  Column        0   1   5             0  r[5]=c_rowid.pid
-   9  IsNull        5  17   0             0  if (r[5]==NULL) goto 17
-  10  OpenRead      1   2   0  k(2,B,B)   0  =p_rowid, root=2, iDb=0
-  11  Copy          5   6   0             0  r[6]=r[5]
-  12  MustBeInt     6  15   0             0
-  13  NotExists     1  15   6             0
-  14  Goto          0  17   0             0
-  15  FkIfZero     17   0   0             0
-  16  FkCounter    -1   0   0             0
-  17  IsNull        4  24   0             0  if (r[4]==NULL) goto 24
-  18  OpenRead      2   2   0  k(2,B,B)   0  =p_rowid, root=2, iDb=0
-  19  Copy          4   7   0             0  r[7]=r[4]
-  20  MustBeInt     7  23   0             0
-  21  NotExists     2  23   7             0
-  22  Goto          0  24   0             0
-  23  FkCounter     1   0   0             0
-  24  MakeRecord    3   2   8             0  r[8]=mkrec(r[3..4])
-  25  Insert        0   8   2  c_rowid    0  intkey=r[2] data=r[8]
+   7  MakeRecord    3   2   5             0  r[5]=mkrec(r[3..4])
+   8  FkIfZero     18   0   0             0
+   9  Column        0   1   6             0  r[6]=c_rowid.pid
+  10  IsNull        6  18   0             0  if (r[6]==NULL) goto 18
+  11  OpenRead      1   2   0  k(2,B,B)   0  =p_rowid, root=2, iDb=0
+  12  Copy          6   7   0             0  r[7]=r[6]
+  13  MustBeInt     7  16   0             0
+  14  NotExists     1  16   7             0
+  15  Goto          0  18   0             0
+  16  FkIfZero     18   0   0             0
+  17  FkCounter    -1   0   0             0
+  18  IsNull        4  25   0             0  if (r[4]==NULL) goto 25
+  19  OpenRead      2   2   0  k(2,B,B)   0  =p_rowid, root=2, iDb=0
+  20  Copy          4   8   0             0  r[8]=r[4]
+  21  MustBeInt     8  24   0             0
+  22  NotExists     2  24   8             0
+  23  Goto          0  25   0             0
+  24  FkCounter     1   0   0             0
+  25  Insert        0   5   2  c_rowid    0  intkey=r[2] data=r[5]
   26  Halt          0   0   0             0
   27  Transaction   0   2  12             0  iDb=0 tx_mode=Write
   28  Integer       1   1   0             0  r[1]=1

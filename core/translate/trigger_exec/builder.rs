@@ -16,6 +16,7 @@ use std::num::NonZero;
 
 use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerTime};
+use crate::dialect::{AssignKind, AssignTarget};
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
@@ -23,7 +24,7 @@ use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::BindScope;
-use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::plan::{ColumnMask, Plan, QueryDestination};
 use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
@@ -91,16 +92,17 @@ impl<'a> TriggerBodyBuilder<'a> {
         // temp database keeps the name unqualified, so that the name finds a
         // table by the rules of SQLite: first in temp, then in main.
         //
-        // FIXME(pg-search-path): this qualifier and the resolver of the body
-        // below find a table without a qualifier by the rules of SQLite, for
-        // each dialect. PostgreSQL finds such a table by the search path when
-        // the trigger runs: a trigger on s.t whose function writes `log`
-        // writes public.log with the default search path. A method of the
-        // Dialect trait will decide this. Also, `namespace` is the database
-        // of the table and not of the trigger, so a TEMP trigger on a table
-        // of an attached database qualifies its targets with that database,
-        // where SQLite finds them in temp, then main, then the attached
-        // databases.
+        // FIXME(pg-search-path): this qualifier finds the target of a
+        // statement of the body by the rules of SQLite, for each dialect.
+        // PostgreSQL finds it by the search path: a trigger on s.t whose
+        // function writes `log` writes public.log with the default search
+        // path. The resolver of the body below already finds the tables that
+        // the body reads by the search path when the dialect does
+        // (NameFacts::trigger_body_looks_up_tables_as_statement), and this
+        // qualifier will follow it. Also, `namespace` is the database of the
+        // table and not of the trigger, so a TEMP trigger on a table of an
+        // attached database qualifies its targets with that database, where
+        // SQLite finds them in temp, then main, then the attached databases.
         let database = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
             || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
         {
@@ -186,6 +188,13 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(())
     }
 
+    /// Appends the end of the body that skips the row of the firing statement,
+    /// as `RAISE(IGNORE)` does: the firing statement does not write, delete or
+    /// count the row, and the later triggers of the row do not run.
+    pub fn append_skip_row(&mut self) {
+        self.program.emit_raise_ignore();
+    }
+
     /// Closes the b-tree cursors that the body opened before. The next
     /// statement does not use them, and each write to a table saves the
     /// position of the other cursors that are open on this table. The cursors
@@ -232,9 +241,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// Appends an assignment of `value` to the column `column` of the NEW row:
     /// the row that the firing statement writes. The value is converted to the
     /// type of the column, and a later read of the column, in this body or
-    /// after it, reads the new value. Fails if the trigger has no NEW row that
-    /// it can change (an AFTER trigger, or a DELETE trigger), if the table has
-    /// no column `column`, or if the column is the rowid. An assignment to a
+    /// after it, reads the new value. An assignment to the rowid alias column
+    /// sets the key of the row. Fails if the trigger has no NEW row that it can
+    /// change (an AFTER trigger, or a DELETE trigger), if the table has no
+    /// column `column`, if the column is the rowid alias and the dialect makes
+    /// keys, or if the value has a set-returning call. An assignment to a
     /// generated column has no effect on the row, because the firing statement
     /// computes the column after its BEFORE triggers.
     ///
@@ -261,10 +272,20 @@ impl<'a> TriggerBodyBuilder<'a> {
             );
         }
         let (index, table_column) = assigned_column(self.table, column)?;
-        if table_column.is_rowid_alias() {
+        let is_key = table_column.is_rowid_alias();
+        // A statement of a dialect that makes keys shows NEW's rowid to its
+        // BEFORE INSERT triggers in a copy (see
+        // emit_new_rowid_for_before_triggers), and checks a new key of an
+        // UPDATE before its BEFORE triggers (see emit_update_column_values).
+        if is_key && self.resolver.facts().writes.generates_integer_primary_keys {
             bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
         }
-        let parameter = self.inputs.param(TriggerRow::New, Some(index));
+        // A read of the rowid alias column reads the rowid parameter (see
+        // rewrite_row_reference), so the assignment writes that parameter: the
+        // key that the statement reads after its BEFORE triggers.
+        let parameter = self
+            .inputs
+            .param(TriggerRow::New, (!is_key).then_some(index));
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
         let select = ast::Select {
             with: None,
@@ -293,12 +314,16 @@ impl<'a> TriggerBodyBuilder<'a> {
         let resolver = &self.resolver;
         let connection = self.connection;
         let value_reg = match table_column.value_type() {
-            Some(_) => emit_typed_value(
+            Some(ty) => emit_typed_value(
                 &mut self.program,
                 resolver,
                 connection,
                 select,
-                table_column,
+                &AssignTarget {
+                    column: table_column.name.as_str(),
+                    ty,
+                    kind: AssignKind::NewRow,
+                },
             )?,
             None => emit_converted_value(
                 &mut self.program,
@@ -354,6 +379,11 @@ impl<'a> TriggerBodyBuilder<'a> {
         move |expr| inputs.rewrite_row_reference(expr, table)
     }
 
+    /// The table of the trigger.
+    pub fn table(&self) -> &'a BTreeTable {
+        self.table
+    }
+
     /// The conflict resolution that the statements of the body take in place
     /// of their own, if any. An UPSERT that updates a row sets it.
     pub fn conflict_override(&self) -> Option<ast::ResolveType> {
@@ -391,15 +421,16 @@ impl<'a> TriggerBodyBuilder<'a> {
     }
 }
 
-/// Compiles `select`, whose one column is a value that a trigger assigns to the typed `column`,
-/// into a new register. The typer casts the value to the column's type as it casts an
-/// INSERT value. Example: `NEW.n := '7'` stores 7 in an int4 column.
+/// Compiles `select`, whose one column is a value that a trigger assigns to a column of NEW,
+/// into a new register. The typer converts the value to the type of `target`, as the dialect
+/// converts the value of an assignment to NEW. Example: `NEW.n := '7'` stores 7 in an int4
+/// column.
 fn emit_typed_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     select: ast::Select,
-    column: &Column,
+    target: &AssignTarget<'_>,
 ) -> Result<usize> {
     let reg = program.alloc_register();
     let mut query = bind_query(
@@ -411,11 +442,20 @@ fn emit_typed_value(
         &BindScope::default(),
         true,
     )?;
+    // A set-returning call in a value, such as `generate_series(1, 3)`, gives the value one
+    // row for each row of the call, in a scan that the binding adds to the query. The column
+    // has one value: PostgreSQL gives NULL for no row, and fails for more than one row.
+    if let Plan::Select(plan) = &query.plan {
+        if !plan.joined_tables().is_empty() {
+            return Err(crate::LimboError::NotSupported(
+                "a set-returning function in a value that a trigger assigns to NEW is not supported"
+                    .to_string(),
+            ));
+        }
+    }
     resolver
         .typing
-        .assign_insert_source(&mut query.plan, &|position| {
-            (position == 0).then_some(column)
-        })?;
+        .assign_query_value(&mut query.plan, target)?;
     compile_query(query, resolver, program, connection)?;
     Ok(reg)
 }

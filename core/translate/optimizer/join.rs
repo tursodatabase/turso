@@ -1573,8 +1573,11 @@ pub(super) fn compute_best_join_order_with_context<'a>(
     // We keep multiple plans per subset instead of only the cheapest one. The cheapest
     // subset plan is not always the best foundation for the next join. Keeping variants
     // lets the planner choose a better join order later (e.g. for hash-join chaining).
+    //
+    // The memo has only the subsets of the last size. A join adds one table to a subset,
+    // so a larger subset never reads the plans of the smaller sizes.
     let mut best_plan_memo: HashMap<TableMask, HashMap<usize, JoinN>> =
-        HashMap::with_capacity_and_hasher(2usize.pow(num_tables as u32 - 1), Default::default());
+        HashMap::with_capacity_and_hasher(num_tables, Default::default());
 
     // Dynamic programming base case: calculate the best way to access each single table, as if
     // there were no other tables.
@@ -1635,6 +1638,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
     // Now that we have our single-table base cases, we can start considering join subsets of 2 tables and more.
     // Try to join each single table to each other table.
     for subset_size in 2..=num_tables {
+        let mut plans_of_size = HashMap::default();
         for mask in generate_join_bitmasks(num_tables, subset_size) {
             let mask = mask?;
             if required_lhs_by_table.as_ref().is_some_and(|required| {
@@ -1828,9 +1832,10 @@ pub(super) fn compute_best_join_order_with_context<'a>(
                     }
                 }
             } else if !best_for_mask_by_last.is_empty() {
-                best_plan_memo.insert(mask, best_for_mask_by_last);
+                plans_of_size.insert(mask, best_for_mask_by_last);
             }
         }
+        best_plan_memo = plans_of_size;
     }
 
     match best_plan {
@@ -3384,7 +3389,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         available_indexes.insert_for_table_name(
@@ -3484,7 +3489,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "table1", VecDeque::from([index1]));
@@ -3630,7 +3635,7 @@ mod tests {
                     has_rowid: true,
                     index_method: None,
                     on_conflict: None,
-                    constraint_name: None,
+                    constraint: None,
                     bound: None,
                 });
                 available_indexes.insert_for_table_name(
@@ -3655,7 +3660,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let order_id_idx = Arc::new(Index {
@@ -3674,7 +3679,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
 
@@ -4190,7 +4195,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
 
@@ -4299,7 +4304,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let table = Table::BTree(table);
@@ -4422,7 +4427,7 @@ mod tests {
             unique: false,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let table = Table::BTree(table);
@@ -4622,7 +4627,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         })
     }
@@ -4778,7 +4783,7 @@ mod tests {
             has_rowid: true,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "t2", VecDeque::from([index_t2_a]));

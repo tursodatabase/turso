@@ -21,18 +21,18 @@ addr  opcode        p1  p2  p3  p4                             p5  comment
    4  NewRowid       1   2   0                                  0  r[2]=rowid
    5  Affinity       3   1   0                                  0  r[3..4] = B
    6  MakeRecord     3   1   4                                  0  r[4]=mkrec(r[3..3])
-   7  IsNull         3  15   0                                  0  if (r[3]==NULL) goto 15
-   8  OpenRead       2   6   0  k(2,NoCase)                     0  =sqlite_autoindex_p_nocase_1, root=6, iDb=0
-   9  Copy           3   5   0                                  0  r[5]=r[3]
-  10  Affinity       5   1   0                                  0  r[5..6] = B
-  11  Found          2  14   5                                  0  if found goto 14
-  12  Halt         787   0   0  FOREIGN KEY constraint failed   0  ABORT
-  13  Goto           0  14   0                                  0
-  14  Goto           0  15   0                                  0
-  15  Copy           3   6   0                                  0  r[6]=r[3]
-  16  Copy           2   7   0                                  0  r[7]=r[2]
-  17  MakeRecord     6   2   8                                  0  r[8]=mkrec(r[6..7]); for c_nocase_k
-  18  IdxInsert      0   8   6                                  2  key=r[8]
+   7  Copy           3   5   0                                  0  r[5]=r[3]
+   8  Copy           2   6   0                                  0  r[6]=r[2]
+   9  MakeRecord     5   2   7                                  0  r[7]=mkrec(r[5..6]); for c_nocase_k
+  10  IsNull         3  18   0                                  0  if (r[3]==NULL) goto 18
+  11  OpenRead       2   6   0  k(2,NoCase)                     0  =sqlite_autoindex_p_nocase_1, root=6, iDb=0
+  12  Copy           3   8   0                                  0  r[8]=r[3]
+  13  Affinity       8   1   0                                  0  r[8..9] = B
+  14  Found          2  17   8                                  0  if found goto 17
+  15  Halt         787   0   0  FOREIGN KEY constraint failed   0  ABORT
+  16  Goto           0  17   0                                  0
+  17  Goto           0  18   0                                  0
+  18  IdxInsert      0   7   5                                  2  key=r[7]
   19  Insert         1   4   2  c_nocase                        8  intkey=r[2] data=r[4]
   20  Goto           0  21   0                                  0
   21  Goto           0  22   0                                  0
