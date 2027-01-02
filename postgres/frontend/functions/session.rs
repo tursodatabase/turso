@@ -232,6 +232,7 @@ pub(crate) struct Attribute {
     pub(crate) attname: String,
     pub(crate) atttypid: Oid,
     pub(crate) attcollation: Oid,
+    pub(crate) atttypmod: i32,
     pub(crate) attisdropped: bool,
 }
 

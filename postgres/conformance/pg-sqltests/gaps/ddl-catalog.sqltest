@@ -843,14 +843,11 @@ expect {
 }
 
 # E-62: CREATE TYPE composite
-@compat-gap "syntax:create-type"
 test create-type-composite {
     CREATE TYPE pair AS (a int, b text);
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-63: CREATE MATERIALIZED VIEW then select
 @compat-gap "syntax:create-materialized-view"

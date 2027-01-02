@@ -230,6 +230,37 @@ expect error {
     cannot drop type e because other objects depend on it
 }
 
+test drop-enum-with-the-domain-over-it-in-one-statement {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, d;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', 'd');
+}
+expect {
+    0
+}
+
+test drop-enum-with-the-domain-check-that-uses-it-in-one-statement {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS int CHECK ('a'::e < 'b'::e);
+    DROP TYPE e, d;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', 'd');
+}
+expect {
+    0
+}
+
+test drop-enum-with-one-of-two-domains-over-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS e;
+    CREATE DOMAIN d2 AS e;
+    DROP TYPE e, d;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
 # A string that has the name of the type does not use the type.
 test drop-enum-whose-name-is-in-a-string-of-a-default {
     CREATE TYPE e AS ENUM ('a', 'b');

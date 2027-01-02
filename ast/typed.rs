@@ -231,6 +231,9 @@ pub enum AssignKind {
     Default,
     /// The expression of a generated column.
     Generated,
+    /// A value that the body of a trigger assigns to a column of the NEW row, such as the
+    /// value of `NEW.b := 1` in PL/pgSQL.
+    NewRow,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.

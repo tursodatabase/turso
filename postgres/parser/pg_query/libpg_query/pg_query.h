@@ -15,6 +15,8 @@ typedef struct {
 	int lineno; // source of exception (e.g. 104)
 	int cursorpos; // char in query at which exception occurred
 	char* context; // additional context (optional, can be NULL)
+	int sqlerrcode; // SQLSTATE of exception, packed as by MAKE_SQLSTATE (e.g. ERRCODE_SYNTAX_ERROR)
+	char* hint; // hint of exception (optional, can be NULL)
 } PgQueryError;
 
 typedef struct {

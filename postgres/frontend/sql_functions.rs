@@ -19,10 +19,11 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use crate::classes::ClassKind;
 use crate::typing::{Oid, TyperState};
 use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
-use turso_core::schema::{RelationKind, Schema};
+use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{walk_expr_mut, CmdContext, Connection, LimboError, WalkControl, MAIN_DB_ID};
 use turso_pg_catalog::{CatalogTable as _, PgProc, PgTrigger, PG_CATALOG_NAMESPACE};
@@ -42,7 +43,7 @@ use crate::error::{not_supported, sqlstate_error};
 use crate::function_catalog::{check_signature_is_free, Function};
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::namespace::acl::lookup_explicit_namespace;
-use crate::plpgsql::ReturnedRow;
+use crate::plpgsql::TriggerFunction;
 use crate::schema_state;
 use crate::typer::PgTyper;
 
@@ -86,8 +87,8 @@ enum Body {
     /// For a function in SQL, the body, with `$n` wherever it reads parameter n by number or
     /// name. The typer adds the casts to the parameter and return types.
     Sql(ast::Expr),
-    /// For a trigger function in PL/pgSQL, the row that the compiled body returns.
-    Trigger(ReturnedRow),
+    /// For a trigger function in PL/pgSQL, the compiled body.
+    Trigger(TriggerFunction),
 }
 
 /// The namespace of schema `name`, given `qualifier`, which is what looking
@@ -124,10 +125,10 @@ pub(crate) fn check_create<'a>(
     // A schema-qualified type name needs USAGE on the schema, as for a column type.
     let typer = schema_typer(schema)
         .role_typer(conn.current_role(), crate::typer::session_search_path(conn));
-    let definition = Definition::new(stmt.definition.clone(), &typer)?;
-    typer.check_procedure_signature(definition.return_type, &definition.argument_types)?;
+    let (argument_types, return_type) = Definition::signature(&stmt.definition, &typer)?;
+    typer.check_procedure_signature(return_type, &argument_types)?;
 
-    let argument_count = definition.parameter_names.len();
+    let argument_count = stmt.definition.parameters.len();
     let existing = schema_state::schema_state(schema)
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
     let mut replaced: Option<&Arc<SqlFunction>> = None;
@@ -135,7 +136,7 @@ pub(crate) fn check_create<'a>(
         check_signature_is_free(
             existing_function,
             &stmt.name,
-            &definition.argument_types,
+            &argument_types,
             stmt.or_replace,
         )?;
         let Some(existing) = existing_function.as_sql() else {
@@ -148,7 +149,7 @@ pub(crate) fn check_create<'a>(
         // As in PostgreSQL's ProcedureCreate, only an owner may replace the
         // function, and that comes before the checks of the new definition.
         check_owner(conn, schema, existing.owner, "function", &existing.name)?;
-        if existing_definition.return_type != definition.return_type {
+        if existing_definition.return_type != return_type {
             return Err(crate::error::sqlstate_error_with_hint(
                 ERRCODE_INVALID_FUNCTION_DEFINITION,
                 "cannot change return type of existing function",
@@ -164,10 +165,11 @@ pub(crate) fn check_create<'a>(
             let Some(old_name) = old_name else {
                 continue;
             };
-            let new_name = definition
-                .parameter_names
+            let new_name = stmt
+                .definition
+                .parameters
                 .get(position)
-                .and_then(Option::as_ref);
+                .and_then(|parameter| parameter.name.as_ref());
             if new_name != Some(old_name) {
                 return Err(crate::error::sqlstate_error_with_hint(
                     ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -180,8 +182,32 @@ pub(crate) fn check_create<'a>(
             }
         }
     }
+    // PostgreSQL's validator compiles the body of a function in PL/pgSQL after the checks
+    // above.
+    if let FunctionBody::PlpgsqlDoesNotCompile {
+        sqlstate,
+        message,
+        hint,
+    } = &stmt.definition.body
+    {
+        // With check_function_bodies off, PostgreSQL does not compile the body, and accepts a
+        // body that does not compile. tursopg needs the compiled body to define the function.
+        if crate::settings::ConfigParameter::CheckFunctionBodies.get(conn) == "off" {
+            return Err(not_supported(format!(
+                "a PL/pgSQL function that does not compile ({message}) with check_function_bodies off"
+            )));
+        }
+        return Err(crate::error::sql_parse_error(
+            turso_pg_parser::ParseError::Sqlstate {
+                sqlstate: *sqlstate,
+                message: message.clone(),
+                hint: hint.clone(),
+            },
+        ));
+    }
+    let definition = Definition::new(stmt.definition.clone(), argument_types, return_type)?;
     // PostgreSQL checks the types after the existing-function checks, then the body. The
-    // parser checked the body of a trigger function with the PL/pgSQL compiler of PostgreSQL.
+    // parser compiled the body of a trigger function with the PL/pgSQL compiler of PostgreSQL.
     let has_polymorphic_argument = match definition.sql_body() {
         Some(body) => {
             let has_polymorphic_argument = typer
@@ -286,7 +312,7 @@ fn refuse_replace_of_function_that_an_index_uses(
             && state
                 .classes
                 .get_by_oid(object.oid)
-                .is_some_and(|class| class.relkind == RelationKind::Index);
+                .is_some_and(|class| class.relkind == ClassKind::Index);
         if is_index && targets.contains(referenced) {
             return Err(not_supported(format!(
                 "CREATE OR REPLACE FUNCTION of a function that an index uses ({} depends on {})",
@@ -737,12 +763,11 @@ impl Definition {
         }
     }
 
-    /// The row that the compiled body of a trigger function returns. None for a function in
-    /// SQL.
-    pub(crate) fn trigger_body(&self) -> Option<ReturnedRow> {
-        match self.body {
+    /// The compiled body of a trigger function. None for a function in SQL.
+    pub(crate) fn trigger_body(&self) -> Option<&TriggerFunction> {
+        match &self.body {
             Body::Sql(_) => None,
-            Body::Trigger(returned) => Some(returned),
+            Body::Trigger(function) => Some(function),
         }
     }
 
@@ -754,16 +779,29 @@ impl Definition {
         }
     }
 
-    /// Checks the definition `parsed` of a CREATE FUNCTION statement, looks up its types with
-    /// `typer`, and numbers the parameters that the body of a function in SQL reads by name. The
-    /// body of a trigger function in PL/pgSQL is refused when tursopg cannot run it.
-    fn new(parsed: FunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
+    /// The types of the parameters and the result type of the definition `parsed`, which
+    /// `typer` looks up.
+    fn signature(
+        parsed: &FunctionDefinition,
+        typer: &TyperState,
+    ) -> turso_core::Result<(Vec<Oid>, Oid)> {
         let argument_types = parsed
             .parameters
             .iter()
             .map(|parameter| typer.sql_function_parameter_type(&parameter.ty))
             .collect::<turso_core::Result<Vec<Oid>>>()?;
         let return_type = type_oids(typer, std::slice::from_ref(&parsed.return_type))?[0];
+        Ok((argument_types, return_type))
+    }
+
+    /// Checks the definition `parsed` of a CREATE FUNCTION statement, whose types are those of
+    /// [`Self::signature`], and numbers the parameters that the body of a function in SQL reads
+    /// by name. The body of a trigger function in PL/pgSQL is refused when tursopg cannot run it.
+    fn new(
+        parsed: FunctionDefinition,
+        argument_types: Vec<Oid>,
+        return_type: Oid,
+    ) -> turso_core::Result<Self> {
         // PostgreSQL defines any function in PL/pgSQL, and tursopg only a trigger function.
         if matches!(parsed.body, FunctionBody::Plpgsql(_)) && return_type != TRIGGEROID {
             return Err(not_supported(
@@ -868,6 +906,9 @@ impl Definition {
                     "only a trigger function is in PL/pgSQL"
                 );
                 Body::Trigger(crate::plpgsql::compile_trigger_function(&function)?)
+            }
+            FunctionBody::PlpgsqlDoesNotCompile { .. } => {
+                unreachable!("check_create refuses a body that does not compile")
             }
         };
         Ok(Self {

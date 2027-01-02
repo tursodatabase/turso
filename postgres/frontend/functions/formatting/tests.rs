@@ -1,10 +1,11 @@
 //! Tests of the ports of `formatting.c`. Each expected value is from
 //! PostgreSQL 18.7.
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::PgProc;
 
 use super::cases::*;
+use crate::error::PgError;
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
 use crate::functions::timestamp::tests::{in_zone, input, output};
 use crate::functions::{oid_function_call, FixedSession, Site};
@@ -47,13 +48,15 @@ fn check(cases: &[Case], session: &FixedSession) {
         let got = evaluate(*function, args, session);
         let got = match &got {
             Ok(text) => Ok(text.as_str()),
-            Err(LimboError::Dialect(error)) => Err((
-                error.code,
-                error.message.as_str(),
-                error.detail.as_deref(),
-                error.hint.as_deref(),
-            )),
-            Err(other) => panic!("{other:?}"),
+            Err(error) => {
+                let error = PgError::expect(error);
+                Err((
+                    error.code.as_str(),
+                    error.message.as_str(),
+                    error.detail.as_deref(),
+                    error.hint.as_deref(),
+                ))
+            }
         };
         if got != *expected {
             failures.push(format!("{}{args:?}: {got:?}, not {expected:?}", row.prosrc));
@@ -133,9 +136,7 @@ fn number_formats_refuse_symbols_of_another_locale() {
         let session = in_zone("Etc/UTC").set(setting, "fi_FI.utf8");
         for (function, args) in [(1772, ["1.5", "9D9"]), (1777, ["1.5", "9D9"])] {
             let error = evaluate(function, &args, &session).unwrap_err();
-            let LimboError::Dialect(error) = error else {
-                panic!("{error:?}");
-            };
+            let error = PgError::expect(&error);
             assert_eq!(error.code, "0A000");
         }
         let text = evaluate(1772, &["1.5", "9.9"], &session).expect("a text");
@@ -149,14 +150,10 @@ fn number_formats_refuse_symbols_of_another_locale() {
 fn to_char_refuses_localized_names_of_another_locale() {
     let session = in_zone("Etc/UTC").set("lc_time", "fi_FI.utf8");
     let error = evaluate(2049, &["2000-01-01", "TMMonth"], &session).unwrap_err();
-    let LimboError::Dialect(error) = error else {
-        panic!("{error:?}");
-    };
+    let error = PgError::expect(&error);
     assert_eq!(error.code, "0A000");
     let error = evaluate(1778, &["tammikuu 2000", "TMMonth YYYY"], &session).unwrap_err();
-    let LimboError::Dialect(error) = error else {
-        panic!("{error:?}");
-    };
+    let error = PgError::expect(&error);
     assert_eq!(error.code, "0A000");
     // Without the prefix TM, the names are English in every locale.
     let text = evaluate(2049, &["2000-01-01", "Month"], &session).expect("a text");

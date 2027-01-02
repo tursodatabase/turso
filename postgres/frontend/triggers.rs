@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{BTreeTable, RelationKind, Schema, Trigger};
+use turso_core::schema::{BTreeTable, Schema, Trigger};
 use turso_core::trigger_body::FiringEvent;
 use turso_core::{
     CatalogApply, CatalogEffect, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder,
@@ -48,7 +48,10 @@ use turso_pg_parser::triggers::{
 use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
-use crate::classes::{class_catalog, relation_kind_of_letter, ClassCatalog, RelationClass};
+use crate::classes::{
+    cannot_open_relation, class_catalog, class_kind_of_letter, ClassCatalog, ClassKind,
+    RelationClass,
+};
 use crate::depends::{self, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid};
 use crate::descriptions::undefined_relation;
 use crate::error::{not_supported, sqlstate_error};
@@ -337,7 +340,7 @@ fn check_create<'a>(ctx: &CmdContext<'a>, stmt: &PgCreateTriggerStmt) -> Result<
     let Some(class) = find_table(conn, schema, &stmt.table, false)? else {
         let builtin = builtin_relation(&stmt.table)
             .ok_or_else(|| undefined_relation(stmt.table.0.as_deref(), &stmt.table.1))?;
-        let kind = relation_kind_of_letter(&builtin.relkind.to_string())
+        let kind = class_kind_of_letter(&builtin.relkind.to_string())
             .expect("pg_catalog and information_schema have only tables, views and indexes");
         check_relation_kind(kind, builtin.relname)?;
         // As in PostgreSQL's IsSystemRelation, a relation with a pinned oid
@@ -451,7 +454,7 @@ fn engine_table(schema: &Schema, class: &RelationClass) -> Arc<BTreeTable> {
 
 /// Refuses a relation of `kind` with the error of PostgreSQL's CREATE
 /// TRIGGER: only a table can have a BEFORE trigger FOR EACH ROW.
-fn check_relation_kind(kind: RelationKind, name: &str) -> Result<()> {
+fn check_relation_kind(kind: ClassKind, name: &str) -> Result<()> {
     let wrong_kind = |message: String, detail: &str| {
         Err(sqlstate_error(
             ERRCODE_WRONG_OBJECT_TYPE,
@@ -460,15 +463,15 @@ fn check_relation_kind(kind: RelationKind, name: &str) -> Result<()> {
         ))
     };
     match kind {
-        RelationKind::Table => Ok(()),
-        RelationKind::View => wrong_kind(
+        ClassKind::Table => Ok(()),
+        ClassKind::View => wrong_kind(
             format!("\"{name}\" is a view"),
             "Views cannot have row-level BEFORE or AFTER triggers.",
         ),
-        RelationKind::Index => Err(cannot_open_index(name)),
+        kind if kind.cannot_be_opened_as_table() => Err(cannot_open_relation(name, kind)),
         kind => wrong_kind(
             format!("relation \"{name}\" cannot have triggers"),
-            &format!("This operation is not supported for {}s.", kind.name()),
+            &kind.not_supported_detail(),
         ),
     }
 }
@@ -539,7 +542,9 @@ fn check_drop<'a>(
         // A built-in relation has no trigger.
         None => {
             return match builtin_relation(&stmt.table) {
-                Some(builtin) if builtin.relkind == 'i' => Err(cannot_open_index(builtin.relname)),
+                Some(builtin) if builtin.relkind == 'i' => {
+                    Err(cannot_open_relation(builtin.relname, ClassKind::Index))
+                }
                 _ if stmt.if_exists => Ok(None),
                 Some(builtin) => Err(undefined_trigger(&stmt.name, builtin.relname)),
                 None => Err(undefined_relation(stmt.table.0.as_deref(), &stmt.table.1)),
@@ -548,9 +553,9 @@ fn check_drop<'a>(
     };
     let name = &class.relname;
     // PostgreSQL opens the relation as a table before it looks for the
-    // trigger, also with IF EXISTS, and it cannot open an index.
-    if class.relkind == RelationKind::Index {
-        return Err(cannot_open_index(name));
+    // trigger, also with IF EXISTS, and it cannot open an index or a composite type.
+    if class.relkind.cannot_be_opened_as_table() {
+        return Err(cannot_open_relation(name, class.relkind));
     }
     let Some((trigger, data)) = class.reltriggers.get(&stmt.name) else {
         if stmt.if_exists {
@@ -560,16 +565,6 @@ fn check_drop<'a>(
     };
     crate::descriptions::check_owner(conn, schema, class, "relation")?;
     Ok(Some((class, trigger, data)))
-}
-
-/// PostgreSQL's error of CREATE TRIGGER and DROP TRIGGER for the index
-/// `name`, which it cannot open as a table.
-fn cannot_open_index(name: &str) -> LimboError {
-    sqlstate_error(
-        ERRCODE_WRONG_OBJECT_TYPE,
-        format!("cannot open relation \"{name}\""),
-        Some("This operation is not supported for indexes.".to_string()),
-    )
 }
 
 /// The relation `name` that CREATE TRIGGER or DROP TRIGGER names, as

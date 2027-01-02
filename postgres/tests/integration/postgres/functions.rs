@@ -427,7 +427,7 @@ fn test_pg_setting_change_stays_when_its_statement_is_reset_after_a_row(db: Temp
 }
 
 /// The SQLSTATE of the error of `sql`, from its prepare or from its run.
-fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
+pub(super) fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
     let error = match conn.prepare(sql) {
         Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql),
         Err(error) => error,

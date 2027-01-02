@@ -648,6 +648,9 @@ fn translate_parsed<'a>(
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
+    // FIXME(pg-composite): core looks for the name in the schema of the engine only, where a
+    // composite type has no relation, so IF NOT EXISTS of its name fails with 42P07 where
+    // PostgreSQL skips. A name lookup that asks the dialect for its own relations would replace this.
     if let Some(table) = create_table_if_not_exists_name(&parse_result) {
         if pg_conn.conn.create_table_if_not_exists_is_noop(&table)? {
             let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
@@ -831,7 +834,7 @@ fn check_statement_target(
         } => {
             if roles.ignores_roles {
                 pg_conn.tx.warn(Warning {
-                    sqlstate: "22023",
+                    sqlstate: ERRCODE_INVALID_PARAMETER_VALUE,
                     message: "ignoring specified roles other than PUBLIC",
                     hint: Some("All roles are members of the PUBLIC role."),
                 });
@@ -1024,7 +1027,7 @@ fn tx_state_post_run(
                 // Warn and keep the open transaction, as PostgreSQL does.
                 Err(ref e) if is_nested_begin_error(e) => {
                     tx.warn(Warning {
-                        sqlstate: "25001",
+                        sqlstate: ERRCODE_ACTIVE_SQL_TRANSACTION,
                         message: "there is already a transaction in progress",
                         hint: None,
                     });
@@ -1041,7 +1044,7 @@ fn tx_state_post_run(
             Arc::new(move |result: crate::Result<()>| match result {
                 Err(ref e) if is_no_active_tx_error(e) => {
                     tx.warn(Warning {
-                        sqlstate: "25P01",
+                        sqlstate: ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
                         message: "there is no transaction in progress",
                         hint: None,
                     });
@@ -2551,7 +2554,7 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
         .any(|namespace| {
             conn.with_schema(namespace.database_id(), |s| {
                 s.relation_kind(namespace.target.id, name).is_some()
-            })
+            }) || class_name_is_taken(conn, namespace, name)
         })
 }
 
@@ -4088,7 +4091,8 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
     sequences.sort();
     // Without frontend state, the database has no user types.
     let types = match crate::schema_state::schema_state(&current) {
-        Some(state) => state.types.names_in_schema(
+        Some(state) => crate::user_types::types_in_drop_order(
+            state,
             crate::typing::Oid::try_from(crate::namespace::namespace_oid(namespace))
                 .expect("the oid of a schema is an oid"),
         ),
@@ -4679,7 +4683,7 @@ mod tests {
             ] {
                 let error = conn.execute(insert).unwrap_err();
                 assert_eq!(
-                    (error.sqlstate, error.constraint_name.as_deref()),
+                    (error.sqlstate.as_str(), error.constraint_name.as_deref()),
                     ("23514", Some(constraint)),
                     "mvcc {mvcc}: {insert}: {error}"
                 );
@@ -4727,7 +4731,7 @@ mod tests {
         ] {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 ("0A000", refused(name).as_str()),
                 "{sql}"
             );
@@ -4780,7 +4784,7 @@ mod tests {
         ] {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (
                     "0A000",
                     format!("function g is not supported in {place}").as_str()
@@ -4840,7 +4844,7 @@ mod tests {
         for conn in [&first, &second] {
             let error = conn.execute("INSERT INTO t (a) VALUES (500)").unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.constraint_name.as_deref()),
+                (error.sqlstate.as_str(), error.constraint_name.as_deref()),
                 ("23514", Some("t_a_check")),
                 "{error}"
             );
@@ -4914,7 +4918,7 @@ mod tests {
                     )
                     .unwrap_err();
                 assert_eq!(
-                    (error.sqlstate, error.message.as_str()),
+                    (error.sqlstate.as_str(), error.message.as_str()),
                     ("0A000", REFUSED),
                     "mvcc {mvcc}"
                 );
@@ -4969,7 +4973,7 @@ mod tests {
                 ] {
                     let error = conn.execute(sql).unwrap_err();
                     assert_eq!(
-                        (error.sqlstate, error.message.as_str()),
+                        (error.sqlstate.as_str(), error.message.as_str()),
                         (
                             "0A000",
                             format!("{REFUSED} ({table}) - relation \"s\" does not exist").as_str()
@@ -5107,7 +5111,7 @@ mod tests {
         ] {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 ("42501", "permission denied for schema su"),
                 "{sql}"
             );
@@ -5157,7 +5161,7 @@ mod tests {
             .execute("ALTER TABLE a ADD COLUMN id serial CHECK (id <= nextval('a_id_seq'))")
             .unwrap_err();
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             ("0A000", "serial in ALTER TABLE is not supported")
         );
         // PostgreSQL 18 names u's serial sequence u_id_seq1, since u_id_seq exists. x's DEFAULT
@@ -5810,7 +5814,7 @@ mod tests {
                 &[create],
             );
 
-            assert_eq!(error, Some("0A000"), "{create}");
+            assert_eq!(error.as_deref(), Some("0A000"), "{create}");
             conn.execute(insert).unwrap();
             conn.execute("SELECT s.f()").unwrap();
         }
@@ -5834,7 +5838,7 @@ mod tests {
             ] {
                 let (conn, error) = run_next_to(&["CREATE SCHEMA s"], drop, &[create]);
 
-                assert_eq!(error, Some(sqlstate), "{drop} next to {create}");
+                assert_eq!(error.as_deref(), Some(sqlstate), "{drop} next to {create}");
                 conn.execute(read).unwrap();
             }
         }
@@ -5848,7 +5852,7 @@ mod tests {
             &["CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"],
         );
 
-        assert_eq!(error, Some("2BP01"));
+        assert_eq!(error.as_deref(), Some("2BP01"));
         conn.execute("SELECT s.f()").unwrap();
     }
 
@@ -5882,7 +5886,7 @@ mod tests {
         ] {
             let (conn, error) = run_next_to(&[create], domain, &[drop]);
 
-            assert_eq!(error, Some(sqlstate), "{domain}");
+            assert_eq!(error.as_deref(), Some(sqlstate), "{domain}");
             conn.execute(create).unwrap();
             conn.execute(domain).unwrap();
         }
@@ -5920,7 +5924,7 @@ mod tests {
                 &["REVOKE CREATE ON SCHEMA public FROM alice"],
             );
 
-            assert_eq!(error, Some("42501"), "{create}");
+            assert_eq!(error.as_deref(), Some("42501"), "{create}");
         }
     }
 
@@ -5931,7 +5935,7 @@ mod tests {
         before: &[&str],
         sql: &str,
         meanwhile: &[&str],
-    ) -> (PgConnection, Option<&'static str>) {
+    ) -> (PgConnection, Option<String>) {
         let (_, db) =
             crate::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
                 .unwrap();
@@ -5953,7 +5957,7 @@ mod tests {
         let mut stmt =
             crate::Statement::with_deferred(noop_statement(conn.inner()).unwrap(), execution);
         let result = stmt.run_ignore_rows();
-        (conn, result.err().map(|error| error.sqlstate))
+        (conn, result.err().map(|error| error.sqlstate.to_string()))
     }
 
     #[test]

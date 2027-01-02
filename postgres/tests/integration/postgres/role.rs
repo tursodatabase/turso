@@ -327,11 +327,14 @@ fn removal_of_several_tables_reports_a_missing_privilege_before_a_dependent() {
     conn.execute("SET ROLE alice").unwrap();
     let refusal = |sql: &str| {
         let error = conn.execute(sql).unwrap_err();
-        (error.sqlstate, error.message.clone())
+        (error.sqlstate.to_string(), error.message.clone())
     };
 
-    let not_owner = ("42501", "must be owner of table q".to_string());
-    let no_truncate = ("42501", "permission denied for table q".to_string());
+    let not_owner = ("42501".to_string(), "must be owner of table q".to_string());
+    let no_truncate = (
+        "42501".to_string(),
+        "permission denied for table q".to_string(),
+    );
     assert_eq!(refusal("DROP TABLE p, q"), not_owner);
     assert_eq!(refusal("TRUNCATE p, q"), no_truncate);
     assert_eq!(refusal("DROP TABLE q, nosuch"), not_owner);
@@ -347,7 +350,10 @@ fn removal_of_several_tables_reports_a_missing_privilege_before_a_dependent() {
     // A schema that a name writes, and that alice has no USAGE on, is
     // refused before the relation that the name finds, as PostgreSQL looks
     // the schema up first.
-    let no_usage = ("42501", "permission denied for schema hidden".to_string());
+    let no_usage = (
+        "42501".to_string(),
+        "permission denied for schema hidden".to_string(),
+    );
     assert_eq!(refusal("DROP TABLE hidden.h, q"), no_usage);
     assert_eq!(refusal("TRUNCATE hidden.h, q"), no_usage);
 

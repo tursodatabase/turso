@@ -155,7 +155,7 @@ fn array_cat(call: &Call<'_>) -> Result<Value> {
     }
     let v1 = getarg_arraytype(call, 0);
     let v2 = getarg_arraytype(call, 1);
-    let incompatible = |code: &'static str, detail: String| -> LimboError {
+    let incompatible = |code: turso_pg_parser::SqlState, detail: String| -> LimboError {
         Report::new(code, "cannot concatenate incompatible arrays")
             .detail(detail)
             .into()

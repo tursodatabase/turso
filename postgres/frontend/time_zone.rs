@@ -89,6 +89,7 @@ fn offset_zone_name(west_seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::PgError;
 
     #[test]
     fn a_number_of_hours_is_a_posix_zone() {
@@ -125,9 +126,6 @@ mod tests {
     }
 
     fn code_of(result: turso_core::Result<Option<String>>) -> String {
-        match result {
-            Err(LimboError::Dialect(error)) => error.code.to_string(),
-            other => panic!("{other:?}"),
-        }
+        PgError::expect(&result.unwrap_err()).code.to_string()
     }
 }

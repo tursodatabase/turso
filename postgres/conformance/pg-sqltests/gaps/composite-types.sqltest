@@ -1,0 +1,308 @@
+# What PostgreSQL does with a composite type, and tursopg refuses. The expected rows
+# are PostgreSQL 18's.
+
+@database :memory:
+
+@compat-gap "syntax:alter-type"
+test alter-type-add-attribute {
+    CREATE TYPE pair AS (a int);
+    ALTER TYPE pair ADD ATTRIBUTE b text;
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 'pair'::regclass AND attnum > 0;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-type"
+test alter-type-rename-attribute {
+    CREATE TYPE pair AS (a int);
+    ALTER TYPE pair RENAME ATTRIBUTE a TO b;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'pair'::regclass AND attnum > 0;
+}
+expect {
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:comment-on-type"
+test comment-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    COMMENT ON TYPE pair IS 'two fields';
+    SELECT obj_description('pair'::regtype, 'pg_type');
+}
+expect {
+    two fields
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "operator:record = record"
+test comparison-of-composite-values {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1,x)'::pair = '(1,x)'::pair, '(1,x)'::pair < '(1,y)'::pair;
+}
+expect {
+    t|t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "type:composite-type"
+test drop-table-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TABLE pair;
+}
+@sqlstate 42809
+expect error {
+    "pair" is not a table
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
+@compat-gap "type:composite-type"
+test select-from-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    SELECT * FROM pair;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test insert-into-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    INSERT INTO pair VALUES (1);
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test update-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    UPDATE pair SET a = 1;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test delete-from-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DELETE FROM pair;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test truncate-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    TRUNCATE pair;
+}
+@sqlstate 42809
+expect error {
+    "pair" is not a table
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test create-index-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    CREATE INDEX ON pair (a);
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test alter-table-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    ALTER TABLE pair ADD COLUMN b int;
+}
+@sqlstate 42809
+expect error {
+    "pair" is a composite type
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test rename-a-composite-type-as-a-table {
+    CREATE TYPE pair AS (a int);
+    ALTER TABLE pair RENAME TO other;
+}
+@sqlstate 42809
+expect error {
+    "pair" is a composite type
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test grant-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    GRANT SELECT ON pair TO PUBLIC;
+}
+@sqlstate 42809
+expect error {
+    "pair" is a composite type
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test drop-view-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP VIEW pair;
+}
+@sqlstate 42809
+expect error {
+    "pair" is not a view
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test drop-sequence-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP SEQUENCE pair;
+}
+@sqlstate 42809
+expect error {
+    "pair" is not a sequence
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
+
+@compat-gap "type:composite-type"
+test drop-index-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP INDEX pair;
+}
+@sqlstate 42809
+expect error {
+    "pair" is not an index
+}
+@sqlstate 42704
+expect @tursopg error {
+}
+
+@compat-gap "syntax:comment-on"
+test comment-on-a-field-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    COMMENT ON COLUMN pair.a IS 'the first';
+    SELECT col_description('pair'::regclass, 1);
+}
+expect {
+    the first
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:composite-field"
+test selection-of-a-field-of-a-composite-value {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT (p).a, (p).b FROM (SELECT '(1,x)'::pair AS p) s;
+}
+expect {
+    1|x
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-value"
+test row-cast-to-a-composite-type {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT ROW(1, 'x')::pair;
+}
+expect {
+    (1,x)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:create-type"
+test create-type-with-a-field-type-of-a-schema-without-usage {
+    CREATE ROLE cty_user;
+    CREATE SCHEMA cty_hidden;
+    CREATE TYPE cty_hidden.h AS (a int);
+    CREATE SCHEMA cty_mine;
+    GRANT CREATE, USAGE ON SCHEMA cty_mine TO cty_user;
+    SET ROLE cty_user;
+    CREATE TYPE cty_mine.m AS (f cty_hidden.h);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema cty_hidden
+}
+expect @tursopg {
+}
+
+@compat-gap "type:composite-type"
+test create-table-if-not-exists-of-the-name-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE IF NOT EXISTS pair (a int);
+    SELECT relkind FROM pg_class WHERE relname = 'pair';
+}
+expect {
+    c
+}
+@sqlstate 42P07
+expect @tursopg error {}
+
+@compat-gap "type:composite-type"
+test drop-table-if-exists-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TABLE IF EXISTS pair;
+}
+@sqlstate 42809
+expect error {
+    "pair" is not a table
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-drops-a-column-of-another-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.pair AS (a int);
+    CREATE TABLE t (p s.pair);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'p';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}

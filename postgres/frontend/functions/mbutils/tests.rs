@@ -2,6 +2,7 @@
 //! the reference server.
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::call::{oid_function_call, Site};
 use crate::functions::session::FixedSession;
 use crate::functions::tests::{call, i, row_of, run};
@@ -23,8 +24,10 @@ fn hex(digits: &str) -> Vec<u8> {
 fn outcome(symbol: &str, args: &[Value], show: impl Fn(Value) -> String) -> String {
     match call(symbol, args) {
         Ok(value) => format!("OK {}", show(value)),
-        Err(LimboError::Dialect(error)) => format!("{} {}", error.code, error.message),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(&error);
+            format!("{} {}", error.code, error.message)
+        }
     }
 }
 

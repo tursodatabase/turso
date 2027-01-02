@@ -47,7 +47,7 @@
 //! A statement that drops a column of a table deletes the rows that name
 //! the column. The other columns keep their numbers ([`AttrNumber`]).
 
-use turso_core::schema::{Column, Schema};
+use turso_core::schema::Schema;
 use turso_core::{
     ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, RemovalScope,
     Result, Value,
@@ -61,7 +61,6 @@ use std::sync::Arc;
 
 use turso_core::CatalogApply;
 
-use turso_core::schema::RelationKind;
 use turso_core::Connection;
 
 use crate::attributes::AttrNumber;
@@ -358,23 +357,18 @@ pub(crate) fn column_dependencies(
     })
 }
 
-/// The dependencies of the columns `columns` of the table `table_oid` on
-/// their types. Each column comes with its number.
-pub(crate) fn column_type_dependencies<'a>(
+/// The dependencies of the columns of the relation `table_oid` on their types. Each column comes
+/// with its number and its type.
+pub(crate) fn column_type_dependencies(
     table_oid: Oid,
-    columns: impl IntoIterator<Item = (AttrNumber, &'a Column)>,
+    columns: impl IntoIterator<Item = (AttrNumber, ast::TypeId)>,
 ) -> Vec<Dependency> {
     columns
         .into_iter()
-        .map(|(number, column)| {
-            let ty = column
-                .value_type()
-                .expect("the typer gives each column of a PostgreSQL table its type");
-            Dependency {
-                dependent: ObjectAddress::column(table_oid, number),
-                referenced: ObjectAddress::of_type(Oid::Value(i64::from(ty.ty.id.0))),
-                kind: DependencyKind::Normal,
-            }
+        .map(|(number, ty)| Dependency {
+            dependent: ObjectAddress::column(table_oid, number),
+            referenced: ObjectAddress::of_type(Oid::Value(i64::from(ty.0))),
+            kind: DependencyKind::Normal,
         })
         .collect()
 }
@@ -614,6 +608,50 @@ impl DependCatalog {
             }
         }
         dependents
+    }
+
+    /// `targets` in an order in which a DROP can drop them one by one: a target comes after the
+    /// targets that depend on it, directly or through one of their parts. Targets that no
+    /// dependency orders keep their order.
+    pub(crate) fn drop_order(&self, targets: &[Address]) -> Vec<Address> {
+        let of_same_object =
+            |a: &Address, b: &Address| a.catalog_oid == b.catalog_oid && a.oid == b.oid;
+        let owned: Vec<Vec<Address>> = targets
+            .iter()
+            .map(|target| {
+                let mut owned = vec![*target];
+                owned.extend(self.dependents(&[*target]).parts);
+                owned
+            })
+            .collect();
+        let blockers: Vec<Vec<usize>> = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let dependents = self.dependents(&[*target]).normal;
+                let blocked_by = |other: &Vec<Address>| {
+                    dependents
+                        .iter()
+                        .any(|(object, _)| other.iter().any(|part| of_same_object(part, object)))
+                };
+                (0..targets.len())
+                    .filter(|other| *other != index && blocked_by(&owned[*other]))
+                    .collect()
+            })
+            .collect();
+        let mut order: Vec<usize> = Vec::with_capacity(targets.len());
+        while order.len() < targets.len() {
+            let ready = (0..targets.len())
+                .find(|index| {
+                    !order.contains(index)
+                        && blockers[*index]
+                            .iter()
+                            .all(|blocker| order.contains(blocker))
+                })
+                .expect("the objects of a DROP do not depend on each other in a cycle");
+            order.push(ready);
+        }
+        order.into_iter().map(|index| targets[index]).collect()
     }
 
     /// Port of `findDependentObjects`: adds `object` to `found`, after the
@@ -994,17 +1032,14 @@ fn typing_oid(oid: i64) -> Option<crate::typing::Oid> {
     crate::typing::Oid::try_from(oid).ok()
 }
 
-/// The name of column `column_number` of the table of `class`.
+/// The name of column `column_number` of the table of `class`, or of the field of its composite
+/// type.
 pub(crate) fn column_name(
     conn: &Connection,
     class: &RelationClass,
     column_number: AttrNumber,
 ) -> Option<String> {
-    let table = conn
-        .current_schema()
-        .get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
-    let position = class.columns.position(column_number)?;
-    Some(table.columns()[position].name.clone())
+    class.attribute_name(&conn.current_schema(), column_number)
 }
 
 /// `getRelationDescription`: kind and name, qualified when the search path
@@ -1018,13 +1053,7 @@ pub(crate) fn relation_description(
         .classes
         .get_by_oid(relation)
         .expect("the relation has a class row");
-    let kind = match class.relkind {
-        RelationKind::Table => "table",
-        RelationKind::View => "view",
-        RelationKind::MaterializedView => "materialized view",
-        RelationKind::Index => "index",
-        RelationKind::Sequence => "sequence",
-    };
+    let kind = class.relkind.name();
     let session = crate::runtime::ConnectionSession::of(conn)?;
     let name = turso_pg_parser::quote_identifier(&class.relname);
     let oid = typing_oid(relation).expect("the oid of a class row is an oid");
