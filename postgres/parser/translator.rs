@@ -165,14 +165,7 @@ impl PostgreSQLTranslator {
         if !range_var.catalogname.is_empty() {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
-        let is_information_schema_view = range_var.schemaname == "information_schema"
-            && is_information_schema_view(&range_var.relname);
-        let mapped_name = if is_information_schema_view {
-            format!("pg_information_schema_{}", range_var.relname)
-        } else {
-            range_var.relname.clone()
-        };
-        let name = exact_name(mapped_name);
+        let name = exact_name(&range_var.relname);
         let alias = range_var
             .alias
             .as_ref()
@@ -2500,20 +2493,20 @@ impl PostgreSQLTranslator {
             }
         };
 
-        let mut default_columns = Vec::new();
-        let (body, columns) = if !select_stmt.values_lists.is_empty() {
-            if !select_stmt.sort_clause.is_empty()
+        if is_values(select_stmt)
+            && (!select_stmt.sort_clause.is_empty()
                 || select_stmt.limit_count.is_some()
                 || select_stmt.limit_offset.is_some()
-                || !select_stmt.locking_clause.is_empty()
-            {
-                return Err(ParseError::not_supported(
-                    "ORDER BY, LIMIT or OFFSET on INSERT ... VALUES",
-                )
-                .with_hint(
-                    "Write INSERT ... SELECT * FROM (VALUES ...) AS v ORDER BY ... LIMIT n.",
-                ));
-            }
+                || !select_stmt.locking_clause.is_empty())
+        {
+            return Err(ParseError::not_supported(
+                "ORDER BY, LIMIT or OFFSET on INSERT ... VALUES",
+            )
+            .with_hint("Write INSERT ... SELECT * FROM (VALUES ...) AS v ORDER BY ... LIMIT n."));
+        }
+
+        let mut default_columns = Vec::new();
+        let (body, columns) = if is_values(select_stmt) && select_stmt.with_clause.is_none() {
             // VALUES clause — compute which columns are DEFAULT in ALL rows.
             let (rows, default_mask) =
                 self.translate_values(&select_stmt.values_lists, columns.len())?;
@@ -2545,7 +2538,7 @@ impl PostgreSQLTranslator {
                 (ast::InsertBody::DefaultValues, filtered_columns)
             } else {
                 let select = ast::Select {
-                    with: self.translate_with_clause(&select_stmt.with_clause)?,
+                    with: None,
                     body: ast::SelectBody {
                         select: ast::OneSelect::Values(rows),
                         compounds: vec![],
@@ -2555,12 +2548,16 @@ impl PostgreSQLTranslator {
                 };
                 (ast::InsertBody::Select(select, upsert), filtered_columns)
             }
-        } else if is_set_operation(select_stmt) || !select_stmt.distinct_clause.is_empty() {
+        } else if is_set_operation(select_stmt)
+            || is_values(select_stmt)
+            || !select_stmt.distinct_clause.is_empty()
+        {
             // PostgreSQL's transformInsertStmt types the source like a SELECT of its own and
             // then casts each output column to its target column. A subquery in FROM gives the
             // set operation or DISTINCT its column types first, so `SELECT 1.4 UNION SELECT 1.2`
             // and `SELECT DISTINCT x FROM (VALUES (1.4), (1.2)) v(x)` insert two rows into an
-            // int4 column, as in PostgreSQL.
+            // int4 column, as in PostgreSQL. VALUES with its own WITH is such a source too, and not
+            // the VALUES list of the INSERT, so `VALUES ('9')` is text and DEFAULT is an error.
             let select = ast::Select {
                 with: None,
                 body: ast::SelectBody {
@@ -5997,18 +5994,6 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_tables"
             | "pg_indexes"
             | "pg_policies"
-    )
-}
-
-/// Whether `name` is a view of information_schema that tursopg has.
-///
-/// FIXME(pg-catalog): This hand-codes the information_schema views that
-/// tursopg implements. A lookup of the name in pg_class, in the
-/// information_schema namespace, would replace it.
-pub fn is_information_schema_view(name: &str) -> bool {
-    matches!(
-        name,
-        "schemata" | "tables" | "columns" | "column_privileges"
     )
 }
 
@@ -12140,23 +12125,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_quoted_information_schema_name_in_another_case_is_not_the_information_schema() {
-        for sql in [
-            "SELECT * FROM \"INFORMATION_SCHEMA\".tables",
-            "SELECT * FROM information_schema.\"Tables\"",
-        ] {
-            let parsed = crate::parse(sql).unwrap();
-            let translated = PostgreSQLTranslator::new()
-                .translate_with_prereqs(&parsed)
-                .unwrap();
-            assert!(
-                !format!("{translated:?}").contains("pg_information_schema_"),
-                "{sql}: {translated:?}"
-            );
-        }
-    }
-
     fn assert_translates(sql: &str) {
         let parsed = crate::parse(sql).unwrap();
         if let Err(err) = PostgreSQLTranslator::new().translate_with_prereqs(&parsed) {
@@ -13488,11 +13456,7 @@ mod tests {
             names(
                 "GRANT SELECT ON pg_class, pg_catalog.pg_roles, information_schema.schemata TO r"
             ),
-            vec![
-                "pg_class",
-                "main.pg_roles",
-                "main.pg_information_schema_schemata"
-            ]
+            vec!["pg_class", "main.pg_roles", "information_schema.schemata"]
         );
     }
 

@@ -207,7 +207,7 @@ setup default_and_text {
 }
 
 @setup default_and_text
-test error-values-with-ctes-untyped-literal-is-text {
+test values-with-ctes-untyped-values-are-text {
     INSERT INTO e WITH c AS (SELECT 1) VALUES ('9');
 }
 @sqlstate 42804
@@ -216,8 +216,8 @@ expect error {
 }
 
 @setup default_and_text
-test error-values-with-ctes-untyped-literals-of-two-rows-are-text {
-    INSERT INTO e WITH c AS (SELECT 1) VALUES ('9'), ('8');
+test values-with-ctes-null-is-text {
+    INSERT INTO e WITH c AS (SELECT 1) VALUES (NULL);
 }
 @sqlstate 42804
 expect error {
@@ -225,21 +225,12 @@ expect error {
 }
 
 @setup default_and_text
-test error-values-with-ctes-default {
-    INSERT INTO e WITH c AS (SELECT 1) VALUES (DEFAULT, 'x');
+test values-with-ctes-default {
+    INSERT INTO e (a, b) WITH c AS (SELECT 1) VALUES (DEFAULT, 'x');
 }
 @sqlstate 42601
 expect error {
-    DEFAULT is not allowed in this context
-}
-
-@setup default_and_text
-test error-values-with-ctes-default-in-one-of-two-rows {
-    INSERT INTO e WITH c AS (SELECT 1) VALUES (DEFAULT), (2);
-}
-@sqlstate 42601
-expect error {
-    DEFAULT is not allowed in this context
+    DEFAULT is only valid in INSERT VALUES
 }
 
 @setup default_and_text

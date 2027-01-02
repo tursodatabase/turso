@@ -437,8 +437,9 @@ impl std::error::Error for EnginesDiverged {}
 /// Run `config.num_statements` statements and return the statistics with
 /// the findings.
 ///
-/// The run does not stop at a failure. After a failure of a query, the run
-/// goes on with the same databases, because a query changes nothing. After
+/// The run does not stop at a failure. After a failure of a query, and
+/// after a statement that only one engine refuses to prepare, the run goes
+/// on with the same databases, because the statement changed nothing. After
 /// any other failure the engines can hold different data, so the run starts
 /// again with empty databases, a new generator seed, and the statements
 /// that are left.
@@ -773,11 +774,11 @@ impl Fuzzer {
         if shrinkable {
             let with_statement = |script: &str| Repro::from_script(&format!("{script}\n{sql};\n"));
             // The dump is the state after the statement, which is the state
-            // before it only for a query. The dump is shorter than the
-            // history, so it comes first. It does not show a failure that
-            // needs what a dump does not hold, for example the order in
-            // which the rows were written.
-            if stmt.is_read_only() {
+            // before it only for a statement that changed nothing. The dump
+            // is shorter than the history, so it comes first. It does not
+            // show a failure that needs what a dump does not hold, for
+            // example the order in which the rows were written.
+            if stmt.is_read_only() || failure.divergence.is_refusal() {
                 starts.extend(with_statement(&state_dump));
             }
             starts.extend(with_statement(&replay_history(executed_sql)));
@@ -1219,10 +1220,13 @@ impl Fuzzer {
                 OracleResult::Fail(failure) => {
                     let shrinkable = failure.divergence != Divergence::MaterializedView;
                     self.record_failure(stats, executed_sql, &schema, &stmt, &failure, shrinkable);
-                    // A query changed nothing, so the databases are still
-                    // good for the next statement. The comparison of the
-                    // tables makes sure of it.
-                    if stmt.is_read_only() && self.states_agree(&schema) {
+                    // A query changed nothing, and neither did a statement
+                    // that one engine refused to prepare, so the databases
+                    // are still good for the next statement. The comparison
+                    // of the tables makes sure of it.
+                    if (stmt.is_read_only() || failure.divergence.is_refusal())
+                        && self.states_agree(&schema)
+                    {
                         continue;
                     }
                     return Err(EnginesDiverged.into());

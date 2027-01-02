@@ -54,9 +54,8 @@ struct ExtensionCtx {
     /// The dialect of the database, which parses the schema that a
     /// table-valued function module declares.
     dialect: Arc<dyn crate::dialect::Dialect>,
-    /// Whether triggers can read the tables of the modules that are registered. Only a module of
-    /// core is trusted this way, because a trigger runs as part of an unrelated write.
-    innocuous_modules: bool,
+    /// See [`VTabImpl::innocuous`].
+    innocuous: bool,
 }
 
 unsafe extern "C" fn register_vtab_module(
@@ -79,10 +78,8 @@ unsafe extern "C" fn register_vtab_module(
     let module = Arc::new(module);
     let vmodule = VTabImpl {
         module_kind: kind,
-        implementation: ModuleImplementation::C {
-            module,
-            innocuous: ext_ctx.innocuous_modules,
-        },
+        implementation: ModuleImplementation::C(module),
+        innocuous: ext_ctx.innocuous,
     };
 
     unsafe {
@@ -113,6 +110,8 @@ unsafe extern "C" fn register_vtab_module(
 pub struct VTabImpl {
     pub(crate) module_kind: VTabKind,
     pub implementation: ModuleImplementation,
+    /// Whether triggers can read the tables of the module.
+    pub(crate) innocuous: bool,
 }
 
 /// Registers a function that core implements through the extension API.
@@ -306,7 +305,8 @@ impl Database {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: std::ptr::null(),
             dialect: self.dialect(),
-            innocuous_modules: false,
+            // The only module registered here is `generate_series`, which only computes numbers.
+            innocuous: true,
         }));
         #[allow(unused)]
         let mut ext_api = ExtensionApi {
@@ -361,10 +361,7 @@ impl Database {
         self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
         if self.dialect().facts().schema.registers_engine_table_modules {
-            // `generate_series` only computes numbers, so a trigger can read it.
-            unsafe { (*ctx).innocuous_modules = true };
             crate::series::register_extension(&mut ext_api);
-            unsafe { (*ctx).innocuous_modules = false };
         }
         #[cfg(feature = "fs")]
         {
@@ -417,7 +414,7 @@ impl Connection {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: &self.prepare_context_generation as *const _,
             dialect: self.dialect(),
-            innocuous_modules: false,
+            innocuous: false,
         };
         let ctx = Box::into_raw(Box::new(ctx)) as *mut c_void;
         ExtensionApi {

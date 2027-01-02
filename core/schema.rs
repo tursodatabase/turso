@@ -1997,32 +1997,44 @@ impl Schema {
     }
 
     pub(crate) fn copy_table_valued_functions(&mut self, source: &Schema) {
-        let source = source.namespace(NamespaceId::ROOT);
-        let objects = self.namespace_mut(NamespaceId::ROOT);
-        for (name, table) in &source.tables {
-            if matches!(table.as_ref(), Table::Virtual(vtab)
-                if vtab.kind == turso_ext::VTabKind::TableValuedFunction)
-            {
+        self.add_table_valued_functions(&source.table_valued_functions());
+    }
+
+    /// The table-valued functions of every namespace, each with its namespace.
+    pub(crate) fn table_valued_functions(
+        &self,
+    ) -> std::vec::Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)> {
+        self.namespaces
+            .iter()
+            .flat_map(|(namespace, objects)| {
                 objects
                     .tables
-                    .entry(name.clone())
-                    .or_insert_with(|| table.clone());
-            }
-        }
+                    .values()
+                    .filter_map(move |table| match table.as_ref() {
+                        Table::Virtual(vtab)
+                            if vtab.kind == turso_ext::VTabKind::TableValuedFunction =>
+                        {
+                            Some((*namespace, vtab.clone()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect()
     }
 
     /// Adds each table-valued function of `table_valued_functions` whose name no table
-    /// of the schema has. A table-valued function has no row in `sqlite_schema`, so a
+    /// of its namespace has. A table-valued function has no row in `sqlite_schema`, so a
     /// schema that is built from the rows does not have it.
     pub(crate) fn add_table_valued_functions(
         &mut self,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        table_valued_functions: &[(NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) {
-        for vtab in table_valued_functions {
+        for (namespace, vtab) in table_valued_functions {
             let normalized_name = normalize_ident(self.ident_rules, &vtab.name);
-            if !self.has_table(NamespaceId::ROOT, &normalized_name) {
+            self.add_namespace_of_object(*namespace);
+            if !self.has_table(*namespace, &normalized_name) {
                 self.insert_table(
-                    NamespaceId::ROOT,
+                    *namespace,
                     normalized_name,
                     Arc::new(Table::Virtual(vtab.clone())),
                 );
@@ -2051,6 +2063,7 @@ impl Schema {
         namespace: NamespaceId,
         table: Arc<VirtualTable>,
     ) -> Result<()> {
+        self.add_namespace_of_object(namespace);
         self.check_object_name_conflict(namespace, &table.name, SchemaObjectType::Table)?;
         let name = normalize_ident(self.ident_rules, &table.name);
         self.namespace_mut(namespace)
