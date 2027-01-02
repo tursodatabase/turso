@@ -792,7 +792,7 @@ fn emit_update_column_values<'a>(
                     continue;
                 }
                 if column_ctx.updates_rowid
-                    && (table_column.primary_key() || table_column.is_rowid_alias())
+                    && table_column.is_rowid_alias()
                     && !column_ctx.is_virtual_table
                 {
                     let rowid_set_clause_reg = column_ctx.rowid_set_clause_reg.unwrap();

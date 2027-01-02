@@ -1,0 +1,83 @@
+@database :memory:
+
+# An UPDATE that sets the rowid and a column of a PRIMARY KEY that is not an
+# INTEGER PRIMARY KEY must write the new rowid and the new column value
+# separately. Only a rowid alias shares its value with the rowid.
+
+@cross-check-integrity
+test update-rowid-and-single-column-primary-key {
+    CREATE TABLE v(a, b PRIMARY KEY);
+    INSERT INTO v(rowid, a, b) VALUES(1, 1, 1);
+    UPDATE v SET b = 7, rowid = 5;
+    SELECT rowid, * FROM v;
+    UPDATE v SET rowid = 6, b = 8;
+    SELECT rowid, * FROM v;
+    PRAGMA integrity_check;
+}
+expect {
+    5|1|7
+    6|1|8
+    ok
+}
+
+@cross-check-integrity
+test update-rowid-and-two-column-primary-key {
+    CREATE TABLE v(a, b, c, PRIMARY KEY(b, c));
+    INSERT INTO v(rowid, a, b, c) VALUES(1, 1, 1, 1);
+    UPDATE v SET b = 7, rowid = 5;
+    SELECT rowid, * FROM v;
+    PRAGMA integrity_check;
+}
+expect {
+    5|1|7|1
+    ok
+}
+
+@cross-check-integrity
+test update-rowid-and-text-primary-key {
+    CREATE TABLE v(a, b TEXT PRIMARY KEY);
+    INSERT INTO v(rowid, a, b) VALUES(1, 1, 'x');
+    UPDATE v SET b = 'y', rowid = 5;
+    SELECT rowid, * FROM v;
+    PRAGMA integrity_check;
+}
+expect {
+    5|1|y
+    ok
+}
+
+# INTEGER PRIMARY KEY DESC is not a rowid alias.
+@cross-check-integrity
+test update-rowid-and-integer-primary-key-desc {
+    CREATE TABLE v(a, b INTEGER PRIMARY KEY DESC);
+    INSERT INTO v(rowid, a, b) VALUES(1, 1, 1);
+    UPDATE v SET b = 7, rowid = 5;
+    SELECT rowid, * FROM v;
+    PRAGMA integrity_check;
+}
+expect {
+    5|1|7
+    ok
+}
+
+test update-rowid-and-not-null-primary-key-to-null {
+    CREATE TABLE v(a, b PRIMARY KEY NOT NULL);
+    INSERT INTO v(rowid, a, b) VALUES(1, 1, 1);
+    UPDATE v SET b = NULL, rowid = 5;
+}
+expect error {
+    NOT NULL constraint failed: v.b
+}
+
+@cross-check-integrity
+test update-or-replace-rowid-and-primary-key {
+    CREATE TABLE v(a, b PRIMARY KEY);
+    INSERT INTO v(rowid, a, b) VALUES(1, 1, 1), (2, 2, 2);
+    UPDATE OR REPLACE v SET b = 2, rowid = 9 WHERE a = 1;
+    SELECT rowid, * FROM v;
+    PRAGMA integrity_check;
+}
+expect {
+    9|1|2
+    ok
+}
