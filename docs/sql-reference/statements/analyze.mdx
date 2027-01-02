@@ -18,7 +18,7 @@ ANALYZE [schema-name.]table-or-index-name;
 
 ## Description
 
-The ANALYZE statement gathers statistics about the distribution of values in indexes and stores the results in the `sqlite_stat1` table (and optionally `sqlite_stat4`). The query optimizer reads these statistics to make better decisions about:
+The ANALYZE statement gathers statistics about the distribution of values in indexes and stores the results in the `sqlite_stat1` table. The query optimizer reads these statistics to make better decisions about:
 
 - Which index to use for a query
 - The order in which to process tables in a join
@@ -28,17 +28,17 @@ The ANALYZE statement gathers statistics about the distribution of values in ind
 
 | Form | Description |
 |------|-------------|
-| `ANALYZE` | Analyze all tables and indexes in all attached databases |
-| `ANALYZE schema-name` | Analyze all tables and indexes in the named database |
+| `ANALYZE` | Analyze all tables and indexes in the main database |
+| `ANALYZE schema-name` | Analyze all tables and indexes in the named database. For a database attached as `aux`, use `ANALYZE aux;`. |
 | `ANALYZE table-name` | Analyze all indexes on the named table |
 | `ANALYZE index-name` | Analyze the named index |
 
 ## Examples
 
-### Analyze All Tables
+### Analyze All Tables in the Main Database
 
 ```sql
--- Collect statistics for the entire database
+-- Collect statistics for all tables and indexes in the main database
 ANALYZE;
 ```
 
