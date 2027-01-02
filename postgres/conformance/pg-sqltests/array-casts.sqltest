@@ -186,3 +186,20 @@ test a-subscript-of-a-float8-array-has-the-type-of-its-elements {
 expect {
     2
 }
+
+# A scalar subquery that returns an array, cast to an array type, keeps the
+# elements. The cast once gave one NULL for each element, so a comparison with
+# the array was wrong without an error.
+test a-scalar-subquery-array-cast-to-its-array-type {
+    SELECT (SELECT ARRAY[1,2]::int[])::int[];
+}
+expect {
+    {1,2}
+}
+
+test any-of-a-scalar-subquery-array-cast-to-its-array-type {
+    SELECT 'foo' = ANY((SELECT ARRAY['abc','foo']::text[])::text[]);
+}
+expect {
+    t
+}
