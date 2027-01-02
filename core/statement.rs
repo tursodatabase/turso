@@ -1774,10 +1774,6 @@ impl Statement {
                         &mut self.state,
                         &self.connection,
                         &self.pager,
-                        0,
-                        "",
-                        crate::vdbe::insn::HaltAction::ABORT,
-                        None,
                     ) {
                         Ok(vdbe::execute::InsnFunctionStepResult::Done) => {
                             halt_completed = true;

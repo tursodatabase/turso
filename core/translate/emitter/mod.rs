@@ -46,12 +46,13 @@ use crate::vdbe::{
     affinity::Affinity,
     builder::{CursorKey, CursorType, DmlColumnContext, ProgramBuilder, SelfTableContext},
     insn::{
-        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, InsertFlags, Insn,
+        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, HaltError,
+        InsertFlags, Insn,
     },
     BranchOffset, CursorID,
 };
 use crate::{
-    error::SQLITE_CONSTRAINT_CHECK,
+    error::ErrorAction,
     function::Func,
     sync::Arc,
     util::{exprs_are_equivalent, parse_numeric_literal},
@@ -2563,14 +2564,10 @@ fn emit_check_constraint_bytecode(
                         )?;
                     }
                 }
-                program.emit_insn(Insn::Halt {
-                    constraint_info: Some(Box::new(constraint_info)),
-                    err_code: SQLITE_CONSTRAINT_CHECK,
+                program.emit_halt_err(HaltError::Constraint {
+                    info: constraint_info,
                     description: constraint_name.into(),
-                    on_error: crate::vdbe::insn::HaltAction::Error(
-                        crate::error::ErrorAction::from_resolve_type(or_conflict),
-                    ),
-                    description_reg: None,
+                    action: ErrorAction::from_resolve_type(or_conflict),
                 });
             }
         }

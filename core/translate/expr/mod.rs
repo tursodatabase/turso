@@ -1,5 +1,5 @@
 use crate::ast::{self, Expr, ResolveType, SubqueryType, TableInternalId, UnaryOperator};
-use crate::error::{SQLITE_CONSTRAINT_TRIGGER, SQLITE_ERROR};
+use crate::error::ErrorAction;
 use crate::translate::optimizer::constraints::ConstraintOperator;
 use crate::turso_assert;
 use tracing::{instrument, Level};
@@ -29,7 +29,7 @@ use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorKey, DmlColumnContext, SelfTableContext};
 use crate::vdbe::{
     builder::ProgramBuilder,
-    insn::{CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
+    insn::{CmpInsFlags, ConstraintInfo, HaltError, InsertFlags, Insn},
     BranchOffset, CursorID,
 };
 use crate::{LimboError, Numeric, Result, Value};

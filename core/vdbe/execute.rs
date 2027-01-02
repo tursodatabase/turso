@@ -4,7 +4,6 @@ use crate::alloc::{
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
 use crate::dialect::{ScalarFuncContext, StatementTimes};
-use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
@@ -51,7 +50,7 @@ use crate::vdbe::affinity::{
 };
 use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltError, HaltOutcome, InsertFlags, Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -80,11 +79,7 @@ use crate::{
     TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
-    error::{
-        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
-        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
-        SQLITE_ERROR, SQLITE_FULL,
-    },
+    error::{ErrorAction, LimboError},
     function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
     translate::emitter::TransactionMode,
 };
@@ -3114,16 +3109,12 @@ pub(super) fn op_prev(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Ends the program without an error.
 pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
-    err_code: usize,
-    description: &str,
-    on_error: HaltAction,
-    constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
     let mv_store = state.mv_store(connection).cloned();
@@ -3131,76 +3122,6 @@ pub(crate) fn halt(
     // halt() runs while the statement is still stepping, so it is always
     // counted in n_active_root_statements here.
     let can_autocommit_now = state.can_autocommit_now(connection, true);
-
-    if err_code > 0 {
-        vtab_rollback_all(connection)?;
-    }
-
-    // RAISE(IGNORE) signals the parent to skip the current row
-    if on_error == HaltAction::Ignore {
-        // RAISE(IGNORE) is not an error: the frame unwinds, but everything
-        // the trigger wrote before the RAISE is kept. Stage index-method
-        // writes now, exactly like the normal trigger-subprogram halt
-        // below, so the kept base rows keep their index entries too.
-        if program.is_trigger_subprogram() {
-            return_if_io!(state, index_method_stage_statement_all(state));
-        }
-
-        return Err(LimboError::RaiseIgnore.into());
-    }
-
-    let constraint_error = match err_code {
-        0 => None,
-        SQLITE_CONSTRAINT_PRIMARYKEY
-        | SQLITE_CONSTRAINT_UNIQUE
-        | SQLITE_CONSTRAINT_CHECK
-        | SQLITE_CONSTRAINT_NOTNULL
-        | SQLITE_CONSTRAINT_FOREIGNKEY
-        | SQLITE_CONSTRAINT_TRIGGER => Some(build_constraint_violation_error(
-            program,
-            state,
-            constraint_info,
-            err_code,
-            description,
-        )),
-        SQLITE_FULL => Some(LimboError::DatabaseFull),
-        // SQLITE_ERROR is a generic error (e.g. ALTER TABLE validation), not a constraint.
-        // SqlError displays bare like sqlite3_errmsg and abort() doesn't apply
-        // ON CONFLICT resolution to it.
-        SQLITE_ERROR => Some(LimboError::SqlError(description.to_string())),
-        _ => Some(LimboError::Constraint(format!(
-            "undocumented halt error code {description}"
-        ))),
-    };
-
-    if let Some(error) = constraint_error {
-        // The error carries the action of the Halt, and the program that
-        // aborts applies it (see `LimboError::error_action`). A FAIL error
-        // keeps the changes made before it, unless a foreign key violation
-        // replaces it, and the dispatch loop commits them in autocommit mode
-        // (see `Program::finish_pending_fail`).
-        let error = match (on_error, error) {
-            // A failed constraint keeps its action in the violation, so that
-            // the caller sees the same error whatever the conflict resolution
-            // is.
-            (HaltAction::Error(action), LimboError::ConstraintViolation(mut violation)) => {
-                violation.error_action = action;
-                LimboError::ConstraintViolation(violation)
-            }
-            (HaltAction::Error(action), error) => {
-                turso_assert!(
-                    action == ErrorAction::Abort,
-                    "only a constraint halt carries FAIL or ROLLBACK"
-                );
-                error
-            }
-            // A RAISE error (a trigger constraint, or an error outside a
-            // trigger).
-            (HaltAction::Raise(action), error) => LimboError::Raise(action, Box::new(error)),
-            (HaltAction::Ignore, _) => unreachable!("RAISE(IGNORE) returns above"),
-        };
-        return Err(error.into());
-    }
 
     tracing::trace!(
         "halt(auto_commit={}, can_autocommit_now={})",
@@ -3322,59 +3243,6 @@ pub(crate) fn halt(
         }
         Ok(InsnFunctionStepResult::Done)
     }
-}
-
-fn build_constraint_violation_error(
-    program: &Program,
-    state: &ProgramState,
-    info: Option<&ConstraintInfo>,
-    err_code: usize,
-    description: &str,
-) -> LimboError {
-    let (kind, message) = match err_code {
-        SQLITE_CONSTRAINT_PRIMARYKEY => (
-            ConstraintKind::PrimaryKey,
-            format!("UNIQUE constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_UNIQUE => (
-            ConstraintKind::Unique,
-            format!("UNIQUE constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_CHECK => (
-            ConstraintKind::Check,
-            format!("CHECK constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_NOTNULL => (
-            ConstraintKind::NotNull,
-            format!("NOT NULL constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_FOREIGNKEY => (ConstraintKind::ForeignKey, description.to_string()),
-        SQLITE_CONSTRAINT_TRIGGER => (ConstraintKind::Trigger, description.to_string()),
-        _ => (ConstraintKind::Other, description.to_string()),
-    };
-    let mut violation = ConstraintViolation::new(kind, message);
-    if let Some(info) = info {
-        violation.kind = info.kind;
-        violation.table_name = Some(info.table_name.as_str().to_string());
-        violation.constraint_name.clone_from(&info.constraint_name);
-        violation.index.clone_from(&info.index);
-        violation.column_names = info
-            .column_names
-            .iter()
-            .map(|name| name.as_str().to_string())
-            .collect();
-        if !program.hides_constraint_values {
-            violation.values = info
-                .violation_regs
-                .iter()
-                .map(|&reg| state.registers[reg as usize].get_value().clone())
-                .collect();
-            violation.row_values = info.row_values;
-        }
-        violation.foreign_key = info.foreign_key.as_deref().cloned();
-        violation.existing_row = program.checks_existing_rows;
-    }
-    LimboError::ConstraintViolation(Box::new(violation))
 }
 
 /// Call xCommit on all virtual tables that participated in the current transaction.
@@ -3678,34 +3546,12 @@ pub(super) fn op_halt(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        Halt {
-            constraint_info,
-            err_code,
-            description,
-            on_error,
-            description_reg,
-        },
-        insn
-    );
-    // If description_reg is set, read the error message from that register at runtime
-    // (used by RAISE with expression-based error messages). Each statement
-    // ends with a Halt, so the static description is borrowed, not copied.
-    let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
-    } else {
-        std::borrow::Cow::Borrowed(description.as_str())
-    };
-    halt(
-        program,
-        state,
-        connection,
-        pager,
-        *err_code,
-        &desc,
-        *on_error,
-        constraint_info.as_deref(),
-    )
+    load_insn!(Halt { outcome }, insn);
+    match outcome {
+        HaltOutcome::Done(_) => halt(program, state, connection, pager),
+        HaltOutcome::SkipRow => halt_and_skip_row(program, state),
+        HaltOutcome::Fail(error) => halt_with_error(program, state, connection, error),
+    }
 }
 
 pub(super) fn op_halt_if_null(
@@ -3713,33 +3559,61 @@ pub(super) fn op_halt_if_null(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        HaltIfNull {
-            constraint_info,
-            target_reg,
-            err_code,
-            description,
-            on_error,
-        },
-        insn
-    );
+    load_insn!(HaltIfNull { target_reg, error }, insn);
     if matches!(state.registers[*target_reg].get_value(), Value::Null) {
-        halt(
-            program,
-            state,
-            connection,
-            pager,
-            *err_code,
-            description,
-            HaltAction::Error(*on_error),
-            constraint_info.as_deref(),
-        )
+        halt_with_error(program, state, connection, error)
     } else {
         state.pc += 1;
         Ok(InsnFunctionStepResult::Step)
     }
+}
+
+/// Ends a trigger program with RAISE(IGNORE), which signals the parent to skip
+/// the current row.
+fn halt_and_skip_row(program: &Program, state: &mut ProgramState) -> InsnResult {
+    state.halt_in_progress = true;
+    // RAISE(IGNORE) is not an error: the frame unwinds, but everything
+    // the trigger wrote before the RAISE is kept. Stage index-method
+    // writes now, exactly like the normal trigger-subprogram halt
+    // in `halt`, so the kept base rows keep their index entries too.
+    if program.is_trigger_subprogram() {
+        return_if_io!(state, index_method_stage_statement_all(state));
+    }
+    Err(LimboError::RaiseIgnore.into())
+}
+
+/// Ends the program with `error`. The error carries its action, and the
+/// program that aborts applies it (see `LimboError::error_action`). A FAIL
+/// error keeps the changes made before it, unless a foreign key violation
+/// replaces it, and the dispatch loop commits them in autocommit mode (see
+/// `Program::finish_pending_fail`).
+fn halt_with_error(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    error: &HaltError,
+) -> InsnResult {
+    state.halt_in_progress = true;
+    vtab_rollback_all(connection)?;
+    let error = match error {
+        HaltError::Known(error) => error.clone(),
+        HaltError::Constraint {
+            info,
+            description,
+            action,
+        } => constraint_violation_error(program, state, info, description, *action),
+        HaltError::Raise {
+            message_reg,
+            action,
+            in_trigger,
+        } => {
+            let message = state.registers[*message_reg as usize].get_value();
+            LimboError::raise(message.to_string(), *action, *in_trigger)
+        }
+    };
+    Err(error.into())
 }
 
 pub(super) fn op_row_security_violation(
@@ -13699,12 +13573,6 @@ pub(super) fn op_sequence_commit_inner_tx(
             state.sequence_inner_tx_pending = None;
             conn.set_mv_tx_for_db(*db, saved_outer);
             // Bail out with Busy when the retry budget is exhausted.
-            // Routing this through `Insn::Halt { err_code: SQLITE_BUSY }`
-            // would land in `op_halt`'s constraint_error catch-all and be
-            // mis-wrapped as `LimboError::Constraint("undocumented halt
-            // error code ...")` — `halt()` is for permanent statement
-            // errors, not transient retryable ones. Returning Err here
-            // surfaces as a proper `LimboError::Busy` to the caller.
             state.sequence_inner_retry_count = state.sequence_inner_retry_count.saturating_add(1);
             // Mirror onto the connection so cross-statement observers (tests
             // asserting that the non-CYCLE hot path is conflict-free) can
@@ -17074,12 +16942,12 @@ pub(super) fn op_fk_counter(
     load_insn!(FkCounter { count, counter }, insn);
     match counter {
         FkCounterKind::Statement => state.count_fk_immediate(count, |state, info| {
-            build_constraint_violation_error(
+            constraint_violation_error(
                 program,
                 state,
-                Some(info),
-                SQLITE_CONSTRAINT_FOREIGNKEY,
+                info,
                 "FOREIGN KEY constraint failed",
+                ErrorAction::Abort,
             )
         }),
         FkCounterKind::Transaction(counter) => {
@@ -17157,12 +17025,12 @@ pub(super) fn op_fk_restrict(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    let error = build_constraint_violation_error(
+    let error = constraint_violation_error(
         program,
         state,
-        constraint_info.as_deref(),
-        SQLITE_CONSTRAINT_FOREIGNKEY,
+        constraint_info,
         "FOREIGN KEY constraint failed",
+        ErrorAction::Abort,
     );
     // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
     // actions fires during row execution, while PostgreSQL checks every key
@@ -17178,6 +17046,48 @@ pub(super) fn op_fk_restrict(
     state.record_fk_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// The error of the failed constraint `info`. See [HaltError::Constraint].
+fn constraint_violation_error(
+    program: &Program,
+    state: &ProgramState,
+    info: &ConstraintInfo,
+    description: &str,
+    action: ErrorAction,
+) -> LimboError {
+    let message = match info.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
+            format!("UNIQUE constraint failed: {description}")
+        }
+        ConstraintKind::Check => format!("CHECK constraint failed: {description}"),
+        ConstraintKind::NotNull => format!("NOT NULL constraint failed: {description}"),
+        ConstraintKind::ForeignKey
+        | ConstraintKind::Trigger
+        | ConstraintKind::Datatype
+        | ConstraintKind::Other => description.to_string(),
+    };
+    let mut violation = ConstraintViolation::new(info.kind, message);
+    violation.error_action = action;
+    violation.table_name = Some(info.table_name.as_str().to_string());
+    violation.constraint_name.clone_from(&info.constraint_name);
+    violation.index.clone_from(&info.index);
+    violation.column_names = info
+        .column_names
+        .iter()
+        .map(|name| name.as_str().to_string())
+        .collect();
+    if !program.hides_constraint_values {
+        violation.values = info
+            .violation_regs
+            .iter()
+            .map(|&reg| state.registers[reg as usize].get_value().clone())
+            .collect();
+        violation.row_values = info.row_values;
+    }
+    violation.foreign_key = info.foreign_key.as_deref().cloned();
+    violation.existing_row = program.checks_existing_rows;
+    LimboError::ConstraintViolation(Box::new(violation))
 }
 
 pub(super) fn op_hash_build(
