@@ -957,6 +957,7 @@ fn fire_trigger(
                 resolver,
                 statement.table,
                 row,
+                &trigger.trigger,
                 when_clause,
             )?),
             None => None,
@@ -1043,6 +1044,7 @@ fn emit_trigger_when_clause(
     resolver: &mut Resolver,
     table: &BTreeTable,
     rows: &FiringRow,
+    trigger: &Arc<Trigger>,
     when_clause: &ast::Expr,
 ) -> Result<BranchOffset> {
     crate::stack::trace_stack!("when_clause");
@@ -1056,14 +1058,20 @@ fn emit_trigger_when_clause(
     // The statement that fires the trigger runs on the connection of the
     // bodies, which the factory also reads (see TriggerFactory::of).
     let connection = resolver.fork_shared.trigger_bodies.connection();
-    plan_subqueries_in_expr_without_from_clause(
+    // The firing statement compiles the WHEN clause, but its queries have the
+    // limits of a query in the trigger: see
+    // [crate::translate::subquery::plan_from_clause_subqueries].
+    let firing_program_trigger = program.trigger.replace(trigger.clone());
+    let planned = plan_subqueries_in_expr_without_from_clause(
         program,
         &mut subqueries,
         &mut when_expr,
         &BindScope::default(),
         resolver,
         &connection,
-    )?;
+    );
+    program.trigger = firing_program_trigger;
+    planned?;
     // Emit the planned subqueries so their results are available when we evaluate the WHEN expression.
     // Always treat these as correlated (no `Once` caching) because the WHEN clause is evaluated
     // per-row, and trigger bodies may modify the tables referenced by the subquery between evaluations.
