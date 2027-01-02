@@ -2541,9 +2541,10 @@ fn bind_insert_source(
         }
         InsertBody::Select(select, _) => select,
     };
+    let is_query = is_query_source(&select, resolver);
     // DEFAULT is a value only in a VALUES list that is the source itself. In a compound SELECT it
     // stays, and binding refuses it.
-    if let (OneSelect::Values(rows), []) = (&mut select.body.select, &*select.body.compounds) {
+    if let (OneSelect::Values(rows), false) = (&mut select.body.select, is_query) {
         for row in rows.iter_mut() {
             resolve_defaults_in_row(row, table, targets, resolver)?;
         }
@@ -2556,15 +2557,27 @@ fn bind_insert_source(
             return bind_insert_row(row, target_column, binder, resolver, connection, scope);
         }
     }
-    let query = bind_query(
+    let mut query = bind_query(
         select,
         resolver,
         binder,
         QueryDestination::Unset,
         connection,
         scope,
-        QueryUse::InsertSource(target_column),
+        if is_query {
+            QueryUse::Query
+        } else {
+            QueryUse::InsertSource(target_column)
+        },
     )?;
+    if is_query {
+        query.plan = resolver.typing.assign_insert_source(
+            query.plan,
+            target_column,
+            || binder.table_reference_counter.next(),
+            resolver,
+        )?;
+    }
     Ok(BoundInsertSource {
         source: InsertSource::Query(Box::new(query)),
         values: Vec::new(),
@@ -2604,6 +2617,23 @@ fn bind_insert_row(
         values,
         value_subqueries: query.subqueries.into_inner(),
     })
+}
+
+/// Whether the values of `source` get their types before the INSERT converts them. So `'9'` is
+/// text in these sources, and DEFAULT is not a value: a set operation, a SELECT DISTINCT, and in
+/// some dialects a VALUES list with a WITH clause
+/// ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
+fn is_query_source(source: &ast::Select, resolver: &Resolver) -> bool {
+    !source.body.compounds.is_empty()
+        || match &source.body.select {
+            OneSelect::Select { distinctness, .. } => matches!(
+                distinctness,
+                Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::DistinctOn(_))
+            ),
+            OneSelect::Values(_) => {
+                resolver.facts().writes.insert_values_with_ctes_is_query && source.with.is_some()
+            }
+        }
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values

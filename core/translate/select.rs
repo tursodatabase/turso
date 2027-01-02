@@ -2,12 +2,13 @@ use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
     default_column_name, function_value_name, result_column_name_from_subquery, whole_row_name,
-    Distinctness, InSeekSource, JoinOrder, JoinOrderMember, NamedWindowBound, NamedWindowDef,
-    Operation, OuterQueryReference, QueryDestination, Search, TableReferences, Window,
+    Distinctness, InSeekSource, JoinOrder, JoinOrderMember, JoinedTable, NamedWindowBound,
+    NamedWindowDef, Operation, OuterQueryReference, OutputColumnNames, QueryDestination, Search,
+    TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
-use crate::ast::{self, CompoundSelect, Expr};
+use crate::ast::{self, CompoundSelect, Expr, TableInternalId};
 use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases, ResultListUse};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
@@ -133,25 +134,34 @@ pub(super) fn compile_query(
 
 /// Casts each value of an INSERT source to the type of its target column, with the typer.
 /// Example: `INSERT INTO t (i) SELECT 1.6` stores 2 in an int4 column.
+///
+/// The cast comes after a set operation and after DISTINCT, as in PostgreSQL: `SELECT 1.4 UNION
+/// SELECT 1.2` inserts 1 twice into an int4 column. So these sources become a subquery, and the
+/// INSERT casts the columns that it reads from there.
 pub(super) fn assign_insert_source(
-    plan: &mut Plan,
+    source: Plan,
     target_column: InsertTargetColumn<'_, '_>,
+    subquery_id: impl FnOnce() -> TableInternalId,
+    resolver: &Resolver,
     typing: &crate::translate::typing::StatementTypingState,
-) -> Result<()> {
-    let Plan::Select(select) = plan else {
-        // FIXME(pg-typer-hooks): PostgreSQL casts the source columns after the set operation, so
-        // `SELECT 1.4 UNION SELECT 1.2` inserts 1 twice into int4. Needs a subquery above it.
-        return Err(crate::dialect::typer::typer_gap_error(
-            "an INSERT whose source is a set operation",
-        ));
+) -> Result<Plan> {
+    let mut select = match source {
+        Plan::Select(select)
+            if !select
+                .bound_clauses
+                .as_ref()
+                .is_some_and(|clauses| clauses.is_distinct()) =>
+        {
+            select
+        }
+        source => select_all_from(source, subquery_id(), resolver)?,
     };
     let SelectPlan {
         values,
         result_columns,
         table_references,
-        bound_clauses,
         ..
-    } = &mut **select;
+    } = &mut *select;
     if !values.is_empty() {
         for row in values.iter_mut() {
             let num_values = row.len();
@@ -160,16 +170,7 @@ pub(super) fn assign_insert_source(
                 typing.assign_insert_value(value, target, Some(&*table_references))?;
             }
         }
-        return Ok(());
-    }
-    if bound_clauses
-        .as_ref()
-        .is_some_and(|clauses| clauses.is_distinct())
-    {
-        // FIXME(pg-typer-hooks): as above, a cast here runs before DISTINCT, not after it.
-        return Err(crate::dialect::typer::typer_gap_error(
-            "an INSERT whose source is a SELECT DISTINCT",
-        ));
+        return Ok(Plan::Select(select));
     }
     let num_columns = result_columns.len();
     for (position, column) in result_columns.iter_mut().enumerate() {
@@ -177,7 +178,78 @@ pub(super) fn assign_insert_source(
         typing.assign_insert_value(&mut column.expr, target, Some(&*table_references))?;
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
-    Ok(())
+    Ok(Plan::Select(select))
+}
+
+/// Returns a SELECT of all columns of the bound query `source`, which becomes a FROM subquery.
+fn select_all_from(
+    mut source: Plan,
+    subquery_id: TableInternalId,
+    resolver: &Resolver,
+) -> Result<Box<SelectPlan>> {
+    let result_columns = (0..source.select_result_columns().len())
+        .map(|column| ResultSetColumn {
+            expr: ast::Expr::Column {
+                database: None,
+                table: subquery_id,
+                column,
+                is_rowid_alias: false,
+            },
+            alias: None,
+            implicit_column_name: None,
+            written_name: None,
+            contains_aggregates: false,
+            value_type: None,
+            name_source: NameSource::Text,
+        })
+        .collect::<Vec<_>>();
+    super::compound_select::set_select_plan_destination(
+        &mut source,
+        &QueryDestination::placeholder_for_subquery(),
+    );
+    let subquery = JoinedTable::new_subquery_from_plan(
+        "(insert-source)".to_string(),
+        source,
+        None,
+        subquery_id,
+        None,
+        OutputColumnNames::AsWritten,
+        None,
+        false,
+        resolver,
+    )?;
+    let mut table_references = TableReferences::new(vec![subquery], vec![]);
+    for column in 0..result_columns.len() {
+        table_references.mark_column_used(subquery_id, column);
+    }
+    Ok(Box::new(SelectPlan {
+        join_order: smallvec::smallvec![JoinOrderMember {
+            table_id: subquery_id,
+            original_idx: 0,
+            is_outer: false,
+        }],
+        table_references,
+        result_columns,
+        where_clause: vec![],
+        group_by: None,
+        order_by: vec![],
+        aggregates: vec![],
+        limit: None,
+        offset: None,
+        contains_constant_false_condition: false,
+        query_destination: QueryDestination::Unset,
+        distinctness: Distinctness::NonDistinct,
+        values: vec![],
+        window: None,
+        constant_frame_offsets: vec![],
+        non_from_clause_subqueries: vec![],
+        input_cardinality_hint: None,
+        estimated_output_rows: None,
+        estimated_cost: None,
+        simple_aggregate: None,
+        codegen_error: None,
+        bound_clauses: None,
+    }))
 }
 
 /// Casts the one value of `plan`, a SELECT of one value without FROM, to the type of
@@ -429,9 +501,12 @@ pub(super) fn bind_select_arms(
     // [bind_values_row] converts each row of a VALUES source before it reads the next row.
     let is_converted = matches!(&plan, Plan::Select(select) if !select.values.is_empty());
     if let (QueryUse::InsertSource(target_column), false) = (query_use, is_converted) {
-        resolver
-            .typing
-            .assign_insert_source(&mut plan, target_column)?;
+        plan = resolver.typing.assign_insert_source(
+            plan,
+            target_column,
+            || binder.table_reference_counter.next(),
+            resolver,
+        )?;
     }
     Ok(plan)
 }
