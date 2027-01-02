@@ -59,10 +59,10 @@ use turso_ext::{
 };
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgAttribute, PgClass,
-    PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger,
+    PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgExtension,
     PgForeignDataWrapper, PgIndex, PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl,
-    PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt,
-    PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
+    PgPolicy, PgProc, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence,
+    PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 27]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 29]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -179,7 +179,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 27]> = LazyLock::new(|| {
         // lookup of the name in pg_class through the schemas of the search
         // path, would replace it.
         Catalog::of::<PgStatisticExt>(),
-        // No statement writes it yet: CREATE TRIGGER does not write a row.
+        // CREATE TRIGGER, DROP TRIGGER and the statements that drop a table
+        // or a function with triggers write it, and the load of the schema
+        // state reads it.
         Catalog::of::<PgTrigger>(),
         // No statement writes it yet: CREATE USER MAPPING is not supported.
         // FIXME(pg-search-path): the name alone makes a relation this
@@ -198,6 +200,8 @@ static CATALOG_TABLES: LazyLock<[Catalog; 27]> = LazyLock::new(|| {
         Catalog::of::<PgForeignDataWrapper>(),
         // No statement writes it yet: the frontend has no large objects.
         Catalog::of::<PgLargeobjectMetadata>(),
+        Catalog::of::<PgExtension>(),
+        Catalog::of::<PgProc>(),
     ]
 });
 

@@ -136,3 +136,49 @@ expect {
     2
     4
 }
+
+# NOT EXISTS becomes a hash anti-join. pa is the build side. The planner searches pa through an
+# index and materializes the rows that it finds before it builds the hash table.
+
+setup parent-and-child {
+    CREATE TABLE pa (id text PRIMARY KEY, k int);
+    CREATE INDEX pa_k ON pa (k);
+    CREATE TABLE ch (id int, pid text);
+    INSERT INTO pa VALUES ('a', 1), ('b', 1), ('c', 1), ('d', 2);
+    INSERT INTO ch VALUES (1, 'a'), (2, 'c'), (3, NULL);
+}
+
+@setup parent-and-child
+test not-exists-with-an-in-list-on-the-primary-key {
+    SELECT id FROM pa WHERE id IN ('a', 'b') AND NOT EXISTS (SELECT 1 FROM ch WHERE ch.pid = pa.id);
+}
+expect {
+    b
+}
+
+@setup parent-and-child
+test not-exists-with-equality-on-an-index {
+    SELECT id FROM pa WHERE k = 1 AND NOT EXISTS (SELECT 1 FROM ch WHERE ch.pid = pa.id);
+}
+expect {
+    b
+}
+
+@setup parent-and-child
+test not-exists-with-a-range-on-an-index {
+    SELECT id FROM pa WHERE k > 1 AND k < 5 AND NOT EXISTS (SELECT 1 FROM ch WHERE ch.pid = pa.id);
+}
+expect {
+    d
+}
+
+@setup parent-and-child
+test delete-not-exists-with-an-in-list-on-the-primary-key {
+    DELETE FROM pa WHERE id IN ('a', 'b') AND NOT EXISTS (SELECT 1 FROM ch WHERE ch.pid = pa.id);
+    SELECT id FROM pa ORDER BY id;
+}
+expect {
+    a
+    c
+    d
+}

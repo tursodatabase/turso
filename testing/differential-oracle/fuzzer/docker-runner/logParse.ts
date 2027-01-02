@@ -20,13 +20,47 @@ export function extractFailureInfo(
 ): StackTraceInfo | AssertionFailureInfo {
 	const lines = output.split("\n");
 
-	const info = getTraceFromOutput(lines) ?? getAssertionFailureInfo(lines);
+	const info =
+		getNewFinding(lines) ??
+		getTraceFromOutput(lines) ??
+		getAssertionFailureInfo(lines);
 
 	if (!info) {
 		throw new Error("No failure information found");
 	}
 
 	return info;
+}
+
+/**
+ * The first new finding of the run. The fuzzer prints one line per distinct
+ * failure, and its shrunk statement on the next line:
+ *
+ *   dfz-ba374005df x3 [NEW] rows differ (blob where the reference has text)
+ *       SELECT X'' || X''
+ *
+ * A finding that the run did not fully shrink has `[NEW, <why>]`.
+ *
+ * Two runs that find the same bug print the same id, so the id starts the
+ * main error, which becomes the title of the issue.
+ */
+function getNewFinding(lines: string[]): AssertionFailureInfo | null {
+	const index = lines.findIndex((line) =>
+		/^dfz-[0-9a-f]{10} x\d+ \[NEW(, [^\]]*)?\] /.test(line),
+	);
+	if (index === -1) {
+		return null;
+	}
+	const [, id, difference] =
+		lines[index]!.match(
+			/^(dfz-[0-9a-f]{10}) x\d+ \[NEW(?:, [^\]]*)?\] (.*)$/,
+		) ?? [];
+	const statement = (lines[index + 1] ?? "").trim();
+	return {
+		type: "assertion",
+		output: lines.slice(index, index + 50).join("\n"),
+		mainError: `${id}: ${difference}: ${statement}`,
+	};
 }
 
 function getTraceFromOutput(lines: string[]): StackTraceInfo | null {

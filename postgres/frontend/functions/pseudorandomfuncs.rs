@@ -9,8 +9,8 @@
 //! The C file has the state of the generator in two static variables of
 //! the backend process, so each session has its own generator. `setseed`
 //! in a session fixes the numbers that the session gets after it. Here
-//! [BackendPrng] is that state, and [with_backend_prng] finds the state of
-//! the session of a call.
+//! [BackendPrng] is that state, and the session of a call has it
+//! ([SessionState::backend_prng](crate::functions::session::SessionState::backend_prng)).
 //!
 //! Not done:
 //! - `numeric_random` (`random(numeric, numeric)`): it calls
@@ -19,8 +19,6 @@
 //!   reaches it. The port needs the Rust port of `random_numeric`.
 
 mod pg_prng;
-
-use std::cell::RefCell;
 
 use turso_core::{Result, Value};
 
@@ -44,7 +42,7 @@ pub(super) const PORTS: &[Port] = ports![setseed, drandom, drandom_normal, int4r
 /// static variables `prng_state` and `prng_seed_set` of the C file. It is
 /// None until a function seeds it.
 #[derive(Default)]
-struct BackendPrng(Option<PgPrngState>);
+pub(crate) struct BackendPrng(Option<PgPrngState>);
 
 impl BackendPrng {
     /// `initialize_prng`: seeds the generator if no call has done it yet
@@ -70,30 +68,12 @@ impl BackendPrng {
     }
 }
 
-/// Runs `f` on the generator of the session `session`.
-// FIXME(pg-session-state): in PostgreSQL the generator is a static variable
-// of the backend process, so it belongs to one session. `Session` has no
-// place for such state, so this keeps one generator for each thread. That
-// is the generator of the session only while one thread runs all the calls
-// of a session and of no other session. A `BackendPrng` that the session
-// owns, and that `Session` gives to this function, replaces the thread
-// local.
-fn with_backend_prng<R>(session: &dyn Session, f: impl FnOnce(&mut BackendPrng) -> R) -> R {
-    thread_local! {
-        static PRNG: RefCell<BackendPrng> = RefCell::new(BackendPrng::default());
-    }
-    let _ = session;
-    PRNG.with_borrow_mut(f)
-}
-
-/// [with_backend_prng] on the state of the generator, which is seeded
-/// first if no call has done it.
+/// Runs `f` on the state of the generator of the call's session, which is
+/// seeded first if no call has done it.
 fn with_prng_state<R>(call: &Call<'_>, f: impl FnOnce(&mut PgPrngState) -> R) -> R {
     let session = call.session();
-    with_backend_prng(
-        session,
-        |prng| f(prng.initialize(session, pg_strong_random)),
-    )
+    let mut prng = session.backend_prng().lock().unwrap();
+    f(prng.initialize(session, pg_strong_random))
 }
 
 /// Seeds the generator from a value in the range [-1.0, 1.0].
@@ -110,9 +90,7 @@ fn setseed(call: &Call<'_>) -> Result<Value> {
         ));
     }
 
-    with_backend_prng(call.session(), |prng| {
-        prng.0 = Some(pg_prng_fseed(seed));
-    });
+    call.session().backend_prng().lock().unwrap().0 = Some(pg_prng_fseed(seed));
 
     Ok(void())
 }
@@ -178,30 +156,42 @@ fn lower_bound_above_upper_bound() -> turso_core::LimboError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::call::Site;
+    use crate::functions::oid_function_call;
     use crate::functions::session::FixedSession;
-    use crate::functions::tests::{error_of, i, int32, run};
+    use crate::functions::tests::{error_of, i, int32, row_of};
 
-    fn seed(value: f64) {
-        assert_eq!(run("setseed", &[datum::float8(value)]), void());
-    }
+    /// A session that calls the functions of this module.
+    #[derive(Default)]
+    struct TestSession(FixedSession);
 
-    fn random() -> f64 {
-        datum::get_float8(&run("drandom", &[]))
-    }
+    impl TestSession {
+        fn run(&self, symbol: &str, args: &[Value]) -> Value {
+            oid_function_call(row_of(symbol).oid, &Site::DIRECT, &self.0, args).unwrap()
+        }
 
-    fn random_int4(min: i32, max: i32) -> i32 {
-        int32(run("int4random", &[i(min), i(max)]))
-    }
+        fn seed(&self, value: f64) {
+            assert_eq!(self.run("setseed", &[datum::float8(value)]), void());
+        }
 
-    fn random_int8(min: i64, max: i64) -> i64 {
-        datum::get_int64(&run("int8random", &[i(min), i(max)]))
-    }
+        fn random(&self) -> f64 {
+            datum::get_float8(&self.run("drandom", &[]))
+        }
 
-    fn random_normal(mean: f64, stddev: f64) -> f64 {
-        datum::get_float8(&run(
-            "drandom_normal",
-            &[datum::float8(mean), datum::float8(stddev)],
-        ))
+        fn random_int4(&self, min: i32, max: i32) -> i32 {
+            int32(self.run("int4random", &[i(min), i(max)]))
+        }
+
+        fn random_int8(&self, min: i64, max: i64) -> i64 {
+            datum::get_int64(&self.run("int8random", &[i(min), i(max)]))
+        }
+
+        fn random_normal(&self, mean: f64, stddev: f64) -> f64 {
+            datum::get_float8(&self.run(
+                "drandom_normal",
+                &[datum::float8(mean), datum::float8(stddev)],
+            ))
+        }
     }
 
     /// `log` and `sin` of two C libraries can differ in the last digit.
@@ -218,21 +208,22 @@ mod tests {
     /// `select setseed(0.5)`, in this order.
     #[test]
     fn the_sequence_after_setseed() {
-        seed(0.5);
-        assert_eq!(random(), 0.9851677175347999);
-        assert_eq!(random(), 0.825301858027981);
-        assert_eq!(random(), 0.12974610012450416);
-        assert_eq!(random_int4(1, 10), 3);
-        assert_eq!(random_int4(1, 10), 3);
-        assert_eq!(random_int4(i32::MIN, i32::MAX), -1476615522);
-        assert_eq!(random_int4(5, 5), 5);
-        assert_eq!(random_int8(1, 1000000000000), 565723738353);
-        assert_eq!(random_int8(i64::MIN, i64::MAX), 5004545493408146914);
-        assert_eq!(random_int8(0, i64::MAX), 4464425044114539282);
-        assert_close(random_normal(0.0, 1.0), -0.745373569971962);
-        assert_close(random_normal(10.0, 2.0), 12.487542962598646);
-        assert_close(random_normal(0.0, 0.5), 0.5383205241720652);
-        assert_eq!(random(), 0.5835833950950005);
+        let session = TestSession::default();
+        session.seed(0.5);
+        assert_eq!(session.random(), 0.9851677175347999);
+        assert_eq!(session.random(), 0.825301858027981);
+        assert_eq!(session.random(), 0.12974610012450416);
+        assert_eq!(session.random_int4(1, 10), 3);
+        assert_eq!(session.random_int4(1, 10), 3);
+        assert_eq!(session.random_int4(i32::MIN, i32::MAX), -1476615522);
+        assert_eq!(session.random_int4(5, 5), 5);
+        assert_eq!(session.random_int8(1, 1000000000000), 565723738353);
+        assert_eq!(session.random_int8(i64::MIN, i64::MAX), 5004545493408146914);
+        assert_eq!(session.random_int8(0, i64::MAX), 4464425044114539282);
+        assert_close(session.random_normal(0.0, 1.0), -0.745373569971962);
+        assert_close(session.random_normal(10.0, 2.0), 12.487542962598646);
+        assert_close(session.random_normal(0.0, 0.5), 0.5383205241720652);
+        assert_eq!(session.random(), 0.5835833950950005);
     }
 
     /// `select random(), random(), random(1, 6), random(-5::bigint, 5)`
@@ -240,17 +231,18 @@ mod tests {
     /// NULL.
     #[test]
     fn seeds() {
+        let session = TestSession::default();
         for (value, first, second, third, fourth) in [
             (0.0, 0.8702553105818676, 0.426569726107606, 6, 3),
             (1.0, 0.3978842227698167, 0.7438732417540841, 4, 1),
             (-1.0, 0.725656831544149, 0.21342431605981593, 1, 5),
             (0.123456789, 0.9792997420716447, 0.25654646271985704, 3, 1),
         ] {
-            seed(value);
-            assert_eq!(random(), first, "{value}");
-            assert_eq!(random(), second, "{value}");
-            assert_eq!(random_int4(1, 6), third, "{value}");
-            assert_eq!(random_int8(-5, 5), fourth, "{value}");
+            session.seed(value);
+            assert_eq!(session.random(), first, "{value}");
+            assert_eq!(session.random(), second, "{value}");
+            assert_eq!(session.random_int4(1, 6), third, "{value}");
+            assert_eq!(session.random_int8(-5, 5), fourth, "{value}");
         }
     }
 
@@ -258,14 +250,15 @@ mod tests {
     /// seed 0. A range of one value does not use the generator.
     #[test]
     fn a_tiny_seed_and_ranges_of_one_value() {
-        seed(1e-300);
-        assert_eq!(random(), 0.8702553105818676);
-        assert_eq!(random_int4(i32::MIN, i32::MIN), i32::MIN);
-        assert_eq!(random_int4(i32::MAX, i32::MAX), i32::MAX);
-        assert_eq!(random_int4(0, 1), 0);
-        assert_eq!(random_int4(0, 1), 1);
-        assert_eq!(random_int4(0, 1), 1);
-        assert_eq!(random_int4(0, 1), 0);
+        let session = TestSession::default();
+        session.seed(1e-300);
+        assert_eq!(session.random(), 0.8702553105818676);
+        assert_eq!(session.random_int4(i32::MIN, i32::MIN), i32::MIN);
+        assert_eq!(session.random_int4(i32::MAX, i32::MAX), i32::MAX);
+        assert_eq!(session.random_int4(0, 1), 0);
+        assert_eq!(session.random_int4(0, 1), 1);
+        assert_eq!(session.random_int4(0, 1), 1);
+        assert_eq!(session.random_int4(0, 1), 0);
     }
 
     /// `select string_agg(random(1, 100)::text, ',') from
@@ -273,8 +266,9 @@ mod tests {
     /// other functions.
     #[test]
     fn many_values_of_one_seed() {
-        seed(0.25);
-        let values: Vec<i32> = (0..40).map(|_| random_int4(1, 100)).collect();
+        let session = TestSession::default();
+        session.seed(0.25);
+        let values: Vec<i32> = (0..40).map(|_| session.random_int4(1, 100)).collect();
         assert_eq!(
             values,
             [
@@ -283,9 +277,9 @@ mod tests {
             ]
         );
 
-        seed(0.25);
+        session.seed(0.25);
         let values: Vec<i64> = (0..10)
-            .map(|_| random_int8(-1000000000000, 1000000000000))
+            .map(|_| session.random_int8(-1000000000000, 1000000000000))
             .collect();
         assert_eq!(
             values,
@@ -303,8 +297,8 @@ mod tests {
             ]
         );
 
-        seed(0.25);
-        let values: Vec<f64> = (0..10).map(|_| random()).collect();
+        session.seed(0.25);
+        let values: Vec<f64> = (0..10).map(|_| session.random()).collect();
         assert_eq!(
             values,
             [
@@ -321,7 +315,7 @@ mod tests {
             ]
         );
 
-        seed(0.25);
+        session.seed(0.25);
         for expected in [
             -0.6426370410475342,
             -0.480155173524162,
@@ -334,7 +328,7 @@ mod tests {
             0.22675604032442445,
             -0.6341247110102787,
         ] {
-            assert_close(random_normal(0.0, 1.0), expected);
+            assert_close(session.random_normal(0.0, 1.0), expected);
         }
     }
 
@@ -343,12 +337,13 @@ mod tests {
     /// `setseed(-0.987654321)`.
     #[test]
     fn normal_distribution_parameters() {
-        seed(-0.987654321);
-        assert_eq!(random(), 0.4633960024112733);
-        assert_close(random_normal(0.0, 1.0), 1.505864123781239);
-        assert_close(random_normal(-3.0, 0.25), -2.9921753984482);
-        assert_eq!(random_normal(f64::INFINITY, 1.0), f64::INFINITY);
-        assert!(random_normal(0.0, f64::NAN).is_nan());
+        let session = TestSession::default();
+        session.seed(-0.987654321);
+        assert_eq!(session.random(), 0.4633960024112733);
+        assert_close(session.random_normal(0.0, 1.0), 1.505864123781239);
+        assert_close(session.random_normal(-3.0, 0.25), -2.9921753984482);
+        assert_eq!(session.random_normal(f64::INFINITY, 1.0), f64::INFINITY);
+        assert!(session.random_normal(0.0, f64::NAN).is_nan());
     }
 
     #[test]
@@ -363,6 +358,7 @@ mod tests {
 
     #[test]
     fn setseed_refuses_a_seed_out_of_range() {
+        let session = TestSession::default();
         for (value, text) in [
             (1.5, "1.5"),
             (-1.0000001, "-1"),
@@ -381,17 +377,17 @@ mod tests {
             );
         }
         // In the range.
-        seed(-1e-5);
+        session.seed(-1e-5);
     }
 
     /// Without `setseed`, the first call seeds the generator with random
-    /// bits, so two threads get different numbers.
+    /// bits, so two sessions get different numbers.
     #[test]
     fn the_first_call_seeds_the_generator() {
-        let here = (random(), random());
-        let there = std::thread::spawn(|| (random(), random())).join().unwrap();
-        assert_ne!(here, there);
-        for value in [here.0, here.1, there.0, there.1] {
+        let [a, b] = [TestSession::default(), TestSession::default()]
+            .map(|session| [session.random(), session.random()]);
+        assert_ne!(a, b);
+        for value in a.into_iter().chain(b) {
             assert!((0.0..1.0).contains(&value));
         }
     }

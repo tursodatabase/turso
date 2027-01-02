@@ -176,7 +176,7 @@ fn uuid_hash_extended(call: &Call<'_>) -> Result<Value> {
 
 /// Generates a UUID of version 4: all bytes are random except the bits of
 /// the version and of the variant.
-fn gen_random_uuid(_call: &Call<'_>) -> Result<Value> {
+pub(super) fn gen_random_uuid(_call: &Call<'_>) -> Result<Value> {
     let mut data = [0u8; UUID_LEN];
     if !pg_strong_random(&mut data) {
         return Err(could_not_generate_random_values());

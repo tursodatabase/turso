@@ -1,19 +1,20 @@
 //! The checks of CREATE FUNCTION and CREATE PROCEDURE.
 //!
 //! tursopg supports functions in the SQL language whose body is one query,
-//! which it inlines where they are called. A statement that PostgreSQL
-//! rejects gets PostgreSQL's error. Otherwise a statement that tursopg cannot
-//! run gets an error that names the first feature that tursopg does not
+//! which it inlines where they are called, and trigger functions in
+//! PL/pgSQL (see [`crate::plpgsql`]). A statement that PostgreSQL rejects
+//! gets PostgreSQL's error. Otherwise a statement that tursopg cannot run
+//! gets an error that names the first feature that tursopg does not
 //! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
 use crate::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
-    ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_TOO_MANY_ARGUMENTS, ERRCODE_UNDEFINED_OBJECT,
 };
 use crate::names::extract_key_columns;
 use crate::pg_query;
+use crate::translator::FunctionBody;
 use crate::ParseError;
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
@@ -22,14 +23,18 @@ use pg_query::protobuf::{
 use pg_query::NodeEnum;
 use std::collections::HashMap;
 
-/// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
-/// the error for the first feature that tursopg does not support. Ok when
-/// tursopg can define the function of `stmt`.
 /// The largest number of parameters of a function, which PostgreSQL has as
 /// the build constant FUNC_MAX_ARGS.
 const FUNC_MAX_ARGS: usize = 100;
 
-pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
+/// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
+/// the error for the first feature that tursopg does not support. Ok when
+/// tursopg can define the function of `stmt`, whose text is `sql`, with the
+/// body that the PL/pgSQL compiler gives for a function in PL/pgSQL.
+pub(crate) fn check_create_function(
+    stmt: &CreateFunctionStmt,
+    sql: &str,
+) -> Result<Option<FunctionBody>, ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
@@ -59,7 +64,10 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
             format!("functions cannot have more than {FUNC_MAX_ARGS} arguments"),
         ));
     }
-    let body = function_body(&options, stmt, is_sql)?;
+    let body = function_body(&options, stmt, &language)?;
+    if language == "plpgsql" {
+        return check_plpgsql_function(stmt, sql, body, &options).map(Some);
+    }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
         _ => None,
@@ -76,12 +84,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
         None => {}
     }
-    if options.contains_key("transform") {
-        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
-    }
-    if options.contains_key("window") {
-        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
-    }
+    check_transform_and_window(&options)?;
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
@@ -91,7 +94,103 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
-    check_option_features(&stmt.options, !parameters.is_empty())
+    check_option_features(&stmt.options, !parameters.is_empty())?;
+    Ok(None)
+}
+
+/// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
+/// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
+/// the text of the statement, which the PL/pgSQL compiler reads, and `body`
+/// is the body in it. This function checks the parts of the statement around
+/// the body, and gives the tree or the error of the compiler. The
+/// frontend checks the statements of the body when it defines the function,
+/// and checks with the typer that the function returns trigger.
+fn check_plpgsql_function(
+    stmt: &CreateFunctionStmt,
+    sql: &str,
+    body: Option<&str>,
+    options: &HashMap<&str, &DefElem>,
+) -> Result<FunctionBody, ParseError> {
+    // The checks before the compiler refuse each function that tursopg cannot
+    // define whatever its body is. So the error of the compiler is always about
+    // the body: PostgreSQL makes other checks on the parameters, the result
+    // type and the options before it compiles the body.
+    //
+    // The frontend checks the type itself with the typer. This check of the
+    // written name comes first, so that the error names what tursopg does not
+    // support before the checks of the body.
+    if !returns_trigger(stmt)? {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function that does not return trigger",
+        ));
+    }
+    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::not_supported("RETURNS SETOF"));
+    }
+    if !stmt.parameters.is_empty() {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function with parameters",
+        ));
+    }
+    let Some(body) = body else {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function with an inline SQL body",
+        ));
+    };
+    check_transform_and_window(options)?;
+    check_option_features(&stmt.options, false)?;
+    match crate::plpgsql::compile(sql) {
+        Ok(function) => Ok(FunctionBody::Plpgsql(Box::new(function))),
+        // FIXME(pg-catalog): the compiler of libpg_query has no catalog. It takes the type of
+        // a variable that it does not find, such as a domain or an enum, for record, and a
+        // %TYPE or %ROWTYPE type for a scalar without a type. Then it can refuse a body that
+        // PostgreSQL compiles, such as `SELECT 1, 2 INTO x, y` when x has a domain type.
+        // tursopg cannot run a body with a DECLARE section. The word can also be in a comment
+        // or a string, and then the error is only less exact. A compiler that finds the types
+        // in the catalog of tursopg would give the errors of PostgreSQL.
+        Err(error) if body.to_ascii_lowercase().contains("declare") => {
+            Err(ParseError::not_supported(format!(
+                "a PL/pgSQL function with DECLARE that does not compile ({error})"
+            )))
+        }
+        Err(ParseError::Sqlstate {
+            sqlstate,
+            message,
+            hint,
+        }) => Ok(FunctionBody::PlpgsqlDoesNotCompile {
+            sqlstate,
+            message,
+            hint,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `stmt` writes the type trigger as its result type, as `trigger` or
+/// `pg_catalog.trigger`, without array bounds.
+fn returns_trigger(stmt: &CreateFunctionStmt) -> Result<bool, ParseError> {
+    let Some(return_type) = &stmt.return_type else {
+        return Ok(false);
+    };
+    let is_trigger = match extract_key_columns(&return_type.names)?.as_slice() {
+        [name] => name == "trigger",
+        [schema, name] => schema == "pg_catalog" && name == "trigger",
+        _ => false,
+    };
+    Ok(is_trigger && return_type.array_bounds.is_empty())
+}
+
+/// Refuses the options TRANSFORM and WINDOW, which tursopg does not support
+/// in a function of any language. [`check_option_features`] expects that
+/// these options are refused before it.
+fn check_transform_and_window(options: &HashMap<&str, &DefElem>) -> Result<(), ParseError> {
+    if options.contains_key("transform") {
+        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
+    }
+    if options.contains_key("window") {
+        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
+    }
+    Ok(())
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
@@ -237,7 +336,7 @@ fn is_output(mode: FunctionParameterMode) -> bool {
 fn function_body<'a>(
     options: &HashMap<&str, &'a DefElem>,
     stmt: &CreateFunctionStmt,
-    is_sql: bool,
+    language: &str,
 ) -> Result<Option<&'a str>, ParseError> {
     let invalid = |message: &str| {
         ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message.to_string())
@@ -256,10 +355,16 @@ fn function_body<'a>(
             "AS requires a function body".to_string(),
         ));
     };
+    // A function in C has the file and the symbol of its code. The other
+    // languages have only the body (interpret_AS_clause of functioncmds.c).
     let body = match items.items.as_slice() {
         [item] => item,
-        [item, _] if !is_sql => item,
-        _ => return Err(invalid("only one AS item needed for language \"sql\"")),
+        [item, _] if language == "c" => item,
+        _ => {
+            return Err(invalid(&format!(
+                "only one AS item needed for language \"{language}\""
+            )))
+        }
     };
     match &body.node {
         Some(Node::String(body)) => Ok(Some(&body.sval)),
@@ -270,15 +375,7 @@ fn function_body<'a>(
 }
 
 fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
-    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
-        ParseError::sqlstate(
-            ERRCODE_SYNTAX_ERROR,
-            match error {
-                pg_query::Error::Parse(message) => message,
-                error => error.to_string(),
-            },
-        )
-    })
+    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(crate::parse_error)
 }
 
 /// Rejects a body that is not a single query.

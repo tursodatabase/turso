@@ -680,9 +680,8 @@ fn make_range_var_from_name_list(names: &[String]) -> Result<RangeVar> {
 mod tests {
     use super::*;
     use crate::functions::session::{FixedCatalog, FixedCatalogSession};
-    use crate::functions::tests::row_of;
+    use crate::functions::tests::{row_of, Raised};
     use crate::functions::{oid_function_call, FixedSession, Site};
-    use turso_core::LimboError;
 
     /// The schema `misc_t` and its tables of the reference session:
     /// `create schema misc_t; create table misc_t."My Tab"(a int);
@@ -755,11 +754,8 @@ mod tests {
         datum::get_text(&call(symbol, datum::oid(oid)).unwrap()).to_string()
     }
 
-    fn error(result: Result<Value>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn error(result: Result<Value>) -> Raised {
+        result.unwrap_err().into()
     }
 
     #[test]

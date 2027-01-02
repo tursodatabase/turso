@@ -1,6 +1,7 @@
 use crate::alloc::TursoSliceExt;
 use crate::ast::Name;
 use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
+use crate::dialect::{FrameBoundPosition, FrameOffsetEvaluation, NodeOp};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
@@ -10,14 +11,17 @@ use crate::translate::aggregation::{translate_aggregation_step, AggArgumentSourc
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::{
-    expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt, walk_expr,
-    walk_expr_mut, NoConstantOptReason, WalkControl,
+    call_has_over_clause, contains_over_clause, expr_is_nondeterministic, translate_checked_count,
+    translate_expr, translate_expr_no_constant_opt, translate_ntile, walk_expr, walk_expr_mut,
+    NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
+use crate::translate::optimizer::collect_subquery_ids_from_exprs;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
-    Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, QueryDestination,
-    ResultSetColumn, RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
+    default_column_name, plan_has_outer_scope_dependency, Aggregate, Distinctness, JoinOrderMember,
+    JoinedTable, NameSource, QueryDestination, ResultSetColumn, RewrittenWindowCall, SelectPlan,
+    SubqueryState, TableReferences, Window, WindowFunction,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::select::first_aggregate_without_over_clause;
@@ -28,8 +32,8 @@ use crate::vdbe::insn::{
     to_u32, AggStepData, {IdxInsertFlags, InsertFlags, Insn},
 };
 use crate::vdbe::{BranchOffset, CursorID};
-use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
+use crate::{LimboError, Result};
 use compact_str::CompactString;
 use std::mem;
 
@@ -38,9 +42,13 @@ const SUBQUERY_NAMESPACE: NamespaceRef = NamespaceRef::root_of(SUBQUERY_DATABASE
 
 struct WindowSubqueryContext<'a> {
     resolver: &'a Resolver<'a>,
+    /// The query's tables before the rewrite. The typer looks up column types here.
+    tables: &'a TableReferences,
     subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     subquery_result_columns: &'a mut Vec<ResultSetColumn>,
     subquery_id: &'a TableInternalId,
+    /// See [typed_window_keys].
+    typed_keys: &'a [Expr],
 }
 
 /// Rewrite a `SELECT` plan for window function processing.
@@ -119,7 +127,27 @@ pub(super) fn plan_windows(
         );
     }
 
-    prepare_window_subquery(program, plan, resolver, windows, 0)
+    let typed_keys = typed_window_keys(windows);
+    prepare_window_subquery(program, plan, resolver, windows, &typed_keys, 0)
+}
+
+/// Returns the typed PARTITION BY and ORDER BY keys of all windows of the query. PostgreSQL
+/// computes a key once for each row, and an equal expression reads that value, also in a call over
+/// another window. So `sum(nextval('s')) OVER (ORDER BY nextval('s'))` calls nextval once for each
+/// row. PostgreSQL does not do this for a constant (search_indexed_tlist_for_non_var).
+fn typed_window_keys(windows: &[Window]) -> Vec<Expr> {
+    windows
+        .iter()
+        .flat_map(|window| {
+            let order_by = window.order_by.iter().map(|(key, _, _)| key);
+            window.partition_by.iter().chain(order_by)
+        })
+        .filter(|key| match key {
+            Expr::Typed(typed) => !matches!(**typed, crate::ast::Typed::Const { .. }),
+            _ => false,
+        })
+        .cloned()
+        .collect()
 }
 
 /// Plans the subquery of the first window in `windows`, and the subqueries of
@@ -134,6 +162,7 @@ fn prepare_window_subquery(
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
     windows: &mut Vec<Window>,
+    typed_keys: &[Expr],
     processed_window_count: usize,
 ) -> crate::Result<()> {
     // The innermost plan holds the original FROM/WHERE/GROUP BY and the bound
@@ -147,6 +176,7 @@ fn prepare_window_subquery(
         outer_plan,
         resolver,
         windows,
+        typed_keys,
         processed_window_count,
     )?;
 
@@ -155,6 +185,7 @@ fn prepare_window_subquery(
         &mut inner_plan,
         resolver,
         windows,
+        typed_keys,
         processed_window_count + 1,
     )?;
 
@@ -179,6 +210,7 @@ fn split_window_layer(
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
     windows: &mut Vec<Window>,
+    typed_keys: &[Expr],
     processed_window_count: usize,
 ) -> crate::Result<(Box<Window>, Box<SelectPlan>, TableInternalId)> {
     // Layer windows in their declaration order: the first-declared window
@@ -212,9 +244,11 @@ fn split_window_layer(
 
     let mut ctx = WindowSubqueryContext {
         resolver,
+        tables: &outer_plan.table_references,
         subquery_order_by: &mut subquery_order_by,
         subquery_result_columns: &mut subquery_result_columns,
         subquery_id: &subquery_id,
+        typed_keys,
     };
 
     // Build the ORDER BY clause for the subquery by concatenating the window’s PARTITION BY
@@ -264,13 +298,17 @@ fn split_window_layer(
     // and no other columns are selected (e.g., "SELECT count() OVER () FROM products"),
     // `subquery_result_columns` may be empty. Add a constant expression to keep the query valid.
     if subquery_result_columns.is_empty() {
+        // The next statement gives this expression its type.
+        // ast-grep-ignore: no-untyped-node-after-typing
+        let mut expr = Expr::Literal(Literal::Numeric("0".to_string()));
+        resolver.typing.type_node(&mut expr, None)?;
         subquery_result_columns.push(ResultSetColumn {
-            expr: Expr::Literal(Literal::Numeric("0".to_string())),
+            value_type: resolver.typing.value_type(&expr, None),
+            expr,
             alias: None,
-            implicit_column_name: None,
+            implicit_column_name: Some(default_column_name(0).into()),
             written_name: None,
             contains_aggregates: false,
-            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -300,6 +338,7 @@ fn split_window_layer(
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
@@ -308,7 +347,7 @@ fn split_window_layer(
         codegen_error: None,
         bound_clauses: None,
     });
-    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
+    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan, &current_window, windows)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
 }
 
@@ -316,11 +355,19 @@ fn split_window_layer(
 /// `outer_plan` to `inner_plan`, which evaluates them. This is like SQLite's
 /// window.c sqlite3WindowRewrite, which moves the expressions with their
 /// subqueries into the new inner SELECT.
+/// `later_windows` are the windows that the layers below compute. The inner plan must also have the
+/// subqueries in their keys and frame offsets. Example: `rank() OVER (ORDER BY a), rank() OVER
+/// (ORDER BY (SELECT -t.a))`.
+///
+/// A subquery in a frame offset of `current_window` stays in the outer plan. Two layers can read
+/// it, as in `lag(a) OVER w, sum(a) OVER w` with `w AS (ORDER BY a ROWS (SELECT 1) PRECEDING)`.
+/// The outer plan computes it before the inner plan makes its first row, so both can use it.
 fn move_subqueries_read_by_inner_plan(
     outer_plan: &mut SelectPlan,
     inner_plan: &mut SelectPlan,
+    current_window: &Window,
+    later_windows: &[Window],
 ) -> crate::Result<()> {
-    let mut read_ids = Vec::new();
     let group_by_exprs = inner_plan.group_by.iter().flat_map(|group_by| {
         group_by
             .exprs
@@ -333,18 +380,15 @@ fn move_subqueries_read_by_inner_plan(
         .map(|term| &term.expr)
         .chain(group_by_exprs)
         .chain(inner_plan.result_columns.iter().map(|column| &column.expr))
-        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()));
-    for expr in exprs {
-        walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
-            if let Expr::SubqueryResult { subquery_id, .. } = e {
-                read_ids.push(*subquery_id);
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
+        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+        .chain(later_windows.iter().flat_map(Window::exprs));
+    let read_by_inner = collect_subquery_ids_from_exprs(exprs)?;
+    let read_by_outer = collect_subquery_ids_from_exprs(current_window.frame.offsets())?;
     let (read, not_read) = mem::take(&mut outer_plan.non_from_clause_subqueries)
         .into_iter()
-        .partition(|subquery| read_ids.contains(&subquery.internal_id));
+        .partition(|subquery| {
+            read_by_inner.get(subquery.internal_id) && !read_by_outer.get(subquery.internal_id)
+        });
     inner_plan.non_from_clause_subqueries = read;
     outer_plan.non_from_clause_subqueries = not_read;
     Ok(())
@@ -417,10 +461,19 @@ fn rewrite_terminal_expr(
     walk_expr_mut(
         top_level_expr,
         &mut |expr: &mut Expr| -> crate::Result<WalkControl> {
+            if rewrite_typed_window_key(expr, ctx)? {
+                return Ok(WalkControl::SkipChildren);
+            }
             match expr {
-                Expr::FunctionCall { filter_over, .. }
-                | Expr::FunctionCallStar { filter_over, .. } => {
-                    if filter_over.over_clause.is_none() {
+                _ if is_value_of_table(expr) => {
+                    rewrite_expr_as_subquery_column(expr, ctx, false);
+                    return Ok(WalkControl::SkipChildren);
+                }
+                Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } | Expr::Typed(_) => {
+                    let Some(has_over_clause) = call_has_over_clause(expr) else {
+                        return Ok(WalkControl::Continue);
+                    };
+                    if !has_over_clause {
                         // If the expression is a standard aggregate (non-window), push it down
                         // to the subquery.
                         if aggregates
@@ -458,9 +511,6 @@ fn rewrite_terminal_expr(
                         rewrite_expr_as_subquery_column(expr, ctx, false);
                     }
                 }
-                Expr::RowId { .. } | Expr::Column { .. } => {
-                    rewrite_expr_as_subquery_column(expr, ctx, false);
-                }
                 Expr::SubqueryResult { .. }
                 | Expr::Exists(..)
                 | Expr::InSelect { .. }
@@ -480,7 +530,45 @@ fn rewrite_terminal_expr(
                     {
                         let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
                         if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
-                            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
+                            return Err(ctx.resolver.catalog.dialect.refusal_error(
+                                crate::dialect::Refusal::OuterAggregateInWindowQuery {
+                                    function: name,
+                                },
+                            ));
+                        }
+                    }
+                    if let Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: Some(lhs),
+                        not_in: _not_in,
+                        query_type: _query_type,
+                    } = expr
+                    {
+                        if contains_over_clause(lhs) {
+                            // In `rank() OVER w IN (SELECT ..)`, the rank is known only after the
+                            // window has run. So do the IN after the window too, and do not push
+                            // it down. The subquery runs once, so it must not need a value from
+                            // the current row.
+                            let reads_outer_row = subqueries.iter().any(|s| {
+                                s.internal_id == *subquery_id
+                                    && (s.reads_aggregate.is_some()
+                                        || matches!(
+                                            &s.state,
+                                            SubqueryState::Unevaluated { plan: Some(plan) }
+                                                if plan_has_outer_scope_dependency(plan)
+                                        ))
+                            });
+                            if reads_outer_row {
+                                // FIXME(pg-window): this subquery needs a value from the query
+                                // around it, and only the inner query has that value. PostgreSQL
+                                // can do it, we cannot.
+                                return Err(LimboError::NotSupported(
+                                    "a window function call on the left side of a correlated \
+                                     subquery is not supported"
+                                        .to_string(),
+                                ));
+                            }
+                            return Ok(WalkControl::Continue);
                         }
                     }
                     // The whole expression moves into the source subquery. If an
@@ -507,6 +595,21 @@ fn rewrite_terminal_expr(
             Ok(WalkControl::Continue)
         },
     )
+}
+
+/// If `expr` is one of the [typed_window_keys], makes it read the column of the key and returns
+/// true.
+fn rewrite_typed_window_key(expr: &mut Expr, ctx: &mut WindowSubqueryContext) -> Result<bool> {
+    if !ctx
+        .typed_keys
+        .iter()
+        .any(|key| exprs_are_equivalent(key, expr))
+    {
+        return Ok(false);
+    }
+    let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
+    rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
+    Ok(true)
 }
 
 /// Find the `WindowFunction` entry that this expression corresponds to.
@@ -558,6 +661,22 @@ fn rewrite_expr_referencing_current_window(
     expr: &mut Expr,
     func: &AccumulatorFunc,
 ) -> crate::Result<RewrittenWindowCall> {
+    if let Expr::Typed(typed) = expr {
+        // A typed call has no OVER clause to rewrite. It has the index of its window instead.
+        let crate::ast::Typed::WindowFunc { args, filter, .. } = &mut **typed else {
+            unreachable!("only a call with an OVER clause can reference a window");
+        };
+        for part in args.iter_mut().chain(filter.as_mut()) {
+            // PostgreSQL computes these only for a row that the function reads. So `sum(1 / a)
+            // FILTER (WHERE a <> 0) OVER ()` never divides by zero.
+            rewrite_late_window_arg(part, aggregates, ctx)?;
+        }
+        let filter_expr = filter.clone();
+        return Ok(RewrittenWindowCall {
+            expr: expr.clone(),
+            filter_expr,
+        });
+    }
     let filter_over = match expr {
         Expr::FunctionCall {
             args,
@@ -633,18 +752,22 @@ fn rewrite_late_window_arg(
     ctx: &mut WindowSubqueryContext,
 ) -> Result<()> {
     walk_expr_mut(arg, &mut |node| {
-        if matches!(
-            node,
-            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
-        ) && aggregates
-            .iter()
-            .any(|aggregate| exprs_are_equivalent(&aggregate.original_expr, node))
-        {
-            rewrite_expr_as_subquery_column(node, ctx, true);
+        if rewrite_typed_window_key(node, ctx)? {
             return Ok(WalkControl::SkipChildren);
         }
+        if call_has_over_clause(node) == Some(false) {
+            let of_this_query = aggregates
+                .iter()
+                .any(|aggregate| exprs_are_equivalent(&aggregate.original_expr, node));
+            // A typed aggregate that is not in the list belongs to a query around this one. Its
+            // value is ready before this query runs, so it moves as a whole too.
+            if of_this_query || matches!(node, Expr::Typed(_)) {
+                rewrite_expr_as_subquery_column(node, ctx, of_this_query);
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
         match node {
-            Expr::RowId { .. } | Expr::Column { .. } => {
+            _ if is_value_of_table(node) => {
                 rewrite_expr_as_subquery_column(node, ctx, false);
                 return Ok(WalkControl::SkipChildren);
             }
@@ -660,6 +783,16 @@ fn rewrite_late_window_arg(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Is this a column, a row id, or a whole row, as `t` in `count(t) OVER ()`? We move a whole row as
+/// one value. It also reads the row id, which has no PostgreSQL type, so it cannot move alone.
+fn is_value_of_table(expr: &Expr) -> bool {
+    match expr {
+        Expr::RowId { .. } | Expr::Column { .. } => true,
+        Expr::Typed(typed) => matches!(**typed, crate::ast::Typed::WholeRow { .. }),
+        _ => false,
+    }
 }
 
 /// Rewrites an expression into a reference to a subquery column. If an
@@ -708,12 +841,16 @@ fn push_new_subquery_column(
         // layer of the rewrite replaces it with a column of its own subquery.
         // NameSource::Expression would name it after that column.
         name_source: NameSource::of(&subquery_expr, None),
+        // Only the typer knows the type of this column.
+        value_type: ctx
+            .resolver
+            .typing
+            .value_type(&subquery_expr, Some(ctx.tables)),
         expr: subquery_expr,
         alias: None,
-        implicit_column_name: None,
+        implicit_column_name: Some(default_column_name(column_idx).into()),
         written_name: None,
         contains_aggregates,
-        value_type: None,
     });
 }
 
@@ -822,7 +959,7 @@ fn allocate_window_minmax(
             prefilter: None,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let cursor = program.alloc_cursor_id(CursorType::BTreeIndex(index));
@@ -990,8 +1127,15 @@ pub struct WindowRegisters {
     /// `None` for any other end (CURRENT ROW, UNBOUNDED FOLLOWING), which
     /// need no waiting. Mirrors SQLite's `regEnd` (window.c:2885-2887).
     end_offset_reg: Option<usize>,
+    /// Two registers with the start and end offset, when we compute them once for the whole query
+    /// ([FrameOffsetEvaluation::ByDialect]). The countdowns change `start_offset_reg` and
+    /// `end_offset_reg`, so each partition gets a fresh copy from here.
+    computed_offsets: Option<usize>,
+    /// 1 when [emit_check_range_offsets] has checked the RANGE offsets. Then we do not check them
+    /// again.
+    range_offsets_checked: Option<usize>,
     /// The first and last buffer rowid of the frame as it stands right now.
-    /// Only used when the window has an EXCLUDE clause. EXCLUDE means we
+    /// Used by [emit_moving_frame], and when the window has an EXCLUDE clause. EXCLUDE means we
     /// cannot keep a running total as rows come and go, because which rows
     /// count keeps changing; instead we re-add up the whole frame for every
     /// output row, and to do that we need to know exactly which rows the
@@ -1001,6 +1145,8 @@ pub struct WindowRegisters {
     /// past the last, the range covers no rows, so the frame starts empty.
     frame_start_rowid: Option<usize>,
     frame_end_rowid: Option<usize>,
+    /// What the aggregates have added up, when [emit_moving_frame] does the work.
+    moving_frame: Option<MovingFrame>,
     /// The register holding the return address for calls to the
     /// `row_output` subroutine (see `WindowLabels::row_output`): the
     /// subroutine jumps back to whatever address is stored here when it
@@ -1022,6 +1168,26 @@ pub struct WindowRegisters {
     /// nth_value. Mirrors SQLite's `regApp` pair (window.c:1457-1459,
     /// 1726, 2010-2013).
     frame_counters: Option<usize>,
+}
+
+/// The registers of [emit_moving_frame]. The names are the ones in PostgreSQL's WindowAggState.
+#[derive(Debug, Clone, Copy)]
+struct MovingFrame {
+    /// The rowid of the first row that the aggregates have added up.
+    aggregated_base: usize,
+    /// The rowid of the last row that the aggregates have added up.
+    aggregated_upto: usize,
+    /// One register per function, from here on. 1 means: forget everything and add up the frame
+    /// again.
+    restart: usize,
+}
+
+impl MovingFrame {
+    /// Says that nothing is added up yet, at the start of a partition.
+    fn emit_reset(self, program: &mut ProgramBuilder) {
+        program.emit_int(1, self.aggregated_base);
+        program.emit_int(0, self.aggregated_upto);
+    }
 }
 
 /// Cursors over the "buffer": a temporary B-tree table, created just for
@@ -1089,77 +1255,43 @@ fn build_order_by_key_info(
         .collect()
 }
 
-/// Which side of the frame an offset belongs to. Selects the error
-/// message wording ("starting" vs "ending").
-#[derive(Clone, Copy)]
-enum FrameBoundPosition {
-    Start,
-    End,
-}
-
 /// Evaluate a frame-offset expression into `reg`, then emit the runtime
-/// non-negative check. A non-constant offset (a per-row column
-/// reference, say) is loaded as NULL rather than evaluated, mirroring
-/// SQLite's substitution at `window.c:1166-1171`: the check then rejects
-/// it, but only once a partition is actually processed — a statement
-/// over an empty table never evaluates the offset and never errors.
+/// non-negative check.
+///
+/// `computed` is the register that already holds the offset when the dialect computed and
+/// checked it before the first row ([emit_computed_frame_offsets]). It is copied from there.
 fn emit_frame_offset(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     resolver: &Resolver,
     expr: &Expr,
     reg: usize,
-    mode: crate::ast::FrameMode,
     pos: FrameBoundPosition,
+    computed: Option<usize>,
 ) -> Result<()> {
-    let is_constant = is_constant_frame_offset(expr, resolver)?;
-    if is_constant {
-        translate_expr_no_constant_opt(
-            program,
-            Some(&plan.table_references),
-            expr,
-            reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
-    } else {
-        program.emit_insn(Insn::Null {
-            dest: reg,
-            dest_end: None,
+    if let Some(computed) = computed {
+        program.emit_insn(Insn::Copy {
+            src_reg: computed,
+            dst_reg: reg,
+            extra_amount: 0,
         });
+        return Ok(());
     }
-    let integer_only = match mode {
+    translate_expr_no_constant_opt(
+        program,
+        Some(&plan.table_references),
+        expr,
+        reg,
+        resolver,
+        NoConstantOptReason::RegisterReuse,
+    )?;
+    let window = plan.window.as_ref().expect("missing window");
+    let integer_only = match window.frame.mode {
         crate::ast::FrameMode::Range => false,
         crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
     emit_window_check_offset(program, reg, integer_only, pos);
     Ok(())
-}
-
-/// SQLite uses a stricter constant-expression rule for frame offsets than it
-/// uses for normal constant folding. In particular, function calls and the
-/// current-time keywords are rejected even when they are deterministic or sit
-/// in a CASE branch that cannot run.
-fn is_constant_frame_offset(expr: &Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    use crate::translate::optimizer::Optimizable;
-
-    if !expr.is_constant(resolver) {
-        return Ok(false);
-    }
-
-    let mut allowed = true;
-    walk_expr(expr, &mut |node| {
-        if matches!(
-            node,
-            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
-        ) || matches!(node, Expr::Literal(literal) if literal.varies_between_statements())
-        {
-            allowed = false;
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(allowed)
 }
 
 /// Emit a runtime check that the frame-offset register holds a
@@ -1226,13 +1358,7 @@ fn emit_window_check_offset(
         (true, FrameBoundPosition::Start) => "frame starting offset must be a non-negative integer",
         (true, FrameBoundPosition::End) => "frame ending offset must be a non-negative integer",
     };
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: crate::error::SQLITE_ERROR,
-        description: msg.into(),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-    });
+    program.emit_halt_err(LimboError::SqlError(msg.to_string()));
     program.preassign_label_to_next_insn(label_ok);
 }
 
@@ -1307,19 +1433,7 @@ impl EmitWindow {
         };
         // `csr_app` either seeks positional values or scans the inclusive
         // frame bounds for an explicit EXCLUDE clause.
-        let needs_csr_app = window.frame.exclude.is_some()
-            || window.functions.iter().any(|f| {
-                matches!(
-                    &f.func,
-                    AccumulatorFunc::Window(
-                        WindowFunc::FirstValue
-                            | WindowFunc::NthValue
-                            | WindowFunc::Lag
-                            | WindowFunc::Lead
-                    ),
-                )
-            });
-        let cursor_csr_app = if needs_csr_app {
+        let cursor_csr_app = if window_cache_frame(window) {
             Some(program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone())))
         } else {
             None
@@ -1330,12 +1444,7 @@ impl EmitWindow {
         // rowid, not the frame bounds. Zeroed per partition alongside the
         // accumulator reset, so no init is needed here.
         let frame_counters = (window.frame.exclude.is_none()
-            && window.functions.iter().any(|f| {
-                matches!(
-                    &f.func,
-                    AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue),
-                )
-            }))
+            && window.functions.iter().any(reads_frame_row))
         .then(|| program.alloc_registers(2));
         let (frame_start_rowid, frame_end_rowid) = if window.frame.exclude.is_some() {
             let start = program.alloc_register();
@@ -1352,6 +1461,15 @@ impl EmitWindow {
         } else {
             (None, None)
         };
+        let moving_frame = uses_moving_frame(window).then(|| {
+            let moving = MovingFrame {
+                aggregated_base: program.alloc_register(),
+                aggregated_upto: program.alloc_register(),
+                restart: program.alloc_registers(window_function_count),
+            };
+            moving.emit_reset(program);
+            moving
+        });
         program.emit_insn(Insn::OpenEphemeral {
             cursor_id: cursor_csr_current,
             is_table: true,
@@ -1378,6 +1496,15 @@ impl EmitWindow {
         }
         let minmax =
             allocate_window_minmax(program, window, &plan.table_references, &t_ctx.resolver)?;
+        let computed_offsets =
+            dialect_computes_offsets(window, &t_ctx.resolver).then(|| program.alloc_registers(2));
+        let range_offsets_checked = (computed_offsets.is_some()
+            && window.frame.with_checked_offsets().mode == crate::ast::FrameMode::Range)
+            .then(|| {
+                let flag = program.alloc_register();
+                program.emit_int(0, flag);
+                flag
+            });
 
         // Window function processing is similar to aggregation processing in how results are mapped
         // to registers. Each function expression is stored in `expr_to_reg_cache` along with its
@@ -1470,8 +1597,11 @@ impl EmitWindow {
                     }
                     _ => None,
                 },
+                computed_offsets,
+                range_offsets_checked,
                 frame_start_rowid,
                 frame_end_rowid,
+                moving_frame,
                 row_output_return: program.alloc_register(),
                 frame_counters,
             },
@@ -1550,6 +1680,7 @@ impl EmitWindow {
         let minmax = meta.minmax.clone();
 
         emit_load_order_by_columns(program, window, &registers);
+        emit_check_range_offsets(program, plan, &registers, &t_ctx.resolver)?;
         emit_flush_buffer_if_new_partition(
             program,
             &labels,
@@ -1644,8 +1775,8 @@ impl EmitWindow {
                 &t_ctx.resolver,
                 offset_expr,
                 start_offset_reg,
-                window.frame.mode,
                 FrameBoundPosition::Start,
+                registers.computed_offsets,
             )?;
         }
         if let Some(end_offset_reg) = registers.end_offset_reg {
@@ -1661,8 +1792,8 @@ impl EmitWindow {
                 &t_ctx.resolver,
                 offset_expr,
                 end_offset_reg,
-                window.frame.mode,
                 FrameBoundPosition::End,
+                registers.computed_offsets.map(|start| start + 1),
             )?;
         }
         emit_insert_row_into_buffer(
@@ -1854,6 +1985,7 @@ impl EmitWindow {
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
+                        FrameBoundPosition::End,
                     )?;
                     emit_window_op(
                         program,
@@ -1957,6 +2089,7 @@ impl EmitWindow {
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
+                        FrameBoundPosition::End,
                     )?;
                 }
                 // A `<expr> FOLLOWING` end delays both producing the
@@ -2011,6 +2144,137 @@ impl EmitWindow {
 
         Ok(())
     }
+}
+
+/// Computes the constant frame offsets, only so that `1/0` is an error, also when no function reads
+/// it. PostgreSQL does it when it plans the query, so do it before the LIMIT: `LIMIT 0` does not
+/// hide the error.
+///
+/// FIXME(pg-window): PostgreSQL plans a subquery that calls no window function only when it does
+/// not merge the subquery into the query around it. We do not know when it merges, and a missing
+/// error is better than a wrong one, so we skip each such subquery.
+pub(super) fn emit_constant_frame_offsets(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    if plan.window.is_none() && !matches!(plan.query_destination, QueryDestination::ResultRows) {
+        return Ok(());
+    }
+    for offset in &plan.constant_frame_offsets {
+        let register = program.alloc_register();
+        translate_expr(
+            program,
+            Some(&plan.table_references),
+            offset,
+            register,
+            resolver,
+        )?;
+    }
+    Ok(())
+}
+
+/// Computes the frame's offsets once, before the first row, when the dialect wants that
+/// ([FrameOffsetEvaluation::ByDialect]). Same job as PostgreSQL's calculate_frame_offsets. Runs
+/// after the LIMIT is computed, because `ROWS -1 PRECEDING` is no error with `LIMIT 0`.
+pub(super) fn emit_computed_frame_offsets(
+    program: &mut ProgramBuilder,
+    t_ctx: &TranslateCtx,
+    plan: &SelectPlan,
+) -> Result<()> {
+    let Some(registers) = t_ctx
+        .meta_window
+        .as_ref()
+        .and_then(|meta| meta.registers.computed_offsets)
+    else {
+        return Ok(());
+    };
+    let window = plan.window.as_ref().expect("missing window");
+    let frame = window.frame.with_checked_offsets();
+    for (i, position) in [FrameBoundPosition::Start, FrameBoundPosition::End]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(offset) = frame.bound(position).offset() else {
+            continue;
+        };
+        translate_checked_count(
+            program,
+            Some(&plan.table_references),
+            offset,
+            NodeOp::FrameOffset {
+                mode: frame.mode,
+                bound: position,
+            },
+            registers + i,
+            &t_ctx.resolver,
+        )?;
+    }
+    Ok(())
+}
+
+/// Must [emit_computed_frame_offsets] compute offsets for this window? Not for SQLite, and not
+/// when the frame has no offsets.
+fn dialect_computes_offsets(window: &Window, resolver: &Resolver) -> bool {
+    let frame = window.frame.with_checked_offsets();
+    resolver.facts().queries.frame_offset_evaluation == FrameOffsetEvaluation::ByDialect
+        && (frame.start.offset().is_some() || frame.end.offset().is_some())
+}
+
+/// Finds bad RANGE offsets. `RANGE -1 PRECEDING` must fail even when the partition has one row,
+/// and then we would never compare two rows. So we compare the first row that has a non-NULL key
+/// with itself. We ignore the answer, we only want the error.
+fn emit_check_range_offsets(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    registers: &WindowRegisters,
+    resolver: &Resolver,
+) -> Result<()> {
+    let Some(checked) = registers.range_offsets_checked else {
+        return Ok(());
+    };
+    let offsets = registers
+        .computed_offsets
+        .expect("only computed offsets have this flag");
+    let key = registers
+        .new_order_by_columns_start
+        .expect("a RANGE offset has an ORDER BY key");
+    let label_done = program.allocate_label();
+    program.emit_insn(Insn::If {
+        reg: checked,
+        target_pc: label_done,
+        jump_if_null: false,
+    });
+    program.emit_insn(Insn::IsNull {
+        reg: key,
+        target_pc: label_done,
+    });
+    program.emit_int(1, checked);
+    let frame = plan
+        .window
+        .as_ref()
+        .expect("missing window")
+        .frame
+        .with_checked_offsets();
+    for (i, bound) in [FrameBoundPosition::Start, FrameBoundPosition::End]
+        .into_iter()
+        .enumerate()
+    {
+        if frame.bound(bound).offset().is_none() {
+            continue;
+        }
+        let arguments = program.alloc_registers(3);
+        for (argument, src_reg) in [key, key, offsets + i].into_iter().enumerate() {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg: arguments + argument,
+                extra_amount: 0,
+            });
+        }
+        emit_dialect_range_test(program, plan, bound, arguments, resolver)?;
+    }
+    program.preassign_label_to_next_insn(label_done);
+    Ok(())
 }
 
 /// Compare the ORDER BY values at `reg_new` against the remembered ones at
@@ -2086,9 +2350,8 @@ fn collect_expressions_referencing_subquery<'a>(
             root_expr,
             &mut |expr: &Expr| -> crate::Result<WalkControl> {
                 match expr {
-                    Expr::FunctionCall { filter_over, .. }
-                    | Expr::FunctionCallStar { filter_over, .. } => {
-                        if filter_over.over_clause.is_some() {
+                    Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } | Expr::Typed(_) => {
+                        if call_has_over_clause(expr) == Some(true) {
                             return Ok(WalkControl::SkipChildren);
                         }
                     }
@@ -2324,16 +2587,33 @@ fn window_delete_op(window: &Window) -> Option<WindowOp> {
 fn window_cache_frame(window: &Window) -> bool {
     window.frame.exclude.is_some()
         || window.functions.iter().any(|f| {
-            matches!(
-                &f.func,
-                AccumulatorFunc::Window(
-                    WindowFunc::FirstValue
-                        | WindowFunc::NthValue
-                        | WindowFunc::Lag
-                        | WindowFunc::Lead
-                ),
-            )
+            reads_frame_row(f)
+                || matches!(
+                    &f.func,
+                    AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead)
+                )
         })
+}
+
+/// Whether the value of the function comes from one row of the frame, which it looks up at output
+/// time. `last_value(x)` is one only when it computes `x` just for the row that it reads. In
+/// SQLite it keeps `x` of each row as a running value.
+fn reads_frame_row(func: &WindowFunction) -> bool {
+    match &func.func {
+        AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue) => true,
+        AccumulatorFunc::Window(WindowFunc::LastValue) => func.computes_arguments_when_read(),
+        _ => false,
+    }
+}
+
+/// Whether the function has no running total and does not read its frame, so its value is looked
+/// up at output time.
+fn is_partition_lookup(func: &WindowFunction) -> bool {
+    match &func.func {
+        AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead) => true,
+        AccumulatorFunc::Window(WindowFunc::Ntile) => func.computes_arguments_when_read(),
+        _ => false,
+    }
 }
 
 /// Whether a frame offset is a literal provably greater than zero. Used
@@ -2374,15 +2654,7 @@ fn emit_window_agg_final(
     finalize: bool,
 ) {
     for (i, func) in window.functions.iter().enumerate() {
-        let positional = matches!(
-            &func.func,
-            AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue)
-        );
-        let always_lookup = matches!(
-            &func.func,
-            AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead)
-        );
-        if always_lookup || (positional && !finalize) {
+        if is_partition_lookup(func) || (reads_frame_row(func) && !finalize) {
             continue;
         }
         let acc_reg = registers.acc_start + i;
@@ -2484,23 +2756,24 @@ fn emit_window_full_scan(
     let scan_peer =
         (compare_peers && order_by_len > 0).then(|| program.alloc_registers(order_by_len));
     if let Some(current_peer) = current_peer {
-        for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-            let Expr::Column { column, .. } = expr else {
-                unreachable!("window ORDER BY expressions are buffer columns after rewrite");
-            };
-            program.emit_insn(Insn::Column {
-                cursor_id: cursors.csr_current,
-                column: *column,
-                dest: current_peer + i,
-                default: None,
-            });
-        }
+        emit_order_by_keys(program, window, cursors.csr_current, current_peer);
     }
 
     program.emit_insn(Insn::Null {
         dest: registers.acc_start,
         dest_end: Some(registers.acc_start + window.functions.len() - 1),
     });
+
+    for (i, func) in window.functions.iter().enumerate() {
+        if func.computes_arguments_when_read()
+            && matches!(func.func, AccumulatorFunc::Window(WindowFunc::NthValue))
+        {
+            // The scan reads n from the result register ([emit_function_step]).
+            let n = &window_call_arguments(func.current_expr())[1];
+            let result_reg = registers.acc_result_start + i;
+            emit_nth_value_count(program, t_ctx, plan, n, result_reg)?;
+        }
+    }
 
     let label_break = program.allocate_label();
     let label_loop = program.allocate_label();
@@ -2556,19 +2829,7 @@ fn emit_window_full_scan(
             } else {
                 let current_peer = current_peer.expect("allocated above");
                 let scan_peer = scan_peer.expect("allocated above");
-                for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-                    let Expr::Column { column, .. } = expr else {
-                        unreachable!(
-                            "window ORDER BY expressions are buffer columns after rewrite"
-                        );
-                    };
-                    program.emit_insn(Insn::Column {
-                        cursor_id: scan_cursor,
-                        column: *column,
-                        dest: scan_peer + i,
-                        default: None,
-                    });
-                }
+                emit_order_by_keys(program, window, scan_cursor, scan_peer);
                 let (reg_a, reg_b) = (current_peer.min(scan_peer), current_peer.max(scan_peer));
                 program.emit_insn(Insn::Compare {
                     start_reg_a: reg_a,
@@ -2590,7 +2851,7 @@ fn emit_window_full_scan(
     }
 
     program.preassign_label_to_next_insn(label_step);
-    emit_function_step(program, t_ctx, plan, scan_cursor)?;
+    emit_function_step(program, t_ctx, plan, scan_cursor, None)?;
     program.preassign_label_to_next_insn(label_next);
     program.emit_insn(Insn::Next {
         cursor_id: scan_cursor,
@@ -2601,6 +2862,240 @@ fn emit_window_full_scan(
     program.preassign_label_to_next_insn(label_break);
     emit_window_agg_final(program, window, &registers, &minmax, true);
     Ok(())
+}
+
+/// Can we use [emit_moving_frame]? Only when every function is an aggregate of a dialect, and no
+/// EXCLUDE drops rows. `NoOthers` is also what such a window has when its frame start moves and the
+/// user wrote no EXCLUDE.
+fn uses_moving_frame(window: &Window) -> bool {
+    window.frame.exclude == Some(crate::ast::FrameExclude::NoOthers)
+        && window
+            .functions
+            .iter()
+            .all(|f| matches!(f.func, AccumulatorFunc::Agg(AggFunc::Dialect(_))))
+}
+
+/// Can we take a row out of the function, when the row leaves the frame?
+fn removes_rows(func: &AccumulatorFunc) -> bool {
+    matches!(func, AccumulatorFunc::Agg(AggFunc::Dialect(aggregate)) if aggregate.func.removes_rows())
+}
+
+/// The rows that a function has already, for [emit_function_step].
+#[derive(Clone, Copy)]
+struct AddedRows {
+    /// [MovingFrame::restart].
+    restart: usize,
+    /// The register with the rowid of the row to add.
+    rowid: usize,
+    /// The register with the rowid of the last row that is already added.
+    upto: usize,
+}
+
+impl AddedRows {
+    /// Jumps to the returned label when function `i` has the row already.
+    fn emit_skip(self, program: &mut ProgramBuilder, i: usize) -> BranchOffset {
+        let label_add = program.allocate_label();
+        let label_skip = program.allocate_label();
+        program.emit_insn(Insn::If {
+            reg: self.restart + i,
+            target_pc: label_add,
+            jump_if_null: false,
+        });
+        emit_compare_rowids(program, RangeCmp::Le, self.rowid, self.upto, label_skip);
+        program.preassign_label_to_next_insn(label_add);
+        label_skip
+    }
+}
+
+/// Moves the aggregates from the last row's frame to the current row's frame. Takes out the rows
+/// that left and adds the rows that came. So `sum(x) OVER (ORDER BY y ROWS 1000 PRECEDING)` does
+/// not add up 1001 rows for each row.
+///
+/// Port of PostgreSQL's eval_windowaggregates (nodeWindowAgg.c). A function starts again from
+/// zero when its frame shares no row with the last frame, or when a row leaves and we cannot take
+/// it out, as for `max(x)`.
+fn emit_moving_frame(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+    moving: MovingFrame,
+) -> Result<()> {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let window = plan.window.as_ref().expect("missing window");
+    let registers = meta.registers;
+    let minmax = meta.minmax.clone();
+    let MovingFrame {
+        aggregated_base: base,
+        aggregated_upto: upto,
+        restart,
+    } = moving;
+    let start = registers
+        .frame_start_rowid
+        .expect("a moving frame has a start-rowid tracker");
+    let end = registers
+        .frame_end_rowid
+        .expect("a moving frame has an end-rowid tracker");
+    let cursor = meta
+        .cursors
+        .csr_app
+        .expect("a moving frame has a scan cursor");
+    let deletes_rows = window_delete_op(window) == Some(WindowOp::AggInverse);
+    let function_count = window.functions.len();
+    let removes: Vec<bool> = window
+        .functions
+        .iter()
+        .map(|f| removes_rows(&f.func))
+        .collect();
+
+    // Which functions start again?
+    let label_restart_known = program.allocate_label();
+    for i in 0..function_count {
+        program.emit_int(1, restart + i);
+    }
+    // No row is in both frames.
+    emit_compare_rowids(program, RangeCmp::Lt, upto, start, label_restart_known);
+    for i in (0..function_count).filter(|i| removes[*i]) {
+        program.emit_int(0, restart + i);
+    }
+    // A row left the frame.
+    emit_compare_rowids(program, RangeCmp::Lt, base, start, label_restart_known);
+    for i in (0..function_count).filter(|i| !removes[*i]) {
+        program.emit_int(0, restart + i);
+    }
+    program.preassign_label_to_next_insn(label_restart_known);
+
+    // Take out the rows that left the frame. No later frame needs them, so delete them too.
+    if deletes_rows || removes.contains(&true) {
+        let label_loop = program.allocate_label();
+        let label_done = program.allocate_label();
+        emit_compare_rowids(program, RangeCmp::Ge, base, start, label_done);
+        emit_seek_rowid(program, cursor, base, label_done);
+        program.preassign_label_to_next_insn(label_loop);
+        emit_function_inverse(program, t_ctx, plan, cursor, Some(restart))?;
+        if deletes_rows {
+            program.emit_insn(Insn::Delete {
+                cursor_id: cursor,
+                table_name: CompactString::default(),
+                is_part_of_update: false,
+            });
+        }
+        program.emit_insn(Insn::AddImm {
+            register: base,
+            value: 1,
+        });
+        emit_compare_rowids(program, RangeCmp::Ge, base, start, label_done);
+        program.emit_insn(Insn::Next {
+            cursor_id: cursor,
+            pc_if_next: label_loop,
+            fullscan: false,
+            is_index: false,
+        });
+        program.preassign_label_to_next_insn(label_done);
+    }
+    program.emit_insn(Insn::Copy {
+        src_reg: start,
+        dst_reg: base,
+        extra_amount: 0,
+    });
+
+    // Add the rows that came. When a function starts again, go back to the start of the frame.
+    let scan_from = program.alloc_register();
+    let scan_rowid = program.alloc_register();
+    program.emit_insn(Insn::Copy {
+        src_reg: upto,
+        dst_reg: scan_from,
+        extra_amount: 0,
+    });
+    program.emit_insn(Insn::AddImm {
+        register: scan_from,
+        value: 1,
+    });
+    for (i, _) in window.functions.iter().enumerate() {
+        let label_keep = program.allocate_label();
+        program.emit_insn(Insn::IfNot {
+            reg: restart + i,
+            target_pc: label_keep,
+            jump_if_null: false,
+        });
+        program.emit_insn(Insn::Null {
+            dest: registers.acc_start + i,
+            dest_end: None,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: start,
+            dst_reg: scan_from,
+            extra_amount: 0,
+        });
+        program.preassign_label_to_next_insn(label_keep);
+    }
+    let label_loop = program.allocate_label();
+    let label_done = program.allocate_label();
+    emit_compare_rowids(program, RangeCmp::Gt, scan_from, end, label_done);
+    emit_seek_rowid(program, cursor, scan_from, label_done);
+    program.preassign_label_to_next_insn(label_loop);
+    program.emit_insn(Insn::RowId {
+        cursor_id: cursor,
+        dest: scan_rowid,
+    });
+    emit_compare_rowids(program, RangeCmp::Gt, scan_rowid, end, label_done);
+    let added = AddedRows {
+        restart,
+        rowid: scan_rowid,
+        upto,
+    };
+    emit_function_step(program, t_ctx, plan, cursor, Some(added))?;
+    program.emit_insn(Insn::Next {
+        cursor_id: cursor,
+        pc_if_next: label_loop,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(label_done);
+    program.emit_insn(Insn::Copy {
+        src_reg: end,
+        dst_reg: upto,
+        extra_amount: 0,
+    });
+    emit_window_agg_final(program, window, &registers, &minmax, false);
+    Ok(())
+}
+
+/// Moves `cursor` to the first row whose rowid is at least the one in `rowid`. Jumps when there is
+/// none.
+fn emit_seek_rowid(
+    program: &mut ProgramBuilder,
+    cursor: CursorID,
+    rowid: usize,
+    target_pc: BranchOffset,
+) {
+    program.emit_insn(Insn::SeekGE {
+        is_index: false,
+        cursor_id: cursor,
+        start_reg: rowid,
+        num_regs: 1,
+        target_pc,
+        eq_only: false,
+        null_matching_mask: Default::default(),
+    });
+}
+
+/// Jumps to `target_pc` when the rowids in the two registers compare as `op` says.
+fn emit_compare_rowids(
+    program: &mut ProgramBuilder,
+    op: RangeCmp,
+    lhs: usize,
+    rhs: usize,
+    target_pc: BranchOffset,
+) {
+    emit_range_cmp(
+        program,
+        op,
+        lhs,
+        rhs,
+        target_pc,
+        crate::vdbe::insn::CmpInsFlags::default(),
+        CollationSeq::for_internal_values(),
+    );
 }
 
 /// A comparison operator held as plain data. The RANGE boundary test
@@ -2677,6 +3172,7 @@ fn emit_window_range_test(
     csr2: CursorID,
     target_pc: BranchOffset,
     resolver: &Resolver,
+    bound: FrameBoundPosition,
 ) -> Result<()> {
     let window = plan.window.as_ref().expect("missing window");
     let [(order_expr, sort_order, nulls_order)] = window.order_by.as_slice() else {
@@ -2685,6 +3181,50 @@ fn emit_window_range_test(
     let Expr::Column { column, .. } = order_expr else {
         unreachable!("window ORDER BY expressions are buffer columns after rewrite");
     };
+    if resolver.facts().queries.frame_offset_evaluation == FrameOffsetEvaluation::ByDialect {
+        // One of the two rows is always the current row. The dialect can only tell us if the
+        // other row is inside `bound`, so turn each test into that question.
+        let (row, current, jumps_when) = match (bound, op) {
+            // current + offset <= row: the row is inside the start.
+            (FrameBoundPosition::Start, RangeCmp::Le) => (csr2, csr1, true),
+            // row + offset >= current: also inside the start.
+            (FrameBoundPosition::Start, RangeCmp::Ge) => (csr1, csr2, true),
+            // row + offset > current: the row is past the end.
+            (FrameBoundPosition::End, RangeCmp::Gt) => (csr1, csr2, false),
+            // current + offset >= row: the row is inside the end.
+            (FrameBoundPosition::End, RangeCmp::Ge) => (csr2, csr1, true),
+            _ => unreachable!("the window emitter has no such RANGE test"),
+        };
+        let arguments = program.alloc_registers(3);
+        for (i, cursor_id) in [row, current].into_iter().enumerate() {
+            program.emit_insn(Insn::Column {
+                cursor_id,
+                column: *column,
+                dest: arguments + i,
+                default: None,
+            });
+        }
+        program.emit_insn(Insn::Copy {
+            src_reg: offset_reg,
+            dst_reg: arguments + 2,
+            extra_amount: 0,
+        });
+        let reg = emit_dialect_range_test(program, plan, bound, arguments, resolver)?;
+        program.emit_insn(if jumps_when {
+            Insn::If {
+                reg,
+                target_pc,
+                jump_if_null: false,
+            }
+        } else {
+            Insn::IfNot {
+                reg,
+                target_pc,
+                jump_if_null: false,
+            }
+        });
+        return Ok(());
+    }
     let reg1 = program.alloc_register();
     let reg2 = program.alloc_register();
     program.emit_insn(Insn::Column {
@@ -2813,6 +3353,73 @@ fn emit_window_range_test(
     Ok(())
 }
 
+/// Asks the dialect if a row is inside `bound`. Returns the register with the answer. The
+/// registers from `arguments` hold the row's ORDER BY value, the current row's ORDER BY value,
+/// and the offset.
+fn emit_dialect_range_test(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    bound: FrameBoundPosition,
+    arguments: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let window = plan.window.as_ref().expect("missing window");
+    let [(key, order, nulls)] = window.order_by.as_slice() else {
+        unreachable!("RANGE offsets require exactly one ORDER BY expression");
+    };
+    let (preceding, offset) = match window.frame.with_checked_offsets().bound(bound) {
+        FrameBound::Preceding(offset) => (true, offset),
+        FrameBound::Following(offset) => (false, offset),
+        _ => unreachable!("a RANGE test is for a bound with an offset"),
+    };
+    let reg = program.alloc_register();
+    crate::translate::expr::translate_range_bound(
+        program,
+        Some(&plan.table_references),
+        bound,
+        preceding,
+        (key, *order, *nulls),
+        offset,
+        arguments,
+        reg,
+        resolver,
+    )?;
+    Ok(reg)
+}
+
+/// Makes both countdowns smaller by the smaller one. The loop does nothing until one of them is
+/// 0, so jump there. Without this, `ROWS BETWEEN 1 FOLLOWING AND 2147483647 FOLLOWING` takes
+/// minutes.
+fn emit_skip_common_countdown(program: &mut ProgramBuilder, first: usize, second: usize) {
+    let smaller = program.alloc_register();
+    let label_found = program.allocate_label();
+    program.emit_insn(Insn::Copy {
+        src_reg: first,
+        dst_reg: smaller,
+        extra_amount: 0,
+    });
+    program.emit_insn(Insn::Le {
+        lhs: first,
+        rhs: second,
+        target_pc: label_found,
+        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_insn(Insn::Copy {
+        src_reg: second,
+        dst_reg: smaller,
+        extra_amount: 0,
+    });
+    program.preassign_label_to_next_insn(label_found);
+    for countdown in [first, second] {
+        program.emit_insn(Insn::Subtract {
+            lhs: countdown,
+            rhs: smaller,
+            dest: countdown,
+        });
+    }
+}
+
 /// Emit one of the three operations that move the frame forward — add a
 /// row to the totals (AGGSTEP), emit a row's result (RETURN_ROW), or
 /// remove a row from the totals (AGGINVERSE). Mirrors SQLite's
@@ -2907,6 +3514,7 @@ fn emit_window_op(
                             cursor_for_op,
                             label_done,
                             &t_ctx.resolver,
+                            FrameBoundPosition::Start,
                         )?;
                     } else {
                         emit_window_range_test(
@@ -2918,6 +3526,7 @@ fn emit_window_op(
                             cursors.csr_current,
                             label_done,
                             &t_ctx.resolver,
+                            FrameBoundPosition::Start,
                         )?;
                     }
                 }
@@ -2930,6 +3539,7 @@ fn emit_window_op(
                     cursors.csr_current,
                     label_done,
                     &t_ctx.resolver,
+                    FrameBoundPosition::End,
                 )?,
                 WindowOp::ReturnRow => {
                     unreachable!("RANGE offsets never gate RETURN_ROW directly")
@@ -3019,7 +3629,7 @@ fn emit_window_op(
                     value: 1,
                 });
             } else {
-                emit_function_step(program, t_ctx, plan, cursors.csr_end)?;
+                emit_function_step(program, t_ctx, plan, cursors.csr_end, None)?;
                 // Count the row just added to the frame. This runs once
                 // for every row stepped, so after AGGSTEP has stepped over
                 // a whole peer group the counter holds the frame end's
@@ -3048,7 +3658,10 @@ fn emit_window_op(
                     value: 1,
                 });
             } else {
-                emit_function_inverse(program, t_ctx, plan)?;
+                let csr_start = cursors
+                    .csr_start
+                    .expect("csr_start must be allocated when any AGGINVERSE is emitted");
+                emit_function_inverse(program, t_ctx, plan, csr_start, None)?;
                 // Count the row that just left the frame; the counter is the
                 // frame start's buffer index minus one. Mirrors SQLite's
                 // `OP_AddImm regApp+0` inside `windowAggStep`
@@ -3065,7 +3678,8 @@ fn emit_window_op(
 
     // Delete the row we are done with (SQLite window.c:2346,
     // `if( op==p->eDelete ) OP_Delete`), before advancing the cursor past it.
-    if window_delete_op(window) == Some(op) {
+    // [emit_moving_frame] still has to read the rows that leave the frame, so it deletes them.
+    if window_delete_op(window) == Some(op) && registers.moving_frame.is_none() {
         program.emit_insn(Insn::Delete {
             cursor_id: cursor_for_op,
             table_name: buffer_table_name.into(),
@@ -3113,18 +3727,7 @@ fn emit_window_op(
         // whole partition is one group, so this just loops to EOF.
         let temp_start = (order_by_len > 0).then(|| {
             let temp_start = program.alloc_registers(order_by_len);
-            for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-                if let Expr::Column { column, .. } = expr {
-                    program.emit_insn(Insn::Column {
-                        cursor_id: cursor_for_op,
-                        column: *column,
-                        dest: temp_start + i,
-                        default: None,
-                    });
-                } else {
-                    unreachable!("expected Column in window.order_by, got {:?}", expr);
-                }
-            }
+            emit_order_by_keys(program, window, cursor_for_op, temp_start);
             temp_start
         });
         emit_if_new_peer(
@@ -3155,8 +3758,8 @@ fn emit_window_op(
 /// skip past.
 fn emit_filter_skip(
     program: &mut ProgramBuilder,
-    table_references: &TableReferences,
-    resolver: &Resolver,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
     cursor: CursorID,
     filter_expr: &Expr,
 ) -> Result<BranchOffset> {
@@ -3170,13 +3773,7 @@ fn emit_filter_skip(
             default: None,
         });
     } else {
-        translate_expr(
-            program,
-            Some(table_references),
-            filter_expr,
-            filter_reg,
-            resolver,
-        )?;
+        emit_window_arg_from_cursor(program, t_ctx, plan, cursor, filter_expr, filter_reg)?;
     }
     program.emit_insn(Insn::IfNot {
         reg: filter_reg,
@@ -3207,23 +3804,7 @@ fn emit_window_arg_from_cursor(
             default: None,
         });
     } else {
-        walk_expr(arg, &mut |node| {
-            if let Expr::Column { column, .. } = node {
-                let value_reg = program.alloc_register();
-                program.emit_insn(Insn::Column {
-                    cursor_id: cursor,
-                    column: *column,
-                    dest: value_reg,
-                    default: None,
-                });
-                t_ctx
-                    .resolver
-                    .cache_expr_reg(std::borrow::Cow::Owned(node.clone()), value_reg);
-                return Ok(WalkControl::SkipChildren);
-            }
-            Ok(WalkControl::Continue)
-        })?;
-        t_ctx.resolver.expr_to_reg_cache_enabled = true;
+        cache_columns_from_cursor(program, t_ctx, cursor, arg)?;
         translate_expr(
             program,
             Some(&plan.table_references),
@@ -3235,6 +3816,92 @@ fn emit_window_arg_from_cursor(
     t_ctx
         .resolver
         .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest);
+    Ok(())
+}
+
+/// Loads the columns that `expr` reads from the row at `cursor`, and makes later code for `expr`
+/// use these registers.
+fn cache_columns_from_cursor(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    cursor: CursorID,
+    expr: &Expr,
+) -> Result<()> {
+    walk_expr(expr, &mut |node| {
+        if let Expr::Column { column, .. } = node {
+            let value_reg = program.alloc_register();
+            program.emit_insn(Insn::Column {
+                cursor_id: cursor,
+                column: *column,
+                dest: value_reg,
+                default: None,
+            });
+            t_ctx
+                .resolver
+                .cache_expr_reg(std::borrow::Cow::Owned(node.clone()), value_reg);
+            return Ok(WalkControl::SkipChildren);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    t_ctx.resolver.expr_to_reg_cache_enabled = true;
+    Ok(())
+}
+
+/// Computes an argument of a function that looks up its rows at output time, for the row at
+/// `cursor`. In SQLite mode, the buffered row already has the value of the argument. In a typed
+/// dialect, this computes it.
+fn emit_lookup_argument(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+    cursor: CursorID,
+    arg: &Expr,
+    dest: usize,
+) -> Result<()> {
+    let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
+    let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
+    if matches!(arg, Expr::Column { .. }) {
+        emit_window_arg_from_cursor(program, t_ctx, plan, cursor, arg, dest)?;
+    } else {
+        // A constant is computed once, before the first row. So it needs a register that nothing
+        // else writes to.
+        let value_reg = program.alloc_register();
+        emit_window_arg_from_cursor(program, t_ctx, plan, cursor, arg, value_reg)?;
+        program.emit_insn(Insn::Copy {
+            src_reg: value_reg,
+            dst_reg: dest,
+            extra_amount: 0,
+        });
+    }
+    // This code can be on a path that is not taken, so no other code can use its registers.
+    t_ctx.resolver.expr_to_reg_cache.truncate(cache_len);
+    t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
+    Ok(())
+}
+
+/// Computes the n of a typed `nth_value(x, n)` for the current row. The dialect checks it.
+fn emit_nth_value_count(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+    n: &Expr,
+    dest: usize,
+) -> Result<()> {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let csr_current = meta.cursors.csr_current;
+    let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
+    let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
+    cache_columns_from_cursor(program, t_ctx, csr_current, n)?;
+    translate_checked_count(
+        program,
+        Some(&plan.table_references),
+        n,
+        NodeOp::NthValueCount,
+        dest,
+        &t_ctx.resolver,
+    )?;
+    t_ctx.resolver.expr_to_reg_cache.truncate(cache_len);
+    t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
     Ok(())
 }
 
@@ -3254,16 +3921,21 @@ fn emit_window_arg_from_cursor(
 /// expression cache, so that when the aggregate-step translation looks up
 /// a column it finds the register we just loaded instead of
 /// `src_columns_start`. The cache is put back to how it was on the way out.
+///
+/// `skip_added` is for [emit_moving_frame]. A function that does not restart skips the rows that
+/// it has already.
 fn emit_function_step(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
     read_csr: CursorID,
+    skip_added: Option<AddedRows>,
 ) -> Result<()> {
-    let (acc_start, minmax, csr_current) = {
+    let (acc_start, result_start, minmax, csr_current) = {
         let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
         (
             meta.registers.acc_start,
+            meta.registers.acc_result_start,
             meta.minmax.clone(),
             meta.cursors.csr_current,
         )
@@ -3283,35 +3955,20 @@ fn emit_function_step(
         // of being stepped row by row, which lets them skip the excluded
         // rows. (lag / lead ignore the frame entirely, so they are always
         // looked up directly and never stepped here.)
-        let positional = matches!(
-            &func.func,
-            AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue)
-        );
-        let always_lookup = matches!(
-            &func.func,
-            AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead)
-        );
-        if always_lookup || (positional && window.frame.exclude.is_none()) {
+        if is_partition_lookup(func) || (reads_frame_row(func) && window.frame.exclude.is_none()) {
             continue;
         }
+        let label_added = skip_added.map(|added| added.emit_skip(program, i));
         let acc_reg = acc_start + i;
-        let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar {
-                name: _name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => vec![],
-            _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
-        };
+        let args = stepped_arguments(func);
+        let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
+        // A typed aggregate tests its FILTER first, because the arguments of a dropped row can
+        // fail. SQLite reads the arguments first.
+        let tests_filter_first = matches!(&func.func, AccumulatorFunc::Agg(AggFunc::Dialect(_)));
+        let mut filter_skip_label = None;
+        if let (true, Some(filter)) = (tests_filter_first, filter) {
+            filter_skip_label = Some(emit_filter_skip(program, t_ctx, plan, read_csr, filter)?);
+        }
 
         // Load each argument from the frame cursor into a fresh register.
         // Most arguments are one buffered column; JSON subtype-producing
@@ -3339,20 +3996,10 @@ fn emit_function_step(
 
         match &func.func {
             AccumulatorFunc::Agg(agg_func) => {
-                let filter_skip_label = func
-                    .rewritten
-                    .as_ref()
-                    .and_then(|r| r.filter_expr.as_ref())
-                    .map(|f| {
-                        emit_filter_skip(
-                            program,
-                            &plan.table_references,
-                            &t_ctx.resolver,
-                            read_csr,
-                            f,
-                        )
-                    })
-                    .transpose()?;
+                if let (false, Some(filter)) = (tests_filter_first, filter) {
+                    filter_skip_label =
+                        Some(emit_filter_skip(program, t_ctx, plan, read_csr, filter)?);
+                }
 
                 if let Some(state) = minmax[i] {
                     let label_skip = filter_skip_label.unwrap_or_else(|| program.allocate_label());
@@ -3406,6 +4053,41 @@ fn emit_function_step(
                     }
                 }
             }
+            AccumulatorFunc::Window(
+                WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue,
+            ) if func.computes_arguments_when_read() => {
+                // Step the row id in place of the argument, and compute the argument only for the
+                // row that the function chooses ([emit_value_function_lookup]). So
+                // `last_value(1 / x)` does not fail for a row that nobody reads.
+                let row_reg = program.alloc_registers(2);
+                program.emit_insn(Insn::RowId {
+                    cursor_id: read_csr,
+                    dest: row_reg,
+                });
+                let label_skip = program.allocate_label();
+                if matches!(func.func, AccumulatorFunc::Window(WindowFunc::NthValue)) {
+                    program.emit_insn(Insn::Copy {
+                        src_reg: result_start + i,
+                        dst_reg: row_reg + 1,
+                        extra_amount: 0,
+                    });
+                    program.emit_insn(Insn::IsNull {
+                        reg: row_reg + 1,
+                        target_pc: label_skip,
+                    });
+                }
+                program.emit_insn(Insn::AggStep {
+                    data: Box::new(AggStepData {
+                        acc_reg,
+                        col: row_reg,
+                        delimiter: 0,
+                        func: func.func.clone(),
+                        collation: CollationSeq::BINARY,
+                        minmax_keeps_best_reg: None,
+                    }),
+                });
+                program.preassign_label_to_next_insn(label_skip);
+            }
             AccumulatorFunc::Window(win_func) => {
                 // 0-ary window funcs (row_number) ignore `col`; the runtime
                 // only reads `state.registers[col + i]` for i in 0..arity.
@@ -3421,15 +4103,76 @@ fn emit_function_step(
                 });
             }
         }
-    }
+        if let Some(label) = label_added {
+            program.preassign_label_to_next_insn(label);
+        }
 
-    // Restore expr-cache state so the per-function arg overrides don't
-    // leak into later emit calls (e.g. emit_return_one_row's outer-query
-    // result emission, which expects its own result_columns_start mapping).
-    t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
+        // Restore expr-cache state so the per-function arg overrides don't
+        // leak into later emit calls (e.g. emit_return_one_row's outer-query
+        // result emission, which expects its own result_columns_start mapping).
+        // Also not into the next function: this function's FILTER can skip the
+        // code that fills these registers.
+        t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
+    }
     t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
 
     Ok(())
+}
+
+/// Loads the ORDER BY keys of the row at `cursor` into registers, from `dest` on.
+fn emit_order_by_keys(
+    program: &mut ProgramBuilder,
+    window: &crate::translate::plan::Window,
+    cursor: CursorID,
+    dest: usize,
+) {
+    for (i, (key, _, _)) in window.order_by.iter().enumerate() {
+        let Expr::Column { column, .. } = key else {
+            unreachable!(
+                "window ORDER BY expressions are buffer columns after rewrite, got {key:?}"
+            );
+        };
+        program.emit_insn(Insn::Column {
+            cursor_id: cursor,
+            column: *column,
+            dest: dest + i,
+            default: None,
+        });
+    }
+}
+
+/// The arguments that each row of the frame computes. None for a window function that computes its
+/// arguments only for the rows that it reads.
+fn stepped_arguments(func: &WindowFunction) -> Vec<Expr> {
+    if func.computes_arguments_when_read() && matches!(func.func, AccumulatorFunc::Window(_)) {
+        return Vec::new();
+    }
+    window_call_arguments(func.current_expr())
+}
+
+/// The arguments of the call. They already read from the inner query.
+fn window_call_arguments(call: &Expr) -> Vec<Expr> {
+    match call {
+        Expr::FunctionCall {
+            args,
+            name: _name,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => args.iter().map(|a| (**a).clone()).collect(),
+        Expr::FunctionCallStar {
+            name: _name,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => vec![],
+        Expr::Typed(typed) => match &**typed {
+            crate::ast::Typed::WindowFunc { args, .. } => args.clone(),
+            other => unreachable!("{other:?} is no call with an OVER clause"),
+        },
+        _ => unreachable!("a window call is a FunctionCall, FunctionCallStar or WindowFunc node"),
+    }
 }
 
 /// Emit the code that takes one row back out of each function's running
@@ -3444,40 +4187,53 @@ fn emit_function_step(
 /// load the leaving row's argument value from `csr_start`, so the runtime
 /// knows what to subtract back out — the same way `emit_function_step`
 /// loads from `csr_end` when adding a row.
+///
+/// `restart` is for [emit_moving_frame], and is [MovingFrame::restart]. Skips the functions that
+/// restart, and says which functions could not take the row out.
 fn emit_function_inverse(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
+    csr_start: CursorID,
+    restart: Option<usize>,
 ) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let window = plan.window.as_ref().expect("missing window");
     let acc_start = meta.registers.acc_start;
     let minmax = meta.minmax.clone();
-    let csr_start = meta.cursors.csr_start.expect(
-        "emit_function_inverse: csr_start must be allocated when any AGGINVERSE is emitted",
-    );
     let initial_cache_len = t_ctx.resolver.expr_to_reg_cache.len();
     let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
 
     for (i, func) in window.functions.iter().enumerate() {
+        if func.computes_arguments_when_read()
+            && (reads_frame_row(func) || is_partition_lookup(func))
+        {
+            // No row was added to these, so there is no row to take out.
+            continue;
+        }
+        let restart_reg = restart.map(|first| first + i);
+        if restart_reg.is_some() && !removes_rows(&func.func) {
+            continue;
+        }
+        let label_restarts = restart_reg.map(|reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::If {
+                reg,
+                target_pc: label,
+                jump_if_null: false,
+            });
+            label
+        });
         let acc_reg = acc_start + i;
-        let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar {
-                name: _name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => vec![],
-            _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
-        };
+        let args = stepped_arguments(func);
+
+        let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
+        // Same order as in [emit_function_step].
+        let tests_filter_first = matches!(&func.func, AccumulatorFunc::Agg(AggFunc::Dialect(_)));
+        let mut filter_skip_label = None;
+        if let (true, Some(filter)) = (tests_filter_first, filter) {
+            filter_skip_label = Some(emit_filter_skip(program, t_ctx, plan, csr_start, filter)?);
+        }
 
         let arg_load_start = (!args.is_empty()).then(|| program.alloc_registers(args.len()));
         if let Some(base) = arg_load_start {
@@ -3490,20 +4246,9 @@ fn emit_function_inverse(
         // totals (AggStep), so it must not be subtracted (AggInverse)
         // either — otherwise the running totals go wrong and `count(*)`
         // would go negative.
-        let filter_skip_label = func
-            .rewritten
-            .as_ref()
-            .and_then(|r| r.filter_expr.as_ref())
-            .map(|f| {
-                emit_filter_skip(
-                    program,
-                    &plan.table_references,
-                    &t_ctx.resolver,
-                    csr_start,
-                    f,
-                )
-            })
-            .transpose()?;
+        if let (false, Some(filter)) = (tests_filter_first, filter) {
+            filter_skip_label = Some(emit_filter_skip(program, t_ctx, plan, csr_start, filter)?);
+        }
 
         if let Some(state) = minmax[i] {
             let label_skip = filter_skip_label.unwrap_or_else(|| program.allocate_label());
@@ -3538,14 +4283,21 @@ fn emit_function_inverse(
                 col: arg_load_start.unwrap_or(0),
                 delimiter: 0,
                 func: func.func.clone(),
+                restart_reg: restart_reg.map(|reg| {
+                    std::num::NonZeroUsize::new(reg).expect("register numbers start at 1")
+                }),
             });
 
             if let Some(label) = filter_skip_label {
                 program.preassign_label_to_next_insn(label);
             }
         }
+        if let Some(label) = label_restarts {
+            program.preassign_label_to_next_insn(label);
+        }
+        // The next function must not use registers that this function's jumps can skip.
+        t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
     }
-    t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
     t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
     Ok(())
 }
@@ -3563,6 +4315,9 @@ fn emit_function_inverse(
 ///       reg_result := Column(csr_app, arg_col[0])
 ///   lbl_miss:
 /// ```
+///
+/// A call that computes its arguments when it reads them computes the default only on a miss, and a
+/// NULL offset gives NULL.
 ///
 /// `csr_app` is a separate cursor (a duplicate of `csr_current`) used only
 /// for these lookups, so moving it doesn't disturb the three frame
@@ -3592,44 +4347,19 @@ fn emit_lag_lead_lookup(
             .expect("csr_app must exist when a window contains lag / lead");
         let result_reg = acc_result_start + i;
 
-        let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| a.as_ref()).collect(),
-            _ => unreachable!("lag / lead are always Expr::FunctionCall"),
-        };
-
-        let arg0_col = match args.first() {
-            Some(Expr::Column { column, .. }) => *column,
-            other => unreachable!(
-                "lag/lead arg[0] must be a buffer column reference after planner rewrite, got {other:?}"
-            ),
-        };
+        let args = window_call_arguments(func.current_expr());
+        let when_read = func.computes_arguments_when_read();
+        let lbl_done = program.allocate_label();
 
         // Default value first: NULL when nArg < 3, else read arg[2] from csr_current.
-        if args.len() < 3 {
-            program.emit_insn(Insn::Null {
+        match args.get(2) {
+            Some(default) if !when_read => {
+                emit_lookup_argument(program, t_ctx, plan, csr_current, default, result_reg)?;
+            }
+            _ => program.emit_insn(Insn::Null {
                 dest: result_reg,
                 dest_end: None,
-            });
-        } else if let Expr::Column { column, .. } = args[2] {
-            program.emit_insn(Insn::Column {
-                cursor_id: csr_current,
-                column: *column,
-                dest: result_reg,
-                default: None,
-            });
-        } else {
-            unreachable!(
-                "lag/lead arg[2] must be a buffer column reference after planner rewrite, got {:?}",
-                args[2]
-            );
+            }),
         }
 
         // tmp = rowid(csr_current) ± offset.
@@ -3645,19 +4375,14 @@ fn emit_lag_lead_lookup(
                 value: if is_lead { 1 } else { -1 },
             });
         } else {
-            let offset_col = match args[1] {
-                Expr::Column { column, .. } => *column,
-                other => unreachable!(
-                    "lag/lead arg[1] must be a buffer column reference after planner rewrite, got {other:?}"
-                ),
-            };
             let offset_reg = program.alloc_register();
-            program.emit_insn(Insn::Column {
-                cursor_id: csr_current,
-                column: offset_col,
-                dest: offset_reg,
-                default: None,
-            });
+            emit_lookup_argument(program, t_ctx, plan, csr_current, &args[1], offset_reg)?;
+            if when_read {
+                program.emit_insn(Insn::IsNull {
+                    reg: offset_reg,
+                    target_pc: lbl_done,
+                });
+            }
             // Insn::Subtract is `dest = lhs - rhs`; Insn::Add is
             // `dest = lhs + rhs`. We want `tmp = tmp ± offset`, so tmp
             // is the lhs in both cases.
@@ -3685,13 +4410,18 @@ fn emit_lag_lead_lookup(
             src_reg: tmp_reg,
             target_pc: lbl_miss,
         });
-        program.emit_insn(Insn::Column {
-            cursor_id: csr_app,
-            column: arg0_col,
-            dest: result_reg,
-            default: None,
-        });
-        program.preassign_label_to_next_insn(lbl_miss);
+        emit_lookup_argument(program, t_ctx, plan, csr_app, &args[0], result_reg)?;
+        match args.get(2) {
+            Some(default) if when_read => {
+                program.emit_insn(Insn::Goto {
+                    target_pc: lbl_done,
+                });
+                program.preassign_label_to_next_insn(lbl_miss);
+                emit_lookup_argument(program, t_ctx, plan, csr_current, default, result_reg)?;
+            }
+            _ => program.preassign_label_to_next_insn(lbl_miss),
+        }
+        program.preassign_label_to_next_insn(lbl_done);
     }
 
     Ok(())
@@ -3714,7 +4444,11 @@ fn emit_lag_lead_lookup(
 ///   reg_result := Column(csr_app, arg[0])
 ///   lbl:
 /// ```
-fn emit_first_value_nth_value_lookup(
+///
+/// A `last_value` that computes its argument when it reads it takes `frame_counters[1]`, the last
+/// row of the frame. Under EXCLUDE, such a function was stepped with row ids
+/// ([emit_function_step]), so reg_result already has the row id of the wanted row, or NULL.
+fn emit_value_function_lookup(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
@@ -3727,115 +4461,20 @@ fn emit_first_value_nth_value_lookup(
     let csr_current = cursors.csr_current;
 
     for (i, func) in window.functions.iter().enumerate() {
-        let is_nth = match &func.func {
-            AccumulatorFunc::Window(WindowFunc::FirstValue) => false,
-            AccumulatorFunc::Window(WindowFunc::NthValue) => true,
-            _ => continue,
-        };
+        let stepped = window.frame.exclude.is_some();
+        if !reads_frame_row(func) || (stepped && !func.computes_arguments_when_read()) {
+            // Under EXCLUDE, the step of a function of SQLite already read the value.
+            continue;
+        }
+        let is_nth = matches!(func.func, AccumulatorFunc::Window(WindowFunc::NthValue));
+        let is_last = matches!(func.func, AccumulatorFunc::Window(WindowFunc::LastValue));
         let csr_app = cursors
             .csr_app
             .expect("csr_app must exist when a window contains first_value or nth_value");
         let result_reg = acc_result_start + i;
 
-        let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| a.as_ref()).collect(),
-            _ => unreachable!("first_value / nth_value are always Expr::FunctionCall"),
-        };
-        let arg_value_col = match args.first() {
-            Some(Expr::Column { column, .. }) => *column,
-            other => unreachable!(
-                "first_value/nth_value arg[0] must be a subquery column ref \
-                 after planner rewrite, got {other:?}"
-            ),
-        };
-
-        // Default result: NULL (stays NULL on seek miss or N past frame end).
-        program.emit_insn(Insn::Null {
-            dest: result_reg,
-            dest_end: None,
-        });
-
-        // Compute target rowid. target = N + frame_start_rowid - 1.
-        // For UB-CR frames frame_start_rowid = 1 → target = N. For
-        // ROWS BETWEEN N PRECEDING AND CURRENT ROW it tracks csr_start.
+        let args = window_call_arguments(func.current_expr());
         let target_reg = program.alloc_register();
-        if is_nth {
-            let n_col = match args.get(1) {
-                Some(Expr::Column { column, .. }) => *column,
-                other => unreachable!(
-                    "nth_value arg[1] must be a subquery column ref \
-                     after planner rewrite, got {other:?}"
-                ),
-            };
-            program.emit_insn(Insn::Column {
-                cursor_id: csr_current,
-                column: n_col,
-                dest: target_reg,
-                default: None,
-            });
-            // Validate N: must be a positive integer. Matches SQLite's
-            // `windowCheckValue(eCond=2)` at `window.c:1490-1506` — the
-            // error message is the verbatim SQLite string.
-            let lbl_n_ok = program.allocate_label();
-            let lbl_n_err = program.allocate_label();
-            program.emit_insn(Insn::MustBeInt {
-                reg: target_reg,
-                target_pc: Some(lbl_n_err),
-            });
-            let reg_zero = program.alloc_register();
-            program.emit_insn(Insn::Integer {
-                value: 0,
-                dest: reg_zero,
-            });
-            program.emit_insn(Insn::Gt {
-                lhs: target_reg,
-                rhs: reg_zero,
-                target_pc: lbl_n_ok,
-                flags: crate::vdbe::insn::CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            program.preassign_label_to_next_insn(lbl_n_err);
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: crate::error::SQLITE_ERROR,
-                description: CompactString::const_new(
-                    "second argument to nth_value must be a positive integer",
-                ),
-                on_error: crate::vdbe::insn::HaltAction::ABORT,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(lbl_n_ok);
-        } else {
-            program.emit_insn(Insn::Integer {
-                value: 1,
-                dest: target_reg,
-            });
-        }
-
-        // Apply the frame-start offset: nth_value counts N from the frame
-        // start, whose buffer index is `frame_counters + 1` rows in
-        // (`frame_counters` holds the count of rows that have left the
-        // frame — 0 for an UNBOUNDED PRECEDING start). Buffer rowids are
-        // dense from 1 per partition, so `N + frame_counters` is the
-        // target's rowid directly. Mirrors SQLite's
-        // `OP_Add tmpReg, regApp` at window.c:1949.
-        let frame_counters = registers
-            .frame_counters
-            .expect("frame_counters must exist when a window contains first_value/nth_value");
-        program.emit_insn(Insn::Add {
-            lhs: target_reg,
-            rhs: frame_counters,
-            dest: target_reg,
-        });
-
         // Two distinct "no value" outcomes, kept separate:
         //
         // * target past the frame end — a legitimate NULL (the Nth row lies
@@ -3855,37 +4494,123 @@ fn emit_first_value_nth_value_lookup(
         let lbl_past_frame_end = program.allocate_label();
         let lbl_missing_row = program.allocate_label();
         let lbl_done = program.allocate_label();
-        program.emit_insn(Insn::Gt {
-            lhs: target_reg,
-            rhs: frame_counters + 1,
-            target_pc: lbl_past_frame_end,
-            flags: crate::vdbe::insn::CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
+        if stepped {
+            program.emit_insn(Insn::Copy {
+                src_reg: result_reg,
+                dst_reg: target_reg,
+                extra_amount: 0,
+            });
+        }
+
+        // Default result: NULL (stays NULL on seek miss or N past frame end).
+        program.emit_insn(Insn::Null {
+            dest: result_reg,
+            dest_end: None,
         });
+
+        if stepped {
+            program.emit_insn(Insn::IsNull {
+                reg: target_reg,
+                target_pc: lbl_past_frame_end,
+            });
+        } else if is_last {
+            let frame_counters = registers
+                .frame_counters
+                .expect("frame_counters must exist when a window contains last_value");
+            program.emit_insn(Insn::Copy {
+                src_reg: frame_counters + 1,
+                dst_reg: target_reg,
+                extra_amount: 0,
+            });
+            // The frame has no rows.
+            program.emit_insn(Insn::Le {
+                lhs: target_reg,
+                rhs: frame_counters,
+                target_pc: lbl_past_frame_end,
+                flags: crate::vdbe::insn::CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+        } else {
+            // Compute target rowid. target = N + frame_start_rowid - 1.
+            // For UB-CR frames frame_start_rowid = 1 → target = N. For
+            // ROWS BETWEEN N PRECEDING AND CURRENT ROW it tracks csr_start.
+            if is_nth && func.computes_arguments_when_read() {
+                emit_nth_value_count(program, t_ctx, plan, &args[1], target_reg)?;
+                program.emit_insn(Insn::IsNull {
+                    reg: target_reg,
+                    target_pc: lbl_past_frame_end,
+                });
+            } else if is_nth {
+                emit_lookup_argument(program, t_ctx, plan, csr_current, &args[1], target_reg)?;
+                // Validate N: must be a positive integer. Matches SQLite's
+                // `windowCheckValue(eCond=2)` at `window.c:1490-1506` — the
+                // error message is the verbatim SQLite string.
+                let lbl_n_ok = program.allocate_label();
+                let lbl_n_err = program.allocate_label();
+                program.emit_insn(Insn::MustBeInt {
+                    reg: target_reg,
+                    target_pc: Some(lbl_n_err),
+                });
+                let reg_zero = program.alloc_register();
+                program.emit_insn(Insn::Integer {
+                    value: 0,
+                    dest: reg_zero,
+                });
+                program.emit_insn(Insn::Gt {
+                    lhs: target_reg,
+                    rhs: reg_zero,
+                    target_pc: lbl_n_ok,
+                    flags: crate::vdbe::insn::CmpInsFlags::default(),
+                    collation: CollationSeq::for_internal_values(),
+                });
+                program.preassign_label_to_next_insn(lbl_n_err);
+                program.emit_halt_err(LimboError::SqlError(
+                    "second argument to nth_value must be a positive integer".to_string(),
+                ));
+                program.preassign_label_to_next_insn(lbl_n_ok);
+            } else {
+                program.emit_insn(Insn::Integer {
+                    value: 1,
+                    dest: target_reg,
+                });
+            }
+
+            // Apply the frame-start offset: nth_value counts N from the frame
+            // start, whose buffer index is `frame_counters + 1` rows in
+            // (`frame_counters` holds the count of rows that have left the
+            // frame — 0 for an UNBOUNDED PRECEDING start). Buffer rowids are
+            // dense from 1 per partition, so `N + frame_counters` is the
+            // target's rowid directly. Mirrors SQLite's
+            // `OP_Add tmpReg, regApp` at window.c:1949.
+            let frame_counters = registers
+                .frame_counters
+                .expect("frame_counters must exist when a window contains first_value/nth_value");
+            program.emit_insn(Insn::Add {
+                lhs: target_reg,
+                rhs: frame_counters,
+                dest: target_reg,
+            });
+            program.emit_insn(Insn::Gt {
+                lhs: target_reg,
+                rhs: frame_counters + 1,
+                target_pc: lbl_past_frame_end,
+                flags: crate::vdbe::insn::CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+        }
         program.emit_insn(Insn::SeekRowid {
             cursor_id: csr_app,
             src_reg: target_reg,
             target_pc: lbl_missing_row,
         });
-        program.emit_insn(Insn::Column {
-            cursor_id: csr_app,
-            column: arg_value_col,
-            dest: result_reg,
-            default: None,
-        });
+        emit_lookup_argument(program, t_ctx, plan, csr_app, &args[0], result_reg)?;
         program.emit_insn(Insn::Goto {
             target_pc: lbl_done,
         });
         program.preassign_label_to_next_insn(lbl_missing_row);
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: crate::error::SQLITE_ERROR,
-            description: CompactString::const_new(
-                "first_value/nth_value could not find a saved row within its frame",
-            ),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::SqlError(
+            "first_value/nth_value could not find a saved row within its frame".to_string(),
+        ));
         // Past frame end falls through here with `result_reg` still NULL.
         program.preassign_label_to_next_insn(lbl_past_frame_end);
         program.preassign_label_to_next_insn(lbl_done);
@@ -3916,15 +4641,19 @@ fn emit_return_one_row(
     }
 
     let window = plan.window.as_ref().expect("missing window");
-    if window.frame.exclude.is_some() {
+    if let Some(moving) = registers.moving_frame {
+        emit_moving_frame(program, t_ctx, plan, moving)?;
+    } else if window.frame.exclude.is_some() {
         emit_window_full_scan(program, t_ctx, plan)?;
-    } else {
+    }
+    emit_value_function_lookup(program, t_ctx, plan)?;
+    if window.frame.exclude.is_none() {
         // Per-row lookups for functions whose value is computed at output
         // time (first_value / nth_value / lag / lead). Each writes the
         // function's value register before the outer query reads it via
         // `emit_select_result`'s expression-cache lookup.
-        emit_first_value_nth_value_lookup(program, t_ctx, plan)?;
         emit_lag_lead_lookup(program, t_ctx, plan)?;
+        emit_ntile_lookup(program, t_ctx, plan)?;
     }
 
     // The select-result / sorter-insert code is a shared subroutine —
@@ -3938,6 +4667,72 @@ fn emit_return_one_row(
         return_reg: registers.row_output_return,
     });
 
+    Ok(())
+}
+
+/// Emits the value of each `ntile(n)` that computes `n` only when it reads it. It computes `n` for
+/// the first row, or for the first row where it is not NULL, and then keeps it in the function's
+/// accumulator register.
+fn emit_ntile_lookup(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+) -> Result<()> {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let (registers, csr_current) = (meta.registers, meta.cursors.csr_current);
+    let window = plan.window.as_ref().expect("missing window");
+    for (i, func) in window.functions.iter().enumerate() {
+        if !matches!(func.func, AccumulatorFunc::Window(WindowFunc::Ntile))
+            || !func.computes_arguments_when_read()
+        {
+            continue;
+        }
+        turso_assert!(
+            matches!(window.frame.end, FrameBound::UnboundedFollowing),
+            "ntile gives its first value after all rows of the partition are buffered"
+        );
+        let args = window_call_arguments(func.current_expr());
+        let n_reg = registers.acc_start + i;
+        // The row id of the first counted row.
+        let first_reg = program.alloc_register();
+        let label_has_n = program.allocate_label();
+        program.emit_insn(Insn::NotNull {
+            reg: n_reg,
+            target_pc: label_has_n,
+        });
+        emit_lookup_argument(program, t_ctx, plan, csr_current, &args[0], n_reg)?;
+        program.emit_insn(Insn::RowId {
+            cursor_id: csr_current,
+            dest: first_reg,
+        });
+        program.preassign_label_to_next_insn(label_has_n);
+        // n, the number of rows, and the position of the current row.
+        let start_reg = program.alloc_registers(3);
+        for (offset, src_reg) in [n_reg, registers.rowid].into_iter().enumerate() {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg: start_reg + offset,
+                extra_amount: 0,
+            });
+        }
+        program.emit_insn(Insn::RowId {
+            cursor_id: csr_current,
+            dest: start_reg + 2,
+        });
+        program.emit_insn(Insn::Subtract {
+            lhs: start_reg + 2,
+            rhs: first_reg,
+            dest: start_reg + 2,
+        });
+        translate_ntile(
+            program,
+            Some(&plan.table_references),
+            &args[0],
+            start_reg,
+            registers.acc_result_start + i,
+            &t_ctx.resolver,
+        )?;
+    }
     Ok(())
 }
 
@@ -4122,6 +4917,14 @@ pub(super) fn emit_window_flush(
             } else {
                 (registers.end_offset_reg, registers.start_offset_reg)
             };
+        if let (Some(return_row), Some(agg_inverse)) = (return_row_countdown, agg_inverse_countdown)
+        {
+            if t_ctx.resolver.facts().queries.frame_offset_evaluation
+                == FrameOffsetEvaluation::ByDialect
+            {
+                emit_skip_common_countdown(program, return_row, agg_inverse);
+            }
+        }
         let label_after_inverse_eof = program.allocate_label();
         let label_loop_1 = program.allocate_label();
         program.preassign_label_to_next_insn(label_loop_1);
@@ -4242,6 +5045,9 @@ pub(super) fn emit_window_flush(
             value: 0,
             dest: frame_end_rowid,
         });
+    }
+    if let Some(moving) = registers.moving_frame {
+        moving.emit_reset(program);
     }
     program.emit_insn(Insn::Return {
         return_reg: registers.flush_buffer_return_offset,

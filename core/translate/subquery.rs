@@ -40,7 +40,7 @@ use crate::{
             bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
             walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
-        optimizer::optimize_select_plan,
+        optimizer::{debug_assert_no_untyped_nodes, optimize_select_plan},
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
             JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
@@ -263,6 +263,7 @@ pub(super) fn plan_select_arm(
         non_from_clause_subqueries,
         aggregates,
         values,
+        window,
         ..
     } = plan;
     let exprs = where_clause
@@ -278,6 +279,7 @@ pub(super) fn plan_select_arm(
         .chain(limit.iter_mut().map(|e| &mut **e))
         .chain(offset.iter_mut().map(|e| &mut **e))
         .chain(values.iter_mut().flatten().map(|e| &mut **e))
+        .chain(window.iter_mut().flat_map(|w| w.frame.offsets_mut()))
         // The aggregates of enclosing queries are not in this query's
         // expressions, and the copies in the list must get the same
         // registers as the expressions they were copied from.
@@ -295,6 +297,7 @@ pub(super) fn plan_select_arm(
         table_references,
         resolver,
     )?;
+    share_offset_subqueries_with_inner_windows(plan)?;
 
     assign_select_subquery_eval_phases(plan)?;
     save_group_values_of_direct_arguments(plan)?;
@@ -307,6 +310,43 @@ pub(super) fn plan_select_arm(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
     )?;
+    Ok(())
+}
+
+/// A query with several windows has one plan for each window, one inside the other. When two
+/// windows read the same subquery in a frame offset, the outer plan computes it. Tells the inner
+/// plans where the result is. Example: `lag(a) OVER w, sum(a) OVER w` with
+/// `w AS (ORDER BY a ROWS (SELECT 1) PRECEDING)`.
+fn share_offset_subqueries_with_inner_windows(plan: &mut SelectPlan) -> Result<()> {
+    let planned = &plan.non_from_clause_subqueries;
+    if plan.window.is_none() || planned.is_empty() {
+        return Ok(());
+    }
+    let mut tables = &mut plan.table_references;
+    while let Some(Table::FromClauseSubquery(inner)) =
+        tables.joined_tables_mut().first_mut().map(|t| &mut t.table)
+    {
+        let Plan::Select(inner) = Arc::make_mut(inner).plan.as_mut() else {
+            break;
+        };
+        let Some(window) = &mut inner.window else {
+            break;
+        };
+        for offset in window.frame.offsets_mut() {
+            walk_expr_mut(offset, &mut |e: &mut ast::Expr| {
+                if let ast::Expr::SubqueryResult {
+                    subquery_id,
+                    query_type,
+                    ..
+                } = e
+                {
+                    read_planned_subquery(*subquery_id, query_type, planned);
+                }
+                Ok(WalkControl::Continue)
+            })?;
+        }
+        tables = &mut inner.table_references;
+    }
     Ok(())
 }
 
@@ -398,10 +438,20 @@ fn plan_subquery_result(
         )?;
         planned.push(subquery);
     }
-    if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
+    read_planned_subquery(*subquery_id, query_type, planned);
+    Ok(WalkControl::SkipChildren)
+}
+
+/// Gives `query_type` the registers or the cursor of the subquery `subquery_id`, if it is in
+/// `planned`.
+fn read_planned_subquery(
+    subquery_id: TableInternalId,
+    query_type: &mut SubqueryType,
+    planned: &[NonFromClauseSubquery],
+) {
+    if let Some(subquery) = planned.iter().find(|s| s.internal_id == subquery_id) {
         read_subquery_output(query_type, &subquery.query_type);
     }
-    Ok(WalkControl::SkipChildren)
 }
 
 /// Makes `query_type`, the type of a node that reads a subquery, read the registers or the cursor
@@ -590,12 +640,10 @@ fn finish_row_value_subquery_plan(
         if !plan.aggregates.is_empty()
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
-    let row_count_reg = (resolver
-        .facts()
-        .queries
-        .rejects_scalar_subquery_with_several_rows
-        && !is_single_row_aggregate)
-        .then(|| program.alloc_register());
+    let checks = resolver.catalog.dialect.checks();
+    let counts_rows =
+        !is_single_row_aggregate && checks.check_second_row_of_scalar_subquery().is_err();
+    let row_count_reg = counts_rows.then(|| program.alloc_register());
     set_select_plan_destination(
         plan,
         &QueryDestination::RowValueSubqueryResult {
@@ -813,7 +861,7 @@ fn finish_in_subquery_plan(
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     });
 
@@ -1077,7 +1125,7 @@ pub(super) fn plan_subqueries_in_expr_without_from_clause(
 /// Optimize each SELECT of a subquery plan.
 fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
     match plan {
-        Plan::Select(select_plan) => optimize_select_plan(select_plan, resolver),
+        Plan::Select(select_plan) => optimize_select_plan(select_plan, resolver)?,
         Plan::CompoundSelect {
             left, right_most, ..
         } => {
@@ -1085,10 +1133,11 @@ fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
             for (select_plan, _) in left.iter_mut() {
                 optimize_select_plan(select_plan, resolver)?;
             }
-            Ok(())
         }
         _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
+    Ok(())
 }
 
 /// We make decisions about when to evaluate expressions or whether to use covering indexes based on

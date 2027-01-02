@@ -5,7 +5,6 @@
 //! The module documentation of `jsonb.rs` describes the stored form.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use turso_core::{Result, Value};
@@ -16,9 +15,9 @@ use crate::functions::error::{
     ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::hashfn::{hash_bytes, hash_bytes_extended, hash_bytes_uint32_extended};
-use crate::functions::json::jsonapi::check_stack_depth;
-use crate::functions::numeric::{cmp_numerics, get_numeric, numeric_out_internal};
+use crate::functions::numeric::{cmp_numerics, numeric_from_bytes, numeric_out_internal};
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
+use crate::functions::stack_depth::{check_stack_depth, StackDepthGuard};
 use crate::functions::varlena::{varstr_cmp, MAX_ALLOC_SIZE};
 
 /// `JEntry`: the type and the length, or the end offset, of one child of a
@@ -1027,7 +1026,7 @@ pub(in crate::functions) fn jsonb_deep_contains<'a>(
     let mut vcontained = JsonbValue::Null;
 
     // This function calls itself for each level of the value.
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let rval = jsonb_iterator_next(val, &mut vval, false);
     let mut rcont = jsonb_iterator_next(m_contained, &mut vcontained, false);
@@ -1162,40 +1161,14 @@ pub(in crate::functions) fn jsonb_deep_contains<'a>(
     }
 }
 
-thread_local! {
-    /// Two `numeric` datums whose memory the functions below use again for
-    /// each number that they read from a container.
-    // FIXME(pg-numeric-form): `numeric.rs` reads a numeric from a datum
-    // only, so a number in a container is copied to a datum first. A
-    // function of `numeric.rs` that reads a numeric from bytes replaces
-    // the copies.
-    static NUMERIC_SCRATCH: RefCell<[Value; 2]> = const { RefCell::new([Value::Null, Value::Null]) };
-}
-
-/// Copies the bytes of a numeric to `slot`, in the memory that the slot
-/// has.
-fn set_numeric(slot: &mut Value, bytes: &[u8]) {
-    match slot {
-        Value::Blob(blob) => {
-            blob.clear();
-            blob.extend_from_slice(bytes);
-        }
-        _ => *slot = crate::functions::datum::blob(bytes.to_vec()),
-    }
-}
-
-/// Calls `f` with a `numeric` datum that has the bytes `bytes` of a number
-/// of a [JsonbValue]. `f` does not call this function.
-pub(super) fn with_numeric_datum<R>(bytes: &[u8], f: impl FnOnce(&Value) -> R) -> R {
-    NUMERIC_SCRATCH.with_borrow_mut(|scratch| {
-        set_numeric(&mut scratch[0], bytes);
-        f(&scratch[0])
-    })
+/// The `numeric` datum of the number of a [JsonbValue], for a function that takes a datum.
+pub(super) fn numeric_datum(bytes: &[u8]) -> Value {
+    crate::functions::datum::blob(bytes.to_vec())
 }
 
 /// `numeric_out` of the number of a [JsonbValue].
 pub(in crate::functions) fn numeric_text(bytes: &[u8]) -> String {
-    with_numeric_datum(bytes, |datum| numeric_out_internal(get_numeric(datum)))
+    numeric_out_internal(numeric_from_bytes(bytes))
 }
 
 /// `numeric_cmp` of the numbers of two [JsonbValue]s.
@@ -1204,12 +1177,7 @@ fn compare_numerics(a: &[u8], b: &[u8]) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
-    NUMERIC_SCRATCH.with_borrow_mut(|scratch| {
-        let [first, second] = scratch;
-        set_numeric(first, a);
-        set_numeric(second, b);
-        cmp_numerics(get_numeric(first), get_numeric(second)).cmp(&0)
-    })
+    cmp_numerics(numeric_from_bytes(a), numeric_from_bytes(b)).cmp(&0)
 }
 
 /// The pg_proc rows of `hash_numeric` and `hash_numeric_extended`.
@@ -1226,11 +1194,10 @@ pub(in crate::functions) fn jsonb_hash_scalar_value(
         JsonbValue::Null => 0x01,
         JsonbValue::String(bytes) => hash_bytes(bytes),
         // Two equal numerics have the same hash.
-        JsonbValue::Numeric(bytes) => with_numeric_datum(bytes, |datum| {
-            call.oid_function_call(F_HASH_NUMERIC, 0, std::slice::from_ref(datum))
-        })?
-        .as_int()
-        .expect("a hash is an int4") as u32,
+        JsonbValue::Numeric(bytes) => call
+            .oid_function_call(F_HASH_NUMERIC, 0, &[numeric_datum(bytes)])?
+            .as_int()
+            .expect("a hash is an int4") as u32,
         JsonbValue::Bool(value) => {
             if *value {
                 0x02
@@ -1259,12 +1226,12 @@ pub(in crate::functions) fn jsonb_hash_scalar_value_extended(
     let tmp = match scalar_val {
         JsonbValue::Null => seed.wrapping_add(0x01),
         JsonbValue::String(bytes) => hash_bytes_extended(bytes, seed),
-        JsonbValue::Numeric(bytes) => with_numeric_datum(bytes, |datum| {
-            let seed = Value::from_i64(seed as i64);
-            call.oid_function_call(F_HASH_NUMERIC_EXTENDED, 0, &[datum.clone(), seed])
-        })?
-        .as_int()
-        .expect("a hash is an int8") as u64,
+        JsonbValue::Numeric(bytes) => {
+            let args = [numeric_datum(bytes), Value::from_i64(seed as i64)];
+            call.oid_function_call(F_HASH_NUMERIC_EXTENDED, 0, &args)?
+                .as_int()
+                .expect("a hash is an int8") as u64
+        }
         JsonbValue::Bool(value) => {
             if seed != 0 {
                 // `hashcharextended` of the bool.
@@ -1392,7 +1359,8 @@ pub(in crate::functions) fn jsonb_value_to_jsonb(val: &JsonbValue<'_>) -> Result
         scalar => {
             // A scalar at the top level is in an array of one element.
             let mut buffer = Vec::new();
-            convert_jsonb_array(&mut buffer, std::slice::from_ref(scalar), true, 0)?;
+            let depth = check_stack_depth()?;
+            convert_jsonb_array(&mut buffer, std::slice::from_ref(scalar), true, 0, &depth)?;
             Ok(buffer)
         }
     }
@@ -1406,7 +1374,8 @@ fn convert_to_jsonb(val: &JsonbValue<'_>) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     // The `JEntry` of the outermost value is not stored. The header of the
     // outermost container says what the value is.
-    convert_jsonb_value(&mut buffer, val, 0)?;
+    let depth = check_stack_depth()?;
+    convert_jsonb_value(&mut buffer, val, 0, &depth)?;
     Ok(buffer)
 }
 
@@ -1421,7 +1390,8 @@ pub(super) fn convert_open_object(frame: &JsonbParseFrame<'_>) -> Result<Vec<u8>
     let mut pairs: Vec<&JsonbPair<'_>> = pairs.iter().collect();
     uniqueify_jsonb_object(&mut pairs, frame.unique_keys, frame.skip_nulls)?;
     let mut buffer = Vec::new();
-    convert_jsonb_object(&mut buffer, &pairs, 0)?;
+    let depth = check_stack_depth()?;
+    convert_jsonb_object(&mut buffer, &pairs, 0, &depth)?;
     Ok(buffer)
 }
 
@@ -1437,7 +1407,8 @@ pub(super) fn convert_open_array(frame: &JsonbParseFrame<'_>) -> Result<Vec<u8>>
         panic!("the state of the aggregate is an array");
     };
     let mut buffer = Vec::new();
-    convert_jsonb_array(&mut buffer, elems, *raw_scalar, 0)?;
+    let depth = check_stack_depth()?;
+    convert_jsonb_array(&mut buffer, elems, *raw_scalar, 0, &depth)?;
     Ok(buffer)
 }
 
@@ -1449,15 +1420,20 @@ pub(in crate::functions) fn jsonb_str(bytes: &[u8]) -> &str {
 /// `convertJsonbValue`: adds the data of `val` to `buffer`. The result is
 /// the `JEntry` of the value, with the length of the data. A caller that
 /// stores an end offset for the value changes it.
-fn convert_jsonb_value(buffer: &mut Vec<u8>, val: &JsonbValue<'_>, level: i32) -> Result<JEntry> {
+fn convert_jsonb_value(
+    buffer: &mut Vec<u8>,
+    val: &JsonbValue<'_>,
+    level: i32,
+    depth: &StackDepthGuard,
+) -> Result<JEntry> {
     // This function calls itself for each level of the value.
-    check_stack_depth()?;
+    depth.check()?;
 
     match val {
         JsonbValue::Array {
             elems, raw_scalar, ..
-        } => convert_jsonb_array(buffer, elems, *raw_scalar, level),
-        JsonbValue::Object { pairs, .. } => convert_jsonb_object(buffer, pairs, level),
+        } => convert_jsonb_array(buffer, elems, *raw_scalar, level, depth),
+        JsonbValue::Object { pairs, .. } => convert_jsonb_object(buffer, pairs, level, depth),
         // A value of a value that is converted does not have the stored
         // form.
         JsonbValue::Binary(_) => panic!("unknown type of jsonb container to convert"),
@@ -1475,6 +1451,7 @@ fn convert_jsonb_array(
     elems: &[JsonbValue<'_>],
     raw_scalar: bool,
     level: i32,
+    depth: &StackDepthGuard,
 ) -> Result<JEntry> {
     let too_large = || {
         ereport(
@@ -1504,7 +1481,7 @@ fn convert_jsonb_array(
     let mut totallen: usize = 0;
     for (i, elem) in elems.iter().enumerate() {
         // The data of the element goes to the end of the buffer.
-        let mut meta = convert_jsonb_value(buffer, elem, level + 1)?;
+        let mut meta = convert_jsonb_value(buffer, elem, level + 1, depth)?;
 
         totallen += jbe_offlenfld(meta) as usize;
 
@@ -1538,6 +1515,7 @@ fn convert_jsonb_object<'a, P: AsRef<JsonbPair<'a>>>(
     buffer: &mut Vec<u8>,
     pairs: &[P],
     level: i32,
+    depth: &StackDepthGuard,
 ) -> Result<JEntry>
 where
     'a: 'a,
@@ -1582,7 +1560,7 @@ where
         jentry_offset += 4;
     }
     for (i, pair) in pairs.iter().enumerate() {
-        let mut meta = convert_jsonb_value(buffer, &pair.as_ref().value, level + 1)?;
+        let mut meta = convert_jsonb_value(buffer, &pair.as_ref().value, level + 1, depth)?;
 
         totallen += jbe_offlenfld(meta) as usize;
         if totallen > JENTRY_OFFLENMASK as usize {

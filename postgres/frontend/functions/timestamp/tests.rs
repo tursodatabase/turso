@@ -3,18 +3,19 @@
 
 use std::cell::RefCell;
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::{PgProc, PgType, PG_PROC};
 
 use super::cases::*;
 use super::*;
+use crate::error::PgError;
 use crate::functions::arrayfuncs::construct_md_array;
 use crate::functions::tests::set_port;
 use crate::functions::{implementation, oid_function_call, FixedSession, Internal, Site};
 
 /// What a case expects and what a call gives: a text, or the SQLSTATE and
 /// the message of an error.
-type Outcome<'a> = std::result::Result<&'a str, (&'static str, &'a str)>;
+type Outcome<'a> = std::result::Result<&'a str, (&'a str, &'a str)>;
 
 const BOOLOID: u32 = 16;
 const BYTEAOID: u32 = 17;
@@ -199,7 +200,7 @@ pub(in crate::functions) fn check_recv(cases: &[RecvCase]) {
 pub(in crate::functions) fn typmodin(
     prosrc: &str,
     modifiers: &str,
-) -> std::result::Result<i32, (&'static str, String)> {
+) -> std::result::Result<i32, (String, String)> {
     // `cstring_in` has no port, so `array_in` cannot make the array.
     fn unwrap(text: &str) -> Option<&str> {
         text.strip_prefix('{')?.strip_suffix('}')
@@ -229,8 +230,10 @@ pub(in crate::functions) fn typmodin(
         .and_then(|array| oid_function_call(function(prosrc), &Site::DIRECT, &session, &[array]));
     match result {
         Ok(typmod) => Ok(datum::get_int32(&typmod)),
-        Err(LimboError::Dialect(error)) => Err((error.code, error.message)),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(&error).clone();
+            Err((error.code.to_string(), error.message))
+        }
     }
 }
 
@@ -238,8 +241,10 @@ pub(in crate::functions) fn typmodin(
 fn outcome(result: &Result<String>) -> Outcome<'_> {
     match result {
         Ok(text) => Ok(text.as_str()),
-        Err(LimboError::Dialect(error)) => Err((error.code, error.message.as_str())),
-        Err(other) => panic!("{other:?}"),
+        Err(error) => {
+            let error = PgError::expect(error);
+            Err((error.code.as_str(), error.message.as_str()))
+        }
     }
 }
 
@@ -264,13 +269,14 @@ pub(in crate::functions) fn function(prosrc: &str) -> u32 {
 }
 
 /// Calls a transition function of `sum(interval)` on the state `state`
-/// and the text of an interval `text`, or NULL for `\N`.
+/// and the text of an interval `text`, or NULL for `\N`. Returns the result
+/// of the function.
 fn transition(
     function: u32,
     state: &RefCell<Internal>,
     text: &str,
     session: &FixedSession,
-) -> Result<()> {
+) -> Result<Value> {
     let row = PgProc::by_oid(function).expect("a pg_proc row");
     let port = implementation(function).unwrap_or_else(|| panic!("no port of {}", row.prosrc));
     let value = match text {
@@ -279,8 +285,7 @@ fn transition(
     };
     let args = [Value::Null, value];
     let site = Site::DIRECT;
-    port(&Call::new(&site, session, &args).in_aggregate(state))?;
-    Ok(())
+    port(&Call::new(&site, session, &args).in_aggregate(state))
 }
 
 /// The texts of `sum(interval)` and `avg(interval)` of the state `state`,
@@ -384,7 +389,10 @@ fn aggregates() {
             let mut lines = Vec::new();
             for (n, text) in inputs.iter().enumerate() {
                 if n >= 2 {
-                    transition(INTERVAL_AVG_ACCUM_INV, &state, inputs[n - 2], &session)?;
+                    let removed =
+                        transition(INTERVAL_AVG_ACCUM_INV, &state, inputs[n - 2], &session)?;
+                    // NULL means that the function cannot take the row out.
+                    assert_ne!(removed, Value::Null, "the window of {inputs:?}");
                 }
                 transition(INTERVAL_AVG_ACCUM, &state, text, &session)?;
                 lines.push(sum_and_average(&state, &session)?);
@@ -397,7 +405,7 @@ fn aggregates() {
 
 #[test]
 fn type_modifier_inputs() {
-    let error = |code: &'static str, message: &str| Err((code, message.to_string()));
+    let error = |code: &str, message: &str| Err((code.to_string(), message.to_string()));
     for (function, tz) in [
         ("timestamptypmodin", ""),
         ("timestamptztypmodin", " WITH TIME ZONE"),
@@ -573,17 +581,16 @@ fn details_and_hints() {
             .zip(row.proargtypes)
             .map(|(text, type_oid)| input(*type_oid, text, &session).expect("an argument"))
             .collect();
-        match oid_function_call(row.oid, &Site::DIRECT, &session, &args) {
-            Err(LimboError::Dialect(error)) => assert_eq!(
-                (
-                    error.code,
-                    error.message.as_str(),
-                    error.detail.as_deref(),
-                    error.hint.as_deref()
-                ),
-                *expected
+        let error = oid_function_call(row.oid, &Site::DIRECT, &session, &args).unwrap_err();
+        let error = PgError::expect(&error);
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.message.as_str(),
+                error.detail.as_deref(),
+                error.hint.as_deref()
             ),
-            other => panic!("{prosrc}: {other:?}"),
-        }
+            *expected
+        );
     }
 }

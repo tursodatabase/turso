@@ -13,6 +13,7 @@ use turso_core::CollationSeq;
 use turso_core::LimboError;
 use turso_core::Result;
 use turso_core::SymbolTable;
+use turso_core::{Catalog, SqliteCatalog, StoredSchemaRow};
 use turso_sqlite::SqliteDialect;
 
 #[test]
@@ -66,6 +67,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             false,
             turso_core::schema::ident::SqliteIdentRules::get(),
             ForeignKeyColumnCountCheck::WhenParsed,
+            turso_core::dialect::ConstraintIndexName::TableAndNumber,
             typing,
         )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
@@ -119,19 +121,13 @@ fn test_column_definition_matches_create_table() -> Result<()> {
 fn test_schema_loading_accepts_generated_columns() {
     let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
-    schema
-        .handle_schema_row(
-            "table",
-            "t1",
-            "t1",
-            2,
-            Some("CREATE TABLE t1(a INTEGER, b AS (a*2))"),
-            &SymbolTable::default(),
-            &mut UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+    add_stored_table_row(
+        &mut schema,
+        "t1",
+        2,
+        "CREATE TABLE t1(a INTEGER, b AS (a*2))",
+    )
+    .unwrap();
 
     let table = schema.get_btree_table(NamespaceId::ROOT, "t1").unwrap();
     assert!(table.has_virtual_columns);
@@ -141,16 +137,11 @@ fn test_schema_loading_accepts_generated_columns() {
 fn test_schema_row_vtab_with_nonzero_root_page_is_corrupt() {
     let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
-    let result = schema.handle_schema_row(
-        "table",
-        "v1",
+    let result = add_stored_table_row(
+        &mut schema,
         "v1",
         2,
-        Some("CREATE VIRTUAL TABLE v1 USING somemodule"),
-        &SymbolTable::default(),
-        &mut UnbuiltViewsAndIndexes::default(),
-        &|_| None,
-        &SqliteDialect,
+        "CREATE VIRTUAL TABLE v1 USING somemodule",
     );
     assert!(result
         .unwrap_err()
@@ -165,16 +156,11 @@ fn test_schema_row_with_zero_root_page_takes_virtual_table_path() {
     // Root page 0 must route to virtual-table handling; with no such
     // module registered, that path fails module resolution instead of
     // creating a B-tree table with an invalid root page.
-    let result = schema.handle_schema_row(
-        "table",
-        "v1",
+    let result = add_stored_table_row(
+        &mut schema,
         "v1",
         0,
-        Some("CREATE VIRTUAL TABLE v1 USING nosuchmodule"),
-        &SymbolTable::default(),
-        &mut UnbuiltViewsAndIndexes::default(),
-        &|_| None,
-        &SqliteDialect,
+        "CREATE VIRTUAL TABLE v1 USING nosuchmodule",
     );
     assert!(result.is_err());
     assert!(schema.get_table(NamespaceId::ROOT, "v1").is_none());
@@ -184,17 +170,7 @@ fn test_schema_row_with_zero_root_page_takes_virtual_table_path() {
 fn test_schema_row_with_zero_root_page_rejects_malformed_sql() {
     let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
 
-    let result = schema.handle_schema_row(
-        "table",
-        "v1",
-        "v1",
-        0,
-        Some("CREATE VIRTUAL TABLE v1 USING"),
-        &SymbolTable::default(),
-        &mut UnbuiltViewsAndIndexes::default(),
-        &|_| None,
-        &SqliteDialect,
-    );
+    let result = add_stored_table_row(&mut schema, "v1", 0, "CREATE VIRTUAL TABLE v1 USING");
     assert!(result.is_err());
     assert!(schema.get_table(NamespaceId::ROOT, "v1").is_none());
 }
@@ -205,19 +181,13 @@ fn test_schema_row_table_with_virtual_table_substring_is_btree() {
 
     // A regular table whose SQL merely contains virtual-table syntax
     // (e.g. in a DEFAULT literal) must classify as a B-tree table.
-    schema
-        .handle_schema_row(
-            "table",
-            "t1",
-            "t1",
-            2,
-            Some("CREATE TABLE t1(x TEXT DEFAULT 'create virtual table')"),
-            &SymbolTable::default(),
-            &mut UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+    add_stored_table_row(
+        &mut schema,
+        "t1",
+        2,
+        "CREATE TABLE t1(x TEXT DEFAULT 'create virtual table')",
+    )
+    .unwrap();
     let table = schema.get_btree_table(NamespaceId::ROOT, "t1").unwrap();
     assert_eq!(table.root_page, 2);
 }
@@ -228,19 +198,7 @@ fn test_named_unique_constraint_propagates_through_schema() {
     let table_sql =
         r#"CREATE TABLE t_u (id INT PRIMARY KEY, code TEXT CONSTRAINT t_u_code_uq UNIQUE)"#;
 
-    schema
-        .handle_schema_row(
-            "table",
-            "t_u",
-            "t_u",
-            1,
-            Some(table_sql),
-            &SymbolTable::default(),
-            &mut UnbuiltViewsAndIndexes::default(),
-            &|_| None,
-            &SqliteDialect,
-        )
-        .unwrap();
+    add_stored_table_row(&mut schema, "t_u", 1, table_sql).unwrap();
 
     let mut automatic_indices = HashMap::default();
     automatic_indices.insert(
@@ -256,6 +214,7 @@ fn test_named_unique_constraint_propagates_through_schema() {
             &SqliteDialect,
             &SymbolTable::default(),
             vec![],
+            &|_| unreachable!("the rows have no CREATE INDEX"),
             automatic_indices,
             false,
         )
@@ -267,10 +226,29 @@ fn test_named_unique_constraint_propagates_through_schema() {
         .find(|idx| !idx.columns.iter().any(|c| c.name == "id"))
         .unwrap();
     assert_eq!(
-        unique_idx.constraint_name,
-        Some("t_u_code_uq".to_string()),
+        unique_idx.constraint_name(),
+        Some("t_u_code_uq"),
         "named UNIQUE constraint name must propagate through schema loading"
     );
+}
+
+/// Adds the table of a `sqlite_schema` row to `schema`, as the load of a database
+/// does.
+fn add_stored_table_row(schema: &mut Schema, name: &str, root_page: i64, sql: &str) -> Result<()> {
+    SqliteCatalog.add_stored_row(
+        schema,
+        &StoredSchemaRow {
+            kind: "table",
+            name,
+            table_name: name,
+            root_page,
+            definition: Some(sql),
+        },
+        &SymbolTable::default(),
+        &mut UnbuiltViewsAndIndexes::default(),
+        &|_| None,
+        &SqliteDialect,
+    )
 }
 
 fn table(sql: &str, root_page: i64) -> Arc<BTreeTable> {
@@ -385,10 +363,13 @@ fn schema_wide_scans_see_every_namespace() {
         .add_index(
             other,
             Arc::new(
-                Index::from_sql(
+                Index::from_statement(
                     &SqliteDialect,
                     &SymbolTable::new(),
-                    "CREATE INDEX i ON t (x)",
+                    SqliteDialect
+                        .stored_sql()
+                        .parse_index_sql("CREATE INDEX i ON t (x)")
+                        .unwrap(),
                     4,
                     t.as_ref(),
                     &schema,
@@ -1323,8 +1304,8 @@ fn test_named_unique_constraint_stores_constraint_name() {
     )
     .unwrap();
     assert_eq!(
-        index.constraint_name,
-        Some("T_U Code UQ".to_string()),
+        index.constraint_name(),
+        Some("T_U Code UQ"),
         "index built from named UNIQUE constraint must carry the constraint name"
     );
 }

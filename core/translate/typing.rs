@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
@@ -82,6 +83,13 @@ impl TyperHandle {
         }
     }
 
+    /// Calls `check` in a typed statement.
+    pub(super) fn when_typed(&self, check: impl FnOnce()) {
+        if self.0.is_some() {
+            check();
+        }
+    }
+
     /// Calls [StatementTypingState::keep_written_calls].
     pub(super) fn keep_written_calls(&self) {
         if let Some(typing) = &self.0 {
@@ -94,6 +102,18 @@ impl TyperHandle {
         match &self.0 {
             Some(typing) => typing.written_calls(),
             None => Vec::new(),
+        }
+    }
+
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
         }
     }
 
@@ -315,6 +335,14 @@ impl TyperHandle {
         Ok(())
     }
 
+    /// The name of a result column whose column reference a rewrite replaced, such as a
+    /// trigger's `NEW.x`: `written`, the name of the reference as written, because a typed
+    /// statement names each result column. None without a typer: SQLite gives the column no
+    /// name, so that a compound ORDER BY does not match it by name.
+    pub(super) fn replaced_column_name(&self, written: &str) -> Option<CompactString> {
+        self.0.as_ref().map(|_| CompactString::from(written))
+    }
+
     /// Asserts that a result column of a typed statement has a name. Otherwise it gets an
     /// SQLite name such as `columnN`.
     pub(super) fn assert_result_column_has_name(
@@ -395,6 +423,18 @@ impl TyperHandle {
             bind_column_default(&mut default, DefaultBind::Stored, column, resolver)
         })?;
         Ok(Some(default))
+    }
+
+    /// Calls [crate::translate::select::assign_query_value].
+    pub(super) fn assign_query_value(
+        &self,
+        plan: &mut Plan,
+        target: &AssignTarget<'_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::select::assign_query_value(plan, target, typing),
+            None => Ok(()),
+        }
     }
 
     /// Calls [crate::translate::select::assign_insert_source].
@@ -608,6 +648,36 @@ impl StatementTypingState {
             .resolve_call(call, &self.bound_names(tables))
     }
 
+    /// Calls [StatementTyper::check_window_frame].
+    pub(super) fn check_window_frame(
+        &self,
+        frame: &ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .check_window_frame(frame, order_by, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::window_frame_offset] and makes sure that the offset got a type.
+    pub(super) fn window_frame_offset(
+        &self,
+        offset: &mut Expr,
+        mode: ast::FrameMode,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer.borrow_mut().window_frame_offset(
+            offset,
+            mode,
+            order_by,
+            &self.bound_names(tables),
+        )?;
+        assert_typed(offset);
+        Ok(())
+    }
+
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.
     pub(super) fn finish_expr(
         &self,
@@ -623,7 +693,7 @@ impl StatementTypingState {
     }
 
     /// Calls [StatementTyper::coerce_to_column], then [Self::finish_expr] as [ExprClauseKind::Stored].
-    fn coerce_to_column(
+    pub(super) fn coerce_to_column(
         &self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,

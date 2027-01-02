@@ -22,7 +22,7 @@
 //! | `text`, `varchar`, `name`, `cstring` | text | [get_text] | [text], [cstring] |
 //! | `bpchar` | text, with the spaces that pad it to its length | [get_text] | [text] |
 //! | `bytea` | blob | [get_bytea] | [bytea] |
-//! | `numeric` | blob: the header, the weight and the digits of base 10000, or the header only for NaN and the infinities | `numeric::get_numeric` | `numeric::make_result` |
+//! | `numeric` | blob: PostgreSQL's `NumericData` without its varlena header | `numeric::get_numeric` | `numeric::make_result` |
 //! | each array type, `int2vector`, `oidvector` | blob: a form byte, the dimensions, the element type, the bounds, the null bitmap and the elements | `arrayfuncs::ArrayType::from_datum` | `arrayfuncs::construct_array`, `arrayfuncs::construct_md_array`, `arrayfuncs::construct_empty_array` |
 //! | `inet`, `cidr` | blob: the family, the bits of the netmask and the address | `network::get_inet` | `network::inet` |
 //! | `macaddr` | blob of 6 bytes | `mac::get_macaddr` | `mac::macaddr` |
@@ -32,6 +32,34 @@
 //!
 //! The documentation of the module of a type that is a blob has each byte
 //! of the form.
+//!
+//! # Differences from PostgreSQL's bytes
+//!
+//! A type has the bytes that PostgreSQL has in a table page, with only the
+//! differences in this table. A layout of our own stays only where it is
+//! clearly better than PostgreSQL's.
+//!
+//! | Values | Here | PostgreSQL | Why |
+//! |--------|------|------------|-----|
+//! | each type of variable length | no varlena header | a header of 1 or 4 bytes before the value | the SQLite record has the length of the value |
+//! | integers and types that are an integer here | 0 to 8 bytes, as the value needs | `typlen` bytes | the SQLite record does this for each integer |
+//! | `float4` | a float of 8 bytes | 4 bytes | the SQLite record has only floats of 8 bytes. PostgreSQL's form is smaller |
+//! | a NaN in a `float4` or `float8` column | one NaN, without a sign | the sign and the bits that the operation gave | the record has one NaN, and all NaNs are equal in PostgreSQL. A NaN in an array or a geometric type has PostgreSQL's bits |
+//! | a large value | its bytes, in overflow pages | compressed, or in the TOAST table, when the row has more than about 2 kB and the storage of the column permits it | the engine has overflow pages for a large record. PostgreSQL's form can be smaller |
+//! | `name` | a text of its own length | 64 bytes, with zero bytes after the text | smaller: `'id'` is 2 bytes here |
+//! | arrays, `int2vector`, `oidvector` | the layout in `arrayfuncs.rs` | `ArrayType` | smaller, and code does not walk over the elements before the one that it needs |
+//! | `jsonb` | no varlena header on a number and no alignment padding | both | 1.6 times smaller for an array of decimals |
+//! | `pg_node_tree`, such as `pg_attrdef.adbin` | a text of tursopg's typed tree, in the form of `node_text.rs`. For the CHECK of a domain, its SQL text and its oid | a text of PostgreSQL's nodes | the two programs have different trees |
+//! | the oid of a user's type, or of a label of an enum | the oid that this database gave it | the oid that the server gave it | the two programs count oids from different numbers |
+//!
+//! A composite value also has a layout of its own (`rowtypes.rs`), but no
+//! table can store one.
+//!
+//! `tests/type_differential/stored_bytes.rs` compares the stored values with
+//! a PostgreSQL server. Its module `layouts` has this table as code, and
+//! another difference fails the test. To add one, add its row here, specify
+//! its bytes in the module of the type, and add it to `as_tursopg_stores` in
+//! `layouts`. The test does not have `pg_node_tree`.
 //!
 //! A family of ports that adds a type adds the row of the type here and the
 //! functions that read and write its form.
@@ -46,6 +74,13 @@ use turso_core::{Value, ValueBlob};
 /// `PG_RETURN_BOOL`.
 pub(crate) fn bool(value: bool) -> Value {
     Value::from_i64(i64::from(value))
+}
+
+/// What an inverse transition function returns when it took the value out of an `internal` state.
+/// C returns the pointer to the state. Here it is only a value that is not NULL, because NULL
+/// means that the function cannot take the value out.
+pub(super) fn state_pointer() -> Value {
+    bool(true)
 }
 
 /// `PG_RETURN_INT16`.
@@ -261,6 +296,16 @@ fn float(value: &Value) -> f64 {
         Value::Numeric(turso_core::Numeric::Float(float)) => f64::from(*float),
         other => panic!("{other:?} is not a float datum"),
     }
+}
+
+/// The `int32` at the byte `at` of a value that is a blob.
+pub(super) fn read_i32(bytes: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+/// The `uint32` at the byte `at` of a value that is a blob.
+pub(super) fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
 #[cfg(test)]

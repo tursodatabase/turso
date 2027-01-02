@@ -1,8 +1,8 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{Dependent, Refusal};
-use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema};
+use super::Refusal;
+use crate::namespace::NamespaceRef;
+use crate::schema::{BTreeTable, ForeignKey, Index, Schema, UniqueSet};
 use crate::translate::expr::SelfReference;
 use crate::{Connection, Result};
 
@@ -47,18 +47,23 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Refuses a foreign key of a new table whose target cannot be its
-    /// parent key. `problem` finds what is wrong with the table or columns
-    /// that the foreign key references, or None when nothing is. It looks
-    /// the target up in the schema, so a dialect that accepts every target
-    /// does not call it.
+    /// Checks the new foreign key `key` of `table`: the table and the columns that it references,
+    /// the privilege on them, and the types.
+    /// - `references_new_table`: whether CREATE TABLE makes `table` and `key` references it.
+    ///   `schema` does not have the table yet.
+    /// - `check_privilege`: fails when the role may not reference these columns of the parent
+    ///   table, which `schema` has.
     ///
-    /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
+    /// PostgreSQL checks all of them. SQLite accepts the key and reports
     /// "foreign key mismatch" when a statement that writes the table runs
     /// with foreign keys on.
-    fn check_foreign_key_target<'a>(
+    fn check_new_foreign_key(
         &self,
-        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        schema: &Schema,
+        key: &ForeignKey,
+        table: &BTreeTable,
+        references_new_table: bool,
+        check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()>;
 
     /// Checks a statement that names `table`.
@@ -83,24 +88,14 @@ pub trait DialectChecks {
     /// views and indexes in core.
     fn check_taken_relation_name(&self, name: &str) -> Result<()>;
 
-    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE names `column`, and the
-    /// new table has no column with that name. A dialect that accepts here leaves the error
-    /// to core, which fails with [crate::LimboError::UndefinedColumn] after it made
-    /// [Self::check_repeated_key_column] for all the keys.
+    /// Checks the columns that `key`, a PRIMARY KEY or UNIQUE constraint, names. Core calls it
+    /// for each constraint in the order of the statement. Core refuses a missing column after the
+    /// dialect accepts all the constraints.
+    /// - `new_table`: the table that CREATE TABLE makes. None when ALTER TABLE adds `key`.
     ///
-    /// PostgreSQL fails with [crate::LimboError::UndefinedColumn], except for a system
-    /// column such as `ctid`, which each table has. Example:
-    /// `CREATE TABLE t (a int, UNIQUE (ctid, ctid))` fails for the repeated column.
-    /// SQLite accepts here.
-    fn check_missing_key_column(&self, column: &str) -> Result<()>;
-
-    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE or ALTER TABLE names
-    /// `column` a second time. `is_primary_key` says which of the two the constraint is.
-    ///
-    /// PostgreSQL fails with [crate::LimboError::DuplicateColumn]. Example:
-    /// `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes an index with the
-    /// column twice.
-    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()>;
+    /// PostgreSQL refuses `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes
+    /// an index with the column twice.
+    fn check_key_columns(&self, new_table: Option<&BTreeTable>, key: &UniqueSet) -> Result<()>;
 
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
@@ -135,66 +130,28 @@ pub trait DialectChecks {
         binds_with_from: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
 
-    /// Refuses the DROP of `dropped`, of `namespace`, while an object that
-    /// the statement does not remove uses it. `sequence_uses` looks in the text of the stored
-    /// expressions for an object that calls a sequence function on a
-    /// sequence that the DROP removes, and fails with the error of the DROP
-    /// when it finds one.
+    /// Refuses a DROP or a TRUNCATE that makes `removal` in `namespace`, while an object needs what
+    /// it removes. An object that the statement removes too does not count
+    /// ([Connection::removal_scope]).
     ///
-    /// SQLite runs `sequence_uses`. PostgreSQL reads its pg_depend rows,
-    /// which also hold the other uses, such as a default `'u'::regclass`.
-    fn check_drop_of_used_relation(
+    /// SQLite refuses only the DROP of a sequence that an expression of the schema calls.
+    /// PostgreSQL refuses each DROP of an object that another object depends on, and the TRUNCATE
+    /// of a table that a foreign key of another table references.
+    fn check_removal(
         &self,
         connection: &Connection,
         namespace: NamespaceRef,
-        dropped: DroppedRelation<'_>,
-        sequence_uses: &dyn Fn() -> Result<()>,
+        removal: Removal<'_>,
     ) -> Result<()>;
 
-    /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
-    /// the objects that depend on the table (see
-    /// [super::Dialect::relation_dependents]) and that the statement does
-    /// not truncate too.
-    ///
-    /// PostgreSQL refuses with 0A000 when one of them is a foreign key, and
-    /// views do not count. SQLite has no `TRUNCATE`.
-    fn check_truncate(
+    /// Checks that `ALTER COLUMN ... SET/DROP DEFAULT` or `SET/DROP NOT NULL` may make
+    /// `change` to the column `column` of `table`, which can be missing. PostgreSQL refuses,
+    /// for example, `DROP NOT NULL` of a primary key column. SQLite has no such statement.
+    fn check_column_change(
         &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        table: &str,
-        dependents: &[Dependent],
-    ) -> Result<()>;
-
-    /// Refuses `DROP INDEX` of `index` in `namespace` when a foreign key
-    /// needs the index.
-    ///
-    /// PostgreSQL refuses with 2BP01 to drop the index that a foreign key
-    /// depends on (`pg_constraint.conindid`). The PostgreSQL frontend also
-    /// refuses with 0A000 to drop the last index with which Turso can check a
-    /// foreign key. SQLite drops the index, and each later statement that
-    /// checks the foreign key fails with "foreign key mismatch".
-    fn check_index_removal(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
-        index: &Index,
-    ) -> Result<()>;
-
-    /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
-    /// `column_index` of `table` in `namespace` when the parent key of a
-    /// foreign key includes the column.
-    ///
-    /// PostgreSQL refuses it with 2BP01. SQLite does not look at the foreign
-    /// keys that reference the table.
-    fn check_column_removal(
-        &self,
-        connection: &Connection,
-        schema: &Schema,
-        namespace: NamespaceId,
         table: &BTreeTable,
-        column_index: usize,
+        column: &str,
+        change: &crate::ast::ColumnChange,
     ) -> Result<()>;
 
     /// Called when `ALTER TABLE table DROP COLUMN column` drops a column that a
@@ -213,6 +170,11 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
+    /// Checks an INSERT without a column list that has fewer values than the table has
+    /// columns, such as `INSERT INTO t VALUES (1)` into a table of 3 columns. PostgreSQL
+    /// gives the other columns their defaults. SQLite refuses with `refusal`.
+    fn check_insert_fewer_values(&self, refusal: super::Refusal<'_>) -> Result<()>;
+
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
@@ -226,6 +188,21 @@ pub trait DialectChecks {
     /// cannot do that, so PostgreSQL fails with 0A000. In SQLite it reads the changed rows.
     fn check_set_row_subquery(&self, reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()>;
 
+    /// Checks a second row of a subquery used as an expression, such as
+    /// `x = (SELECT a FROM t)`. PostgreSQL fails with 21000. SQLite uses the first row.
+    ///
+    /// Core calls it when it compiles the query. The query fails with the error when it reads
+    /// the value of a subquery that returned a second row.
+    fn check_second_row_of_scalar_subquery(&self) -> Result<()>;
+
+    /// Checks a `DO UPDATE` of a row that the same `INSERT ... ON CONFLICT` already inserted or
+    /// updated. Example: `INSERT INTO t VALUES (1, 5), (1, 6) ON CONFLICT (a) DO UPDATE SET
+    /// b = excluded.b` fails with 21000 in PostgreSQL. SQLite updates the row again.
+    ///
+    /// Core calls it when it compiles the INSERT. The INSERT fails with the error when it gets to
+    /// such a row.
+    fn check_do_update_of_written_row(&self) -> Result<()>;
+
     /// Checks a name that is no column and names a table of the query: `t` or `t.*` in
     /// `SELECT to_json(t) FROM t`. `missing_column` is the refusal of the name as a column.
     ///
@@ -235,17 +212,27 @@ pub trait DialectChecks {
     fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()>;
 }
 
-/// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).
-#[derive(Debug, Clone, Copy)]
-pub enum DroppedRelation<'a> {
-    Sequence(&'a str),
+/// What a DROP or a TRUNCATE removes ([DialectChecks::check_removal]).
+#[derive(Clone, Copy)]
+pub enum Removal<'a> {
+    Sequence {
+        name: &'a str,
+        /// Looks in the stored expressions for a call of a sequence function on the sequence, and
+        /// fails with the error of the DROP when it finds one. It reads the whole schema.
+        check_calls: &'a dyn Fn() -> Result<()>,
+    },
     /// A table, with the sequences that its columns own.
     Table(&'a str),
+    /// A view or a materialized view.
+    View(&'a str),
+    Index(&'a Index),
     /// A column, with the sequences that it owns.
     Column {
         table: &'a str,
         column: &'a str,
     },
+    /// All the rows of a table, for `TRUNCATE`.
+    AllRows(&'a str),
 }
 
 /// Which query owns the column that a LIMIT or OFFSET names.

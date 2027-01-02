@@ -176,6 +176,8 @@ const FTS_MAX_CACHED_SEARCHERS: usize = 4;
 const FTS_MAX_RETAINED_CACHE_BYTES: usize = 192 * 1024 * 1024;
 
 #[cfg(any(feature = "test_helper", feature = "simulator"))]
+// Only tests set it.
+// ast-grep-ignore: no-thread-local
 crate::thread::thread_local! {
     static FTS_RETAINED_CACHE_BYTES_OVERRIDE: core::cell::Cell<Option<usize>> =
         const { core::cell::Cell::new(None) };
@@ -216,6 +218,8 @@ const IDENTITY_LO_FIELD: &str = "doc_identity_lo";
 
 // Thread-local tokenizer cache to avoid creating a new tokenizer for each call.
 // TextAnalyzer is not Send/Sync, so we use thread_local storage.
+// Each database configures the tokenizer the same way.
+// ast-grep-ignore: no-thread-local
 crate::thread::thread_local! {
     static FTS_TOKENIZER: RefCell<TextAnalyzer> = RefCell::new(
         TextAnalyzer::builder(SimpleTokenizer::default())

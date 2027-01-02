@@ -12,7 +12,7 @@ use crate::functions::error::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE,
 };
 use crate::functions::lsyscache::TypeLookup;
-use crate::functions::session::{CatalogLookup, FuncCandidate, RangeVar, SessionState};
+use crate::functions::session::{Attribute, CatalogLookup, FuncCandidate, RangeVar, SessionState};
 use crate::functions::FixedSession;
 use crate::typing::{Catalog, Oid, SearchPath, TypeRow, TyperState};
 use turso_core::{ast, Result};
@@ -272,13 +272,29 @@ impl CatalogLookup for CatalogSession {
             .map_or(INVALID_OID, |(_, namespace)| namespace))
     }
 
+    // The columns of a table are in the schema of the engine, which this catalog does not have.
+    fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
+        match self
+            .catalog
+            .classes()
+            .get_by_oid(i64::from(relid))
+            .and_then(|class| class.composite_fields())
+        {
+            Some(fields) => Ok(fields
+                .iter()
+                .map(crate::attributes::Attribute::lookup_attribute)
+                .collect()),
+            None => self.settings.relation_attributes(relid),
+        }
+    }
+
     fn get_rel_relkind(&self, relid: Oid) -> Result<Option<char>> {
         let kind = match self.catalog.classes().get_by_oid(i64::from(relid)) {
             Some(class) => Some(class.relkind),
             None => crate::catalog::BUILTIN_CATALOGS
                 .iter()
                 .find(|&&(oid, _, _, _)| oid == i64::from(relid))
-                .map(|&(_, _, kind, _)| kind),
+                .map(|&(_, _, kind, _)| kind.into()),
         };
         Ok(kind.map(crate::classes::relkind_letter))
     }
@@ -302,9 +318,12 @@ impl CatalogLookup for CatalogSession {
         Ok(false)
     }
 
-    /// Always false: CREATE TRIGGER is refused, and foreign keys use no triggers.
-    fn trigger_exists(&self, _trigid: Oid) -> Result<bool> {
-        Ok(false)
+    /// The trigger of CREATE TRIGGER with the oid `trigid`. Foreign keys use no triggers.
+    fn trigger(&self, trigid: Oid) -> Result<Option<crate::functions::session::TriggerRow>> {
+        Ok(crate::triggers::trigger_row(
+            self.catalog.classes(),
+            i64::from(trigid),
+        ))
     }
 
     fn relation_is_visible(&self, relid: Oid) -> Result<bool> {
@@ -317,8 +336,8 @@ impl CatalogLookup for CatalogSession {
         Ok(self.relname_get_relid(&relname) == relid)
     }
 
-    fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>> {
-        Ok(crate::user_types::domain_check_constraints(
+    fn domain_has_check(&self, domain: Oid) -> Result<bool> {
+        Ok(crate::user_types::domain_has_check(
             self.catalog.user_types(),
             domain,
         ))
@@ -352,16 +371,13 @@ impl CatalogLookup for CatalogSession {
         if !self.path().schemas().contains(&procform.pronamespace) {
             return Ok(false);
         }
-        let candidates = self.typer().funcname_get_candidates(
-            None,
-            &procform.proname,
-            Some(procform.proargtypes.len()),
-            false,
-        )?;
-        Ok(candidates
-            .iter()
-            .find(|(_, args)| args[..] == procform.proargtypes[..])
-            .is_some_and(|(oid, _)| *oid == funcid))
+        self.typer()
+            .function_is_visible(funcid, &procform.proname, &procform.proargtypes)
+    }
+
+    fn generate_function_name(&self, funcid: Oid) -> Result<String> {
+        let (name, _) = self.typer().generate_function_name(funcid, &[], false)?;
+        Ok(name)
     }
 
     fn get_func_name(&self, funcid: Oid) -> Result<Option<String>> {

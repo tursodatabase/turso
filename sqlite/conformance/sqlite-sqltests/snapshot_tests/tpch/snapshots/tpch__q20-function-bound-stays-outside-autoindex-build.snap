@@ -32,14 +32,14 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode            p1  p2  p3  p4                                     p5  comment
-   0  Init               0  74   0                                          0  Start at 74
+   0  Init               0  71   0                                          0  Start at 71
    1  Null               0   9   0                                          0  r[9]=NULL
    2  Integer            0   4   0                                          0  r[4]=0; clear group by abort flag
    3  Null               0   5   0                                          0  r[5]=NULL; initialize group by comparison registers to NULL
-   4  Gosub             15  70   0                                          0  ; go to clear accumulator subroutine
+   4  Gosub             15  67   0                                          0  ; go to clear accumulator subroutine
    5  OpenRead           0   6   0  k(6,B,B,B,B,B)                          0  table=partsupp, root=6, iDb=0
    6  OpenRead           1  10   0  k(17,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B,B)   0  table=lineitem, root=10, iDb=0
-   7  Rewind             0  57   0                                          0  Rewind table partsupp
+   7  Rewind             0  54   0                                          0  Rewind table partsupp
    8    Integer          0  16   0                                          0  r[16]=0
    9    Once            21   0   0                                          0  goto 21
   10    OpenAutoindex    2   0   0                                          0  cursor=2
@@ -57,12 +57,12 @@ addr  opcode            p1  p2  p3  p4                                     p5  c
   22    String8          0  29   0  "1994-01-01"                            0  r[29]='"1994-01-01"'
   23    String8          0  30   0  $                                       0  r[30]='$'
   24    Function         0  29  28  json_extract                            0  r[28]=func(r[29..30])
-  25    IsNull          28  52   0                                          0  if (r[28]==NULL) goto 52
+  25    IsNull          28  49   0                                          0  if (r[28]==NULL) goto 49
   26    Affinity        26   3   0                                          0  r[26..29] = C, C, C
-  27    SeekGE           2  52  26                                          0  key=[26..28]
+  27    SeekGE           2  49  26                                          0  key=[26..28]
   28    String8          0  28   0  1995-01-01                              0  r[28]='1995-01-01'
   29    Affinity        26   3   0                                          0  r[26..29] = C, C, C
-  30      IdxGE          2  52  26                                          0  key=[26..28]
+  30      IdxGE          2  49  26                                          0  key=[26..28]
   31      DeferredSeek   2   1   0                                          0
   32      Integer        1  16   0                                          0  r[16]=1
   33      RowId          0  11   0                                          0  r[11]=partsupp.rowid
@@ -70,42 +70,39 @@ addr  opcode            p1  p2  p3  p4                                     p5  c
   35      Column         2   3  14                                          0  r[14]=ephemeral(ephemeral_lineitem_t3).L_QUANTITY
   36      Compare        5  11   1  k(1, Binary)                            0  r[5..5]==r[11..11]
   37      Jump          38  42  38                                          0  ; start new group if comparison is not equal
-  38      Gosub          2  61   0                                          0  ; check if ended group had data, and output if so
+  38      Gosub          2  58   0                                          0  ; check if ended group had data, and output if so
   39      Move          11   5   1                                          0  r[5..5]=r[11..11]
-  40      IfPos          4  73   0                                          0  r[4]>0 -> r[4]-=0, goto 73; check abort flag
-  41      Gosub         15  70   0                                          0  ; goto clear accumulator subroutine
-  42      IdxRowId       2  32   0                                          0  r[32]=cursor 2 for index ephemeral(ephemeral_lineitem_t3).rowid
-  43      Integer        1  31   0                                          0  r[31]=1
-  44      NotNull       32  46   0                                          0  r[32]!=NULL -> goto 46
-  45      Integer        0  31   0                                          0  r[31]=0
-  46      IfNot         31  48   1                                          0  if !r[31] goto 48
-  47      AggStep        0  14   9  sum                                     0  accum=r[9] step(r[14])
-  48      If             3  50   0                                          0  if r[3] goto 50; don't emit group columns if continuing existing group
-  49      ColumnRange    0   1   6  2                                       0  r[6..7]=partsupp.PS_SUPPKEY..PS_AVAILQTY
-  50      Integer        1   3   0                                          0  r[3]=1; indicate data in accumulator
-  51    Next             2  30   0                                          0
-  52    IfPos           16  56   0                                          0  r[16]>0 -> r[16]-=0, goto 56
-  53    NullRow          1   0   0                                          0  Set cursor 1 to a (pseudo) NULL row
-  54    NullRow          2   0   0                                          0  Set cursor 2 to a (pseudo) NULL row
-  55    Goto             0  32   0                                          0
-  56  Next               0   8   0                                          1
-  57  Gosub              2  61   0                                          0  ; emit row for final group
-  58  Goto               0  73   0                                          0  ; group by finished
-  59  Integer            1   4   0                                          0  r[4]=1
-  60  Return             2   0   0                                          0
-  61  IfPos              3  63   0                                          0  r[3]>0 -> r[3]-=0, goto 63; output group by row subroutine start
-  62  Return             2   0   0                                          0
-  63  AggFinal           0   9   0  sum                                     0  accum=r[9]
-  64  Real               0  35   0  0.5                                     0  r[35]=0.5
-  65  Multiply          35   9  34                                          0  r[34]=r[35]*r[9]
-  66  Le                 7  34  62  Binary                                  0  if r[7]<=r[34] goto 62
-  67  Copy               6   1   0                                          0  r[1]=r[6]
-  68  ResultRow          1   1   0                                          0  output=r[1]
-  69  Return             2   0   0                                          0
-  70  Null               0   6   9                                          0  r[6..9]=NULL; clear accumulator subroutine start
-  71  Integer            0   3   0                                          0  r[3]=0
-  72  Return            15   0   0                                          0
-  73  Halt               0   0   0                                          0
-  74  Transaction        0   1   8                                          0  iDb=0 tx_mode=Read
-  75  String8            0  19   0  1995-01-01                              0  r[19]='1995-01-01'
-  76  Goto               0   1   0                                          0
+  40      IfPos          4  70   0                                          0  r[4]>0 -> r[4]-=0, goto 70; check abort flag
+  41      Gosub         15  67   0                                          0  ; goto clear accumulator subroutine
+  42      IdxRowId       2  31   0                                          0  r[31]=cursor 2 for index ephemeral(ephemeral_lineitem_t3).rowid
+  43      IsNull        31  45   0                                          0  if (r[31]==NULL) goto 45
+  44      AggStep        0  14   9  sum                                     0  accum=r[9] step(r[14])
+  45      If             3  47   0                                          0  if r[3] goto 47; don't emit group columns if continuing existing group
+  46      ColumnRange    0   1   6  2                                       0  r[6..7]=partsupp.PS_SUPPKEY..PS_AVAILQTY
+  47      Integer        1   3   0                                          0  r[3]=1; indicate data in accumulator
+  48    Next             2  30   0                                          0
+  49    IfPos           16  53   0                                          0  r[16]>0 -> r[16]-=0, goto 53
+  50    NullRow          1   0   0                                          0  Set cursor 1 to a (pseudo) NULL row
+  51    NullRow          2   0   0                                          0  Set cursor 2 to a (pseudo) NULL row
+  52    Goto             0  32   0                                          0
+  53  Next               0   8   0                                          1
+  54  Gosub              2  58   0                                          0  ; emit row for final group
+  55  Goto               0  70   0                                          0  ; group by finished
+  56  Integer            1   4   0                                          0  r[4]=1
+  57  Return             2   0   0                                          0
+  58  IfPos              3  60   0                                          0  r[3]>0 -> r[3]-=0, goto 60; output group by row subroutine start
+  59  Return             2   0   0                                          0
+  60  AggFinal           0   9   0  sum                                     0  accum=r[9]
+  61  Real               0  34   0  0.5                                     0  r[34]=0.5
+  62  Multiply          34   9  33                                          0  r[33]=r[34]*r[9]
+  63  Le                 7  33  59  Binary                                  0  if r[7]<=r[33] goto 59
+  64  Copy               6   1   0                                          0  r[1]=r[6]
+  65  ResultRow          1   1   0                                          0  output=r[1]
+  66  Return             2   0   0                                          0
+  67  Null               0   6   9                                          0  r[6..9]=NULL; clear accumulator subroutine start
+  68  Integer            0   3   0                                          0  r[3]=0
+  69  Return            15   0   0                                          0
+  70  Halt               0   0   0                                          0
+  71  Transaction        0   1   8                                          0  iDb=0 tx_mode=Read
+  72  String8            0  19   0  1995-01-01                              0  r[19]='1995-01-01'
+  73  Goto               0   1   0                                          0

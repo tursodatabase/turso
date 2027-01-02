@@ -40,8 +40,8 @@ fn summary_inner(statement: &str, parser_options: ParserOptions, truncate_limit:
     let input = CString::new(statement)?;
     let result = unsafe { pg_query_summary(input.as_ptr(), parser_options.bits(), truncate_limit) };
     let parse_result = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }.to_string_lossy().to_string();
-        Err(Error::Parse(message))
+        let (message, sqlstate, hint) = unsafe { error_parts(result.error) };
+        Err(Error::Parse { message, sqlstate, hint })
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.summary.data as *const u8, result.summary.len as usize) };
         let stderr = unsafe { CStr::from_ptr(result.stderr_buffer) }.to_string_lossy().to_string();

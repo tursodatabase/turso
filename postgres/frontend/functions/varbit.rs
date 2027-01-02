@@ -3,11 +3,11 @@
 //!
 //! # The stored form
 //!
-//! A `bit` or a `varbit` is a blob. Its first 4 bytes are the count of bits,
-//! the most significant byte first. Then come the bits, the first bit in
-//! the high bit of the first byte. The blob has exactly the bytes that the
-//! count of bits needs, and the unused low bits of the last byte are zero.
-//! These are also the bytes of the external binary format.
+//! A `bit` or a `varbit` is a blob with the bytes of the C struct `VarBit`
+//! after its varlena header. The first 4 bytes are the number of bits, in
+//! little-endian order. Then come the bits, the first bit in the
+//! high bit of the first byte. The blob has exactly the bytes that the number
+//! of bits needs, and the unused low bits of the last byte are zero.
 //! [get_varbit] reads the form and [varbit_datum] writes it.
 //!
 //! Not here:
@@ -123,7 +123,7 @@ fn get_varbit(value: &Value) -> VarBit<'_> {
     let Some((header, bits)) = blob.split_first_chunk::<VARBITHDRSZ>() else {
         panic!("{blob:?} is not a bit string datum");
     };
-    let bit_len = i32::from_be_bytes(*header);
+    let bit_len = i32::from_le_bytes(*header);
     assert!(
         (0..=VARBITMAXLEN).contains(&bit_len) && bits.len() == varbit_bytes(bit_len),
         "{blob:?} is not a bit string datum"
@@ -1092,7 +1092,7 @@ struct NewVarBit {
 impl NewVarBit {
     fn new(bit_len: i32) -> Self {
         let mut blob = vec![0; VARBITHDRSZ + varbit_bytes(bit_len)];
-        blob[..VARBITHDRSZ].copy_from_slice(&bit_len.to_be_bytes());
+        blob[..VARBITHDRSZ].copy_from_slice(&bit_len.to_le_bytes());
         Self { blob }
     }
 
@@ -1107,7 +1107,7 @@ impl NewVarBit {
             .split_first_chunk::<VARBITHDRSZ>()
             .expect("the blob starts with the count of bits");
         VarBit {
-            bit_len: i32::from_be_bytes(*header),
+            bit_len: i32::from_le_bytes(*header),
             bits,
         }
     }

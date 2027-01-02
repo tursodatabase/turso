@@ -1,8 +1,9 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
-    UnchangedChildKeyCheck, UpdateClause,
+    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    FrameOffsetEvaluation, LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
+    WindowArgumentEvaluation,
 };
 use crate::namespace::NamespaceId;
 
@@ -70,6 +71,20 @@ pub struct NameFacts {
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
+
+    /// Is a mistake in the WINDOW clause an error when no call uses the window? These fail in
+    /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
+    /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
+    pub checks_window_clause: bool,
+
+    /// Whether the body of a trigger looks up a table as a statement of the session does: a name
+    /// without a qualifier by the search path, and each name with the USAGE checks of the role
+    /// that fires the trigger. If not, the body finds a table without a qualifier in the database
+    /// of the trigger, and checks no USAGE, as the body of a stored view. Example: a trigger on
+    /// `s.t` whose function reads `u` reads `public.u` in PostgreSQL with the default search
+    /// path, and reads `p.u` only when the role has USAGE on `p`. In SQLite, a trigger of an
+    /// attached database reads the `u` of that database.
+    pub trigger_body_looks_up_tables_as_statement: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -91,9 +106,13 @@ pub struct QueryFacts {
     /// Example: `SELECT a FROM t LIMIT -1` returns all rows in SQLite. PostgreSQL fails.
     pub limit_offset_evaluation: LimitOffsetEvaluation,
 
-    /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
-    /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
-    pub rejects_scalar_subquery_with_several_rows: bool,
+    /// How to compute a frame offset, such as the 2 in `ROWS 2 PRECEDING`. PostgreSQL allows
+    /// `RANGE '1 day' PRECEDING` on a date. SQLite allows only numbers.
+    pub frame_offset_evaluation: FrameOffsetEvaluation,
+
+    /// When the arguments of a window function are computed. Example: with 0, 1 and 2 in `a`,
+    /// `last_value(1 / a) OVER ()` divides by zero only if it is computed for each row.
+    pub window_argument_evaluation: WindowArgumentEvaluation,
 }
 
 /// What values exist, and when they are computed.
@@ -108,6 +127,14 @@ pub struct ValueFacts {
     /// it. Example: `SELECT abs(-9223372036854775808) FROM t` returns no rows in SQLite when `t`
     /// is empty. PostgreSQL computes constants when it plans the statement, and fails.
     pub evaluates_failing_constants_when_reached: bool,
+
+    /// Whether AND and OR compute their operands from left to right and stop only at an operand
+    /// that decides the result: FALSE for AND, and TRUE for OR. Example: for
+    /// `CASE WHEN x AND 1 / a > 0 THEN 1 END` with `x` NULL and `a` 0, PostgreSQL divides by zero
+    /// and fails. SQLite stops at the NULL, because the condition cannot be true. In a result
+    /// column, SQLite computes both operands. The first term of a WHERE clause that is not true
+    /// ends the clause in both.
+    pub and_or_stop_only_at_deciding_operand: bool,
 }
 
 /// When foreign keys are checked, and in which order they apply.
@@ -142,9 +169,8 @@ pub struct ForeignKeyFacts {
     /// as DELETE does. Example: with a key that has ON DELETE CASCADE, `DROP TABLE parent`
     /// deletes the child rows in SQLite. PostgreSQL refuses the statement.
     ///
-    /// A dialect can say false only if [crate::dialect::Dialect::relation_dependents] lists the
-    /// foreign keys of other tables that reference the table, and
-    /// [crate::dialect::DialectChecks::check_truncate] refuses them. Then no immediate violation
+    /// A dialect can say false only if [crate::dialect::DialectChecks::check_removal] refuses to
+    /// drop or truncate a table that foreign keys of other tables reference. Then no immediate violation
     /// can remain. The removal does not count rows for deferred keys: a violation that the
     /// transaction counted for a removed row stays counted, and COMMIT fails.
     pub table_removal_runs_actions: bool,
@@ -167,12 +193,6 @@ pub struct WriteFacts {
     /// functions are not allowed in UPDATE.
     pub update_from_set_computes_aggregates: bool,
 
-    /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the same statement already inserted
-    /// or updated the conflicting row. Example: `INSERT INTO t VALUES (1, 5), (1, 6)
-    /// ON CONFLICT (a) DO UPDATE SET b = excluded.b` fails in PostgreSQL. SQLite updates the row
-    /// again.
-    pub upsert_rejects_row_written_by_same_statement: bool,
-
     /// Whether an ON CONFLICT target names a unique index when the targets and
     /// the index keys are the same set. PostgreSQL compares the sets, as
     /// `infer_arbiter_indexes` does, so a key that repeats a column counts
@@ -186,6 +206,12 @@ pub struct WriteFacts {
     /// Example: `INSERT INTO t (id) VALUES (NULL)` writes a new id in SQLite. PostgreSQL refuses
     /// the NULL, and gives a key that is not given the column DEFAULT.
     pub generates_integer_primary_keys: bool,
+
+    /// Whether a generated column has a place among the values of an INSERT, where it takes only
+    /// DEFAULT. Example: when the second column is generated, PostgreSQL takes
+    /// `INSERT INTO t VALUES (1, DEFAULT, 3)` and SQLite takes `INSERT INTO t VALUES (1, 3)`.
+    /// In SQLite, a column list that names the column is an error, also with DEFAULT.
+    pub insert_counts_generated_columns: bool,
 
     /// Whether a statement converts the new values of a row to the types of their columns before
     /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
@@ -202,6 +228,17 @@ pub struct WriteFacts {
     /// names. Example: after `CREATE TRIGGER a` and `CREATE TRIGGER b` on one table, PostgreSQL
     /// runs `a` first. SQLite runs the newest trigger first, so `b`.
     pub fires_triggers_in_name_order: bool,
+
+    /// Whether a statement computes the generated columns of the new row before its BEFORE
+    /// triggers, so that the triggers read their values in NEW. SQLite does, and computes them
+    /// again after the triggers. PostgreSQL computes them only after the BEFORE triggers, and
+    /// before the NOT NULL and CHECK constraints. Its triggers read NULL for them in NEW, and
+    /// the expressions read the values that the triggers set, and do not run for a row that a
+    /// trigger skips. Example: with `g int GENERATED ALWAYS AS (10 / b) STORED`, a BEFORE
+    /// INSERT trigger that returns NULL skips `INSERT INTO t VALUES (1, 0)` in PostgreSQL. In
+    /// SQLite, `g AS (abs(b))` fails with integer overflow for `b = -9223372036854775808`, also
+    /// when a trigger skips the row.
+    pub computes_generated_columns_before_triggers: bool,
 }
 
 /// What a database contains, and how its schema is loaded.
@@ -240,6 +277,12 @@ pub struct SchemaFacts {
     // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
     // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
     pub binds_names_at_create: bool,
+
+    /// The name of the index of a PRIMARY KEY or UNIQUE constraint. The name is the link from
+    /// the constraint to the schema row that has the root page of its index. Example: for
+    /// `CREATE TABLE t (a text UNIQUE)`, the index is `sqlite_autoindex_t_1` in SQLite and
+    /// `t_a_key` in PostgreSQL.
+    pub constraint_index_name: ConstraintIndexName,
 }
 
 /// The answers of SQLite.
@@ -253,16 +296,20 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
+        checks_window_clause: false,
+        trigger_body_looks_up_tables_as_statement: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
-        rejects_scalar_subquery_with_several_rows: false,
+        frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
+        window_argument_evaluation: WindowArgumentEvaluation::EachRow,
     },
     values: ValueFacts {
         nan_is_a_value: false,
         evaluates_failing_constants_when_reached: true,
+        and_or_stop_only_at_deciding_operand: false,
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: false,
@@ -279,12 +326,13 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Where,
         ],
         update_from_set_computes_aggregates: true,
-        upsert_rejects_row_written_by_same_statement: false,
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
+        insert_counts_generated_columns: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
+        computes_generated_columns_before_triggers: true,
     },
     schema: SchemaFacts {
         supports_namespaces: false,
@@ -292,5 +340,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[],
         registers_engine_table_modules: true,
         binds_names_at_create: false,
+        constraint_index_name: ConstraintIndexName::TableAndNumber,
     },
 };

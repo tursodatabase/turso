@@ -5,8 +5,8 @@
 
 use turso_ast::typed::{CallKind, CallResolution, CallTarget};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, Distinctness, Expr, FunctionId, SortOrder, TypeId,
-    Typed, ValueType,
+    self as ast, CoercionForm, CollationId, ColumnTypes, Distinctness, Expr, FunctionId,
+    NullsOrder, SortOrder, SortedColumn, TypeId, Typed, ValueType,
 };
 use turso_pg_parser::errcodes;
 
@@ -24,7 +24,9 @@ use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::{CoercionContext, CoercionPath};
 use crate::typing::namespace::{funcname_get_candidates, Candidate, QualifiedName};
-use crate::typing::nodes::{dialect_type, is_const, is_param, select_common_typmod, typed};
+use crate::typing::nodes::{
+    dialect_type, for_each_child, is_const, is_param, select_common_typmod, typed,
+};
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
 use turso_core::{LimboError, Result};
@@ -379,7 +381,7 @@ impl TyperState {
                     size: None,
                     array_dimensions: 0,
                 };
-                let Some((typtup, _)) = self.lookup_type_name(&type_name)? else {
+                let Some((typtup, _)) = self.lookup_type_name(&type_name, false)? else {
                     return Ok(INVALID_OID);
                 };
                 typtup
@@ -396,12 +398,9 @@ impl TyperState {
     pub(crate) fn resolve_aggregate_transtype(
         &self,
         aggfuncid: Oid,
+        mut aggtranstype: Oid,
         input_types: &[Oid],
     ) -> Result<Oid> {
-        let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
-            Report::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
-        })?;
-        let mut aggtranstype = aggform.aggtranstype;
         if is_polymorphic_type(aggtranstype) {
             let mut declared_arg_types = self.proc_row(aggfuncid)?.proargtypes.to_vec();
             let agg_nargs = declared_arg_types.len();
@@ -640,10 +639,49 @@ impl ParseState<'_> {
                 for arg in &mut fargs {
                     self.add_distinct_aggregate_argument(arg)?;
                 }
+                // The input is sorted by the argument, NULLs last: `array_agg(DISTINCT x)`
+                // returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
+                if let ([arg], true) = (fargs.as_slice(), order_by.is_empty()) {
+                    order_by.push(SortedColumn {
+                        expr: Box::new(arg.clone()),
+                        order: None,
+                        nulls: Some(NullsOrder::Last),
+                    });
+                }
             }
         }
-        // FIXME(pg-typed-call): window and set-returning calls need a WindowFunc and a
-        // FuncExpr with funcretset. The typed tree has neither, so the tree has no type for them.
+        // PostgreSQL checks DISTINCT and ORDER BY first, so `count(DISTINCT sum(a) ORDER BY a)`
+        // fails with 42P10.
+        match kind {
+            CallKind::Aggregate => check_agg_arguments(
+                self.cx,
+                &fargs,
+                order_by
+                    .iter()
+                    .chain(&within_group)
+                    .map(|sorted| &*sorted.expr),
+                filter_over.filter_clause.as_deref(),
+                agg_within_group,
+            )?,
+            CallKind::Window { .. } => {
+                let mut found = CallLevels::default();
+                for arg in &fargs {
+                    found.add(self.cx, arg);
+                }
+                if found.window {
+                    return Err(Report::new(
+                        errcodes::ERRCODE_WINDOWING_ERROR,
+                        "window function calls cannot be nested",
+                    )
+                    .into());
+                }
+            }
+            CallKind::Scalar | CallKind::SetReturning => {}
+        }
+        // Core makes the Aggregate or WindowFunc node, after it has checked that the call is
+        // allowed here.
+        // FIXME(pg-typed-call): `SELECT generate_series(1, 3)` returns many rows. PostgreSQL has
+        // a node for that (a FuncExpr with funcretset). We do not, so the call gets no type.
         let args: Vec<Box<Expr>> = fargs.into_iter().map(Box::new).collect();
         *node = if agg_star {
             assert!(args.is_empty(), "f(*) has no arguments");
@@ -1034,10 +1072,14 @@ impl ParseState<'_> {
                 )
                 .into());
             }
-            CallKind::Window
+            CallKind::Window { aggregate: winagg }
         };
 
-        self.require_implementation(detail.funcid)?;
+        // Do not complain about missing code for a window function yet. First the user must hear
+        // that `WHERE lag(x) OVER () = 1` is not allowed (42P20).
+        if kind != (CallKind::Window { aggregate: false }) {
+            self.require_implementation(detail.funcid)?;
+        }
         Ok(ResolvedCall::Function {
             funcid: detail.funcid,
             kind,
@@ -1150,6 +1192,101 @@ impl ParseState<'_> {
             defaults.push(self.coerce_to_specific_type(node, declared, "DEFAULT")?);
         }
         Ok(defaults)
+    }
+}
+
+/// Port of `check_agg_arguments`, for its errors. The aggregate belongs to the nearest query whose
+/// columns or aggregates its arguments read, and an argument cannot have an aggregate of that
+/// query. Example: `sum(count(*))` fails. So does `max(sum(t.a))` in a subquery when `t` is a
+/// table of the outer query, because both aggregates belong to that query.
+/// - `sorted`: the ORDER BY or WITHIN GROUP expressions.
+/// - `within_group`: then `args` are the direct arguments, which the aggregate does not aggregate.
+// FIXME(pg-typed-call): a subquery in an argument is not a node of the tree, so two errors are
+// missing. An aggregate of an outer query in it: `sum((SELECT count(t.a)))`. And 0A000
+// "outer-level aggregate cannot use a nested CTE", for a subquery that reads a CTE of a query
+// below the query of the aggregate:
+// `SELECT (WITH c AS (SELECT 1 AS k) SELECT max(t.a + (SELECT k FROM c))) FROM t`.
+fn check_agg_arguments<'e>(
+    cx: &dyn ColumnTypes,
+    args: &'e [Expr],
+    sorted: impl Iterator<Item = &'e Expr>,
+    filter: Option<&'e Expr>,
+    within_group: bool,
+) -> Result<()> {
+    let grouping_error =
+        |message: &'static str| Report::new(errcodes::ERRCODE_GROUPING_ERROR, message);
+    let nested = || grouping_error("aggregate function calls cannot be nested");
+    let window = || grouping_error("aggregate function calls cannot contain window function calls");
+
+    let (direct_args, aggregated_args) = args.split_at(if within_group { args.len() } else { 0 });
+    let mut found = CallLevels::default();
+    for expr in aggregated_args.iter().chain(sorted).chain(filter) {
+        found.add(cx, expr);
+    }
+    if found.window {
+        return Err(window().into());
+    }
+    let agglevel = found.column.into_iter().chain(found.aggregate).min();
+    if agglevel.is_some() && agglevel == found.aggregate {
+        return Err(nested().into());
+    }
+    let agglevel = agglevel.unwrap_or(0);
+
+    let mut direct = CallLevels::default();
+    for expr in direct_args {
+        direct.add(cx, expr);
+    }
+    if direct.window {
+        return Err(window().into());
+    }
+    if direct.column.is_some_and(|level| level < agglevel) {
+        return Err(grouping_error(
+            "outer-level aggregate cannot contain a lower-level variable in its direct arguments",
+        )
+        .into());
+    }
+    if direct.aggregate.is_some_and(|level| level <= agglevel) {
+        return Err(nested().into());
+    }
+    Ok(())
+}
+
+/// What the arguments of a call read (`check_agg_arguments_context`). A level counts the queries
+/// out from the query of the call: 0 is that query.
+#[derive(Default)]
+struct CallLevels {
+    /// The lowest level of a column.
+    column: Option<usize>,
+    /// The lowest level of an aggregate.
+    aggregate: Option<usize>,
+    /// Whether there is a call with OVER.
+    window: bool,
+}
+
+impl CallLevels {
+    /// Port of `check_agg_arguments_walker`.
+    fn add(&mut self, cx: &dyn ColumnTypes, expr: &Expr) {
+        let lowest =
+            |known: Option<usize>, level: usize| Some(known.map_or(level, |k| k.min(level)));
+        match expr {
+            Expr::Column { table, .. } => {
+                self.column = lowest(self.column, cx.column_level(*table))
+            }
+            Expr::SubqueryResult { subquery_id, .. } => {
+                for table in cx.subquery_outer_tables(*subquery_id) {
+                    self.column = lowest(self.column, cx.column_level(table));
+                }
+            }
+            Expr::Typed(node) => match &**node {
+                Typed::Aggregate { levels_up, .. } => {
+                    self.aggregate = lowest(self.aggregate, *levels_up);
+                }
+                Typed::WindowFunc { .. } => self.window = true,
+                _ => {}
+            },
+            _ => {}
+        }
+        for_each_child(expr, &mut |child| self.add(cx, child));
     }
 }
 

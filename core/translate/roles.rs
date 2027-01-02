@@ -88,12 +88,8 @@ pub(super) fn check_statement_privileges(
         ast::Stmt::CreateSequence { seq_name, .. } => {
             return check_create_in_schema(resolver, seq_name)
         }
-        ast::Stmt::CreateFunction { name, .. } => return check_create_in_schema(resolver, name),
-        // Only the owner may drop a function. The dialect, which keeps the
-        // functions and their owners, checks it when it finds the function.
-        ast::Stmt::DropFunction { .. } => return Ok(()),
         // The dialect knows these objects, so it checks the privileges itself.
-        ast::Stmt::DialectCatalog { .. } => return Ok(()),
+        ast::Stmt::DialectCatalog(_) => return Ok(()),
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()

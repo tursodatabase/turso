@@ -271,6 +271,22 @@ impl crate::typing::typer::TyperState {
             .collect())
     }
 
+    /// `FunctionIsVisible`: whether the name without a schema, with these parameter types, finds
+    /// the function `funcid` on the search path.
+    pub(crate) fn function_is_visible(
+        &self,
+        funcid: Oid,
+        name: &str,
+        argument_types: &[Oid],
+    ) -> Result<bool> {
+        let candidates =
+            self.funcname_get_candidates(None, name, Some(argument_types.len()), false)?;
+        Ok(candidates
+            .iter()
+            .find(|(_, args)| args[..] == *argument_types)
+            .is_some_and(|(oid, _)| *oid == funcid))
+    }
+
     /// The candidates of a call with `nargs` arguments, in the form that func_get_detail uses.
     /// Each is the argument types for the call, and whether it expands VARIADIC.
     pub(crate) fn call_candidates(

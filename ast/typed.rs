@@ -184,10 +184,11 @@ pub enum CallTarget {
 pub enum CallKind {
     /// One value per call, such as `lower(x)`.
     Scalar,
-    /// One value per group, such as `sum(x)`.
+    /// A normal aggregate: one value per group, such as `sum(x)`. Not used for calls with OVER.
     Aggregate,
-    /// One value per row of a window, such as `row_number() OVER ()`.
-    Window,
+    /// A call with OVER: one value per row, such as `row_number() OVER ()`. `aggregate` is true
+    /// for `sum(x) OVER ()`.
+    Window { aggregate: bool },
     /// A set of rows, such as `generate_series(1, 3)`.
     SetReturning,
 }
@@ -230,6 +231,9 @@ pub enum AssignKind {
     Default,
     /// The expression of a generated column.
     Generated,
+    /// A value that the body of a trigger assigns to a column of the NEW row, such as the
+    /// value of `NEW.b := 1` in PL/pgSQL.
+    NewRow,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.
@@ -265,13 +269,21 @@ pub struct FunctionProperties {
     /// Returns NULL when an argument is NULL. The engine then skips the call.
     pub strict: bool,
     pub volatility: FunctionVolatility,
-    /// Never fails for any argument (pg_proc.proleakproof), so the planner can run it early.
-    pub leakproof: bool,
     /// The declared result type. The call node can have another type.
     /// Example: the cast `x::varchar(5)` has the type varchar(5), but its function returns varchar.
     pub result: DialectType,
     /// Set for a sequence function that the engine runs itself.
     pub sequence: Option<SequenceFunction>,
+}
+
+/// What the planner needs to know about a typed node, apart from its sub-expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeProperties {
+    /// The volatility of the functions that the node runs.
+    pub volatility: FunctionVolatility,
+    /// The node can fail for some values. Example: `a / b` fails when `b` is 0. The planner must
+    /// not run it for a row that the original plan does not run it for.
+    pub can_fail: bool,
 }
 
 /// A sequence function that the engine runs itself, because sequence state is in engine storage.
@@ -284,8 +296,9 @@ pub enum SequenceFunction {
     SetVal,
 }
 
-/// How long a call with the same arguments gives the same value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long a call with the same arguments gives the same value. An expression is as volatile as
+/// its most volatile call, which is the greatest value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FunctionVolatility {
     /// Always. Example: `lower('A')`.
     Immutable,
@@ -700,6 +713,21 @@ pub enum Typed {
         collation: CollationId,
         input_collation: CollationId,
     },
+    /// A call with OVER, such as `rank() OVER w` or `sum(x) OVER ()`.
+    WindowFunc {
+        function: FunctionId,
+        /// `f(*)`.
+        star: bool,
+        args: Vec<Expr>,
+        /// The condition in `FILTER (WHERE ...)`.
+        filter: Option<Expr>,
+        /// Which window of the query this call uses, as an index. It is the only difference
+        /// between `sum(x) OVER (ORDER BY a)` and `sum(x) OVER (ORDER BY b)`.
+        window: usize,
+        result: DialectType,
+        collation: CollationId,
+        input_collation: CollationId,
+    },
     /// An element or a slice of an array (SubscriptingRef). Example: `a[1]` or `a[2:3]`.
     /// `upper` has one item per subscript, and `lower` is empty for an element.
     /// A None item is a bound that the slice leaves out, as in `a[:3]`.
@@ -758,6 +786,9 @@ impl Typed {
             | Typed::Aggregate {
                 result, collation, ..
             }
+            | Typed::WindowFunc {
+                result, collation, ..
+            }
             | Typed::NullIf {
                 result, collation, ..
             }
@@ -791,7 +822,8 @@ impl Typed {
         }
     }
 
-    /// The functions that the node calls. Example: `int4lt` for `a < 5`.
+    /// The functions that the node names and calls. Example: `int4lt` for `a < 5`. A
+    /// [Typed::CoerceViaIo] names types, and the dialect finds its two functions.
     pub fn functions(&self) -> &[FunctionId] {
         match self {
             Typed::Func { function, .. }
@@ -799,6 +831,7 @@ impl Typed {
             | Typed::DistinctFrom { function, .. }
             | Typed::NullIf { function, .. }
             | Typed::Aggregate { function, .. }
+            | Typed::WindowFunc { function, .. }
             | Typed::ScalarArrayOp { function, .. }
             | Typed::MinMax {
                 compare: function, ..
@@ -874,6 +907,28 @@ impl Typed {
                         .zip(o2)
                         .all(|(a, b)| a.order == b.order && a.nulls == b.nulls)
             }
+            (
+                WindowFunc {
+                    function: f1,
+                    star: s1,
+                    args: _,
+                    filter: _,
+                    window: w1,
+                    result: r1,
+                    collation: c1,
+                    input_collation: i1,
+                },
+                WindowFunc {
+                    function: f2,
+                    star: s2,
+                    args: _,
+                    filter: _,
+                    window: w2,
+                    result: r2,
+                    collation: c2,
+                    input_collation: i2,
+                },
+            ) => f1 == f2 && s1 == s2 && w1 == w2 && r1 == r2 && c1 == c2 && i1 == i2,
             (
                 Const {
                     value: v1,
@@ -1300,6 +1355,7 @@ impl Typed {
                 | RowCompare { .. }
                 | SqlValueFunction { .. }
                 | Aggregate { .. }
+                | WindowFunc { .. }
                 | SubscriptingRef { .. }
                 | ArraySubLink { .. }
                 | InlinableCall { .. },
@@ -1335,6 +1391,12 @@ impl Typed {
                 for term in order_by {
                     visit(&term.expr);
                 }
+                if let Some(filter) = filter {
+                    visit(filter);
+                }
+            }
+            Typed::WindowFunc { args, filter, .. } => {
+                args.iter().for_each(&mut *visit);
                 if let Some(filter) = filter {
                     visit(filter);
                 }
@@ -1445,6 +1507,14 @@ impl Typed {
                 }
                 for term in order_by {
                     visit(&mut term.expr)?;
+                }
+                if let Some(filter) = filter {
+                    visit(filter)?;
+                }
+            }
+            Typed::WindowFunc { args, filter, .. } => {
+                for arg in args {
+                    visit(arg)?;
                 }
                 if let Some(filter) = filter {
                     visit(filter)?;

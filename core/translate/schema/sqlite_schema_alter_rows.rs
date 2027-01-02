@@ -267,9 +267,11 @@ pub(super) fn emit_add_constraint_rows(
     emit_automatic_index_rows(
         program,
         resolver,
+        namespace,
         sqlite_schema_cursor_id,
         &resolver.mangle_name(namespace, constraint.table.name.as_str()),
         &resolver.mangle_name(namespace, constraint.name),
+        constraint.table.constraint_index_name,
         std::slice::from_ref(index),
     )
 }
@@ -551,7 +553,7 @@ fn emit_rename_sqlite_sequence_entry(
 
 /// Stores the `CREATE TABLE` text of `table`, which `ALTER TABLE` has
 /// changed the columns of, in the row of the table `name`.
-fn emit_update_of_table_sql(
+pub(super) fn emit_update_of_table_sql(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,

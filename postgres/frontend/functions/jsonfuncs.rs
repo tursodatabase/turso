@@ -30,15 +30,15 @@ use turso_pg_catalog::Oid;
 use crate::functions::arrayfuncs::{getarg_arraytype, ArrayType};
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
+use crate::functions::domains::domain_check_input;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_UNTRANSLATABLE_CHARACTER,
 };
 use crate::functions::json::jsonapi::{
-    check_stack_depth, json_count_array_elements, json_errdetail,
-    make_json_lex_context_cstring_len, pg_parse_json, JsonLexContext, JsonParseErrorType,
-    JsonSemAction, JsonTokenType,
+    json_count_array_elements, json_errdetail, make_json_lex_context_cstring_len, pg_parse_json,
+    JsonLexContext, JsonParseErrorType, JsonSemAction, JsonTokenType,
 };
 use crate::functions::json::{append_string_info, escape_json_with_len};
 use crate::functions::jsonb::jsonb_util::{
@@ -50,12 +50,13 @@ use crate::functions::jsonb::{
     get_jsonb, jsonb_datum, jsonb_to_cstring, jsonb_to_cstring_indent, JsonbInState,
 };
 use crate::functions::lsyscache::{
-    get_base_type, get_type_input_info, get_type_io_data, get_typtype, type_is_array,
-    type_is_rowtype, FmgrInfo, IOFuncSelector, ANYARRAYOID, ANYCOMPATIBLEARRAYOID, BOOLOID,
-    DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID, RECORDARRAYOID,
-    RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
+    get_base_type, get_base_type_and_typmod, get_type_input_info, get_type_io_data, get_typtype,
+    type_is_array, type_is_rowtype, FmgrInfo, IOFuncSelector, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
+    BOOLOID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID,
+    RECORDARRAYOID, RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
+use crate::functions::stack_depth::check_stack_depth;
 use crate::functions::varlena::NAMEDATALEN;
 use crate::functions::{ports, Port, ResultColumn, Rows};
 
@@ -1733,7 +1734,7 @@ impl PathWalk<'_, '_> {
     /// Each element of the path before the last one must exist. When one
     /// does not exist, the copy has no change.
     fn set_path(&mut self, level: usize) -> Result<()> {
-        check_stack_depth()?;
+        let _depth = check_stack_depth()?;
 
         let Some(pathelem) = self.path[level] else {
             return Err(ereport(
@@ -2174,13 +2175,22 @@ fn populate_record_field(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "a JSON object as a value of a composite column is not supported",
         )),
-        // FIXME(pg-domains): populate_domain checks the constraints of the
-        // domain with domain_check. tursopg has no domain checks.
-        TypeCat::Domain => Err(ereport(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "a column of a domain type in a JSON record is not supported",
-        )),
+        TypeCat::Domain => populate_domain(call, typid, jsv),
     }
+}
+
+/// `populate_domain`: converts the JSON value to the base type of the domain `typid`, then checks
+/// the constraints of the domain.
+fn populate_domain(call: &Call<'_>, typid: Oid, jsv: &JsValue<'_>) -> Result<Value> {
+    let session = call.session();
+    let value = if jsv.is_null() {
+        Value::Null
+    } else {
+        let (base_typid, base_typmod) = get_base_type_and_typmod(session, typid, -1)?;
+        populate_record_field(call, base_typid, base_typmod, jsv)?
+    };
+    domain_check_input(session, &value, typid)?;
+    Ok(value)
 }
 
 /// `populate_scalar` with no error context and with the quotes of a string
@@ -2633,7 +2643,7 @@ pub(super) fn make_json_lex_context(json: &str, need_escapes: bool) -> JsonLexCo
 /// `error`, which the lexer `lex` found.
 // FIXME(pg-errcontext): PostgreSQL adds the CONTEXT line of
 // [report_json_context] to the two errors. An error here has no field for
-// a context. Such a field in `DialectError` replaces this.
+// a context. Such a field in `PgError` replaces this.
 pub(super) fn json_errsave_error(
     error: JsonParseErrorType,
     lex: &JsonLexContext<'_>,
@@ -2794,6 +2804,7 @@ pub(super) mod tests {
         Error, Expected, ARRAY_ELEMENTS, CHANGES, EACH, ELEMENTS, FIELDS, KEYS, LENGTHS, PATHS,
     };
     use super::*;
+    use crate::error::PgError;
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::array;
     use crate::functions::json::tests::{jsonb, t};
@@ -2807,19 +2818,17 @@ pub(super) mod tests {
 
     /// The SQLSTATE, the message, the DETAIL and the CONTEXT of the error
     /// of the JSON text `json`. `need_escapes` is set for `jsonb`.
-    fn parse_error_of(json: &str, need_escapes: bool) -> (&'static str, String, String, String) {
+    fn parse_error_of(json: &str, need_escapes: bool) -> (String, String, String, String) {
         let mut lex = make_json_lex_context(json, need_escapes);
         let error = pg_parse_json(&mut lex, &mut NoAction).unwrap_err();
         let context = report_json_context(&lex);
-        match json_errsave_error(error, &lex) {
-            LimboError::Dialect(error) => (
-                error.code,
-                error.message,
-                error.detail.unwrap_or_default(),
-                context,
-            ),
-            other => panic!("{other:?}"),
-        }
+        let error = PgError::expect(&json_errsave_error(error, &lex)).clone();
+        (
+            error.code.to_string(),
+            error.message,
+            error.detail.unwrap_or_default(),
+            context,
+        )
     }
 
     /// `select '..'::json` on the reference server gives each error:
@@ -2981,14 +2990,14 @@ pub(super) mod tests {
     type Outcome<T> = std::result::Result<T, (String, String, String, String)>;
 
     fn outcome_of<T>(result: Result<T>) -> Outcome<T> {
-        result.map_err(|error| match error {
-            LimboError::Dialect(error) => (
+        result.map_err(|error| {
+            let error = PgError::expect(&error).clone();
+            (
                 error.code.to_string(),
                 error.message,
                 error.detail.unwrap_or_default(),
                 error.hint.unwrap_or_default(),
-            ),
-            other => panic!("{other:?}"),
+            )
         })
     }
 

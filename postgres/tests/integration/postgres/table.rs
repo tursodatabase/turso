@@ -359,6 +359,28 @@ fn refused_drop_names_the_schema_the_search_path_lacks() {
     );
 }
 
+/// The DETAIL also names the default that uses the sequence of the serial column.
+#[test]
+fn refused_drop_table_names_each_dependent() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE dropped (id serial, u int UNIQUE)")
+        .unwrap();
+    conn.execute("CREATE TABLE uses_sequence (a int DEFAULT nextval('dropped_id_seq'))")
+        .unwrap();
+    conn.execute("CREATE TABLE uses_key (x int REFERENCES dropped (u))")
+        .unwrap();
+    let error = conn.execute("DROP TABLE dropped").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01", "{error}");
+    let detail = error.detail.as_deref().unwrap_or_default();
+    for line in [
+        "default value for column a of table uses_sequence depends on sequence dropped_id_seq",
+        "constraint uses_key_x_fkey on table uses_key depends on table dropped",
+    ] {
+        assert!(detail.contains(line), "{detail}");
+    }
+}
+
 #[test]
 fn failed_drop_of_several_relations_drops_none() {
     let db = TempDatabase::builder().build();

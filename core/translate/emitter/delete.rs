@@ -1,5 +1,5 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
-use crate::ast::{TableInternalId, TriggerEvent};
+use crate::ast::TableInternalId;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -74,7 +74,7 @@ fn emit_row_loop_delete(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     let returning_buffer = if !plan.result_columns.is_empty() {
         let table_ref = plan.table_references.joined_tables().first().unwrap();
@@ -83,6 +83,7 @@ fn emit_row_loop_delete(
             &table_ref.table.legacy_name_ref(),
             &plan.result_columns,
             &plan.table_references,
+            table_ref.op.affects_max_1_row(),
         )?)
     } else {
         None
@@ -195,6 +196,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.fires_triggers,
         )?;
 
         // Continue loop
@@ -241,6 +243,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.fires_triggers,
         )?;
 
         // Clean up and close the main execution loop
@@ -663,6 +666,7 @@ fn emit_delete_insns<'a>(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    has_delete_triggers: bool,
 ) -> Result<()> {
     let table_reference = table_references.joined_tables().first().unwrap();
     if table_reference
@@ -698,14 +702,9 @@ fn emit_delete_insns<'a>(
             unreachable!("access through MultiIndexScan is not supported for delete statements")
         }
     };
-    let btree_table = table_reference.btree();
-    let namespace = table_reference.namespace;
     let main_table_cursor_id = program.resolve_cursor_id(&CursorKey::table(internal_id));
     let iteration_index = table_reference.op.index();
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
-        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
-    });
 
     let cols_len = table_reference.columns().len();
     let (columns_start_reg, rowid_reg): (Option<usize>, usize) = {
@@ -1043,6 +1042,7 @@ fn emit_delete_insns_when_triggers_present(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    has_delete_triggers: bool,
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
@@ -1064,9 +1064,6 @@ fn emit_delete_insns_when_triggers_present(
     let btree_table = table_reference.btree();
     let namespace = table_reference.namespace;
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
-        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
-    });
     let cols_len = table_reference.columns().len();
 
     let columns_start_reg = if !has_returning && !has_delete_triggers {
@@ -1166,7 +1163,7 @@ fn delete_firing_statement(
     FiringStatement {
         table,
         namespace,
-        event: FiringEvent::Delete,
+        event: FiringEvent::DELETE,
         conflict_override: None,
     }
 }
@@ -1181,14 +1178,7 @@ pub(in crate::translate) fn delete_fires_triggers(
     connection: &Connection,
 ) -> bool {
     !program.flags.deletes_rows_of_dropped_table()
-        && has_triggers_including_temp(
-            resolver,
-            namespace,
-            TriggerEvent::Delete,
-            None,
-            table,
-            connection,
-        )
+        && has_triggers_including_temp(resolver, namespace, &FiringEvent::DELETE, table, connection)
 }
 
 /// The indexes of `table_name` that a DELETE of its rows writes.

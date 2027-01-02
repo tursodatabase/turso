@@ -338,6 +338,15 @@ impl ParseState<'_> {
                         self.assign_expr_collations(filter)?;
                     }
                 }
+                Typed::WindowFunc { args, filter, .. } => {
+                    // FILTER has its own collation, as for a normal aggregate.
+                    for arg in args {
+                        self.assign_collations_walker(arg, &mut loccontext)?;
+                    }
+                    if let Some(filter) = filter {
+                        self.assign_expr_collations(filter)?;
+                    }
+                }
                 Typed::SubscriptingRef {
                     container,
                     upper,
@@ -370,8 +379,12 @@ impl ParseState<'_> {
         }
 
         let typcollation = self.get_typcollation(self.expr_type(node)?);
+        // The T_CoerceToDomain case: a domain whose collation is not the default one gives its
+        // values that collation, whatever collation the input has.
+        let ignores_input = matches!(as_typed(node), Some(Typed::CoerceToDomain { .. }))
+            && typcollation != DEFAULT_COLLATION_OID;
         if oid_is_valid(typcollation) {
-            if loccontext.strength > CollateStrength::None {
+            if loccontext.strength > CollateStrength::None && !ignores_input {
                 collation = loccontext.collation;
                 strength = loccontext.strength;
             } else {
@@ -549,6 +562,11 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
             ..
         }
         | Typed::Aggregate {
+            collation,
+            input_collation,
+            ..
+        }
+        | Typed::WindowFunc {
             collation,
             input_collation,
             ..

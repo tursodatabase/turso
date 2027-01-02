@@ -5,8 +5,7 @@ use crate::ast;
 use crate::incremental::dag;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    translate_condition_expr, translate_expr_no_constant_opt, ConditionMetadata,
-    NoConstantOptReason,
+    translate_expr_no_constant_opt, translate_jump_if_not_true, ConditionKind, NoConstantOptReason,
 };
 use crate::turso_assert;
 use crate::vdbe::builder::ProgramBuilder;
@@ -27,7 +26,6 @@ pub(super) fn emit_filter(
     let end_label = program.allocate_label();
     let loop_label = program.allocate_label();
     let next_label = program.allocate_label();
-    let pass_label = program.allocate_label();
     turso_assert!(
         output.identity == input.identity
             && output.binding_rowid_columns == input.binding_rowid_columns
@@ -44,19 +42,14 @@ pub(super) fn emit_filter(
     program.preassign_label_to_next_insn(loop_label);
     seed_ephemeral_stream_cache(program, input, &binding_remap, resolver)?;
     let bound_predicate = remap_bound_expr(predicate, &binding_remap)?;
-    translate_condition_expr(
+    translate_jump_if_not_true(
         program,
-        &table_references,
+        Some(&table_references),
         &bound_predicate,
-        ConditionMetadata {
-            jump_if_condition_is_true: false,
-            jump_target_when_true: pass_label,
-            jump_target_when_false: next_label,
-            jump_target_when_null: next_label,
-        },
+        ConditionKind::Clause,
+        next_label,
         resolver,
     )?;
-    program.preassign_label_to_next_insn(pass_label);
 
     for column in 0..input.weight_column {
         program.emit_insn(Insn::Column {

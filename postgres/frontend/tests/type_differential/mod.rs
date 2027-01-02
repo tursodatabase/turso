@@ -7,12 +7,14 @@
 //! Only fixture DDL runs. A mismatch fails the test after all cases are reported.
 //! With COMPARE_VALUES=1, `values::result_values_agree_with_postgres` also compares values
 //! and SQLSTATEs on one row.
+//! `stored_bytes` compares the bytes that tables store.
 
 mod cases;
 mod expressions;
 mod generator;
 mod live_pg;
 mod source;
+mod stored_bytes;
 mod values;
 
 use crate::{Connection, DatabaseOpts, OpenFlags};
@@ -135,7 +137,7 @@ fn only_turso_feature_refusals_depend_on_oracle_mode() {
 }
 
 fn analyze(conn: &Connection, sql: &str) -> Signature {
-    let (columns, slots) = conn.analyze(sql).map_err(|e| e.sqlstate.to_owned())?;
+    let (columns, slots) = conn.analyze(sql).map_err(|e| e.sqlstate.to_string())?;
     // OID zero is InvalidOid. Keep unknown positions in the signature so
     // neither a missing type nor a missing parameter can compare equal.
     Ok((

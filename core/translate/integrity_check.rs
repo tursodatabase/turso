@@ -10,20 +10,19 @@ use crate::{
     translate::{
         emitter::Resolver,
         expr::{
-            bound_to_table, translate_check_constraint_jumps, translate_condition_expr,
-            translate_expr_no_constant_opt, ConditionMetadata, NoConstantOptReason,
+            bound_to_table, translate_check_constraint_jumps, translate_expr_no_constant_opt,
+            translate_jump_if_not_true, ConditionKind, NoConstantOptReason,
         },
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
-        insn::{CmpInsFlags, Insn, IntegrityCkData},
+        insn::{CmpInsFlags, HaltOutcome, Insn, IntegrityCkData},
         BranchOffset, CursorID,
     },
     HashSet,
 };
 use crate::{types::StrictType, Result};
-use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
@@ -126,11 +125,7 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
         decrement_by: 1,
     });
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: 0,
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-        description: CompactString::default(),
+        outcome: HaltOutcome::Done(""),
     });
     program.preassign_label_to_next_insn(continue_label);
 }
@@ -428,23 +423,16 @@ fn translate_integrity_check_for_schema(
             let skip_current_index = program.allocate_label();
 
             if let Some(where_expr) = bound_index.where_expr.as_ref() {
-                let where_failed = skip_current_index;
-                let where_true_fallthrough = program.allocate_label();
-                translate_condition_expr(
+                // For partial indexes, rows that evaluate predicate to FALSE/NULL
+                // are not part of the index and must be skipped.
+                translate_jump_if_not_true(
                     program,
-                    &table_references,
+                    Some(&table_references),
                     where_expr,
-                    ConditionMetadata {
-                        // For partial indexes, rows that evaluate predicate to FALSE/NULL
-                        // are not part of the index and must be skipped.
-                        jump_if_condition_is_true: false,
-                        jump_target_when_true: where_true_fallthrough,
-                        jump_target_when_false: where_failed,
-                        jump_target_when_null: where_failed,
-                    },
+                    ConditionKind::Clause,
+                    skip_current_index,
                     resolver,
                 )?;
-                program.preassign_label_to_next_insn(where_true_fallthrough);
             }
 
             // Count rows that are expected to appear in this index. For partial

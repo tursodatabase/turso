@@ -1,0 +1,594 @@
+@database :memory:
+
+test create-type-writes-the-catalog-rows {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT c.relkind, c.relnatts, t.typtype, t.typrelid = c.oid, t.typarray <> 0,
+           (SELECT count(*) FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0)
+    FROM pg_class c JOIN pg_type t ON t.oid = c.reltype
+    WHERE c.relname = 'pair';
+}
+expect {
+    c|2|c|t|t|2
+}
+
+test the-fields-of-a-composite-type-are-in-pg-attribute {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT attnum, attname, atttypid::regtype
+    FROM pg_attribute WHERE attrelid = 'pair'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1|a|integer
+    2|b|text
+}
+
+test a-composite-type-has-an-array-type {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT typname, typelem = 'pair'::regtype FROM pg_type WHERE typname = '_pair';
+}
+expect {
+    _pair|t
+}
+
+test create-type-in-a-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.pair AS (a int);
+    SELECT typnamespace::regnamespace, typname FROM pg_type WHERE typname = 'pair';
+}
+expect {
+    s|pair
+}
+
+test create-type-with-no-fields {
+    CREATE TYPE nothing AS ();
+    SELECT relnatts FROM pg_class WHERE relname = 'nothing';
+}
+expect {
+    0
+}
+
+test create-type-twice {
+    CREATE TYPE pair AS (a int);
+    CREATE TYPE pair AS (b int);
+}
+@sqlstate 42710
+expect error {
+    type "pair" already exists
+}
+
+test create-type-with-a-name-of-a-table {
+    CREATE TABLE pair (a int);
+    CREATE TYPE pair AS (b int);
+}
+@sqlstate 42710
+expect error {
+    type "pair" already exists
+}
+
+test create-table-with-a-name-of-a-composite-type {
+    CREATE TYPE pair AS (b int);
+    CREATE TABLE pair (a int);
+}
+@sqlstate 42P07
+expect error {
+    relation "pair" already exists
+}
+
+test create-type-with-a-field-twice {
+    CREATE TYPE pair AS (a int, a text);
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
+}
+
+test create-type-with-an-unknown-field-type {
+    CREATE TYPE pair AS (a no_such_type);
+}
+@sqlstate 42704
+expect error {
+    type "no_such_type" does not exist
+}
+
+test create-type-with-a-pseudo-type-field {
+    CREATE TYPE pair AS (a record);
+}
+@sqlstate 42P16
+expect error {
+    column "a" has pseudo-type record
+}
+
+test create-type-in-a-schema-that-does-not-exist {
+    CREATE TYPE no_such_schema.pair AS (a int);
+}
+@sqlstate 3F000
+expect error {
+    schema "no_such_schema" does not exist
+}
+
+test a-composite-type-is-a-column-type {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE TABLE t (id int, p pair);
+    INSERT INTO t VALUES (1, '(1,x)'), (2, NULL), (3, '(,y)');
+    SELECT id, p FROM t ORDER BY id;
+}
+expect {
+    1|(1,x)
+    2|
+    3|(,y)
+}
+
+test a-composite-literal-has-the-type {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT pg_typeof('(1,x)'::pair), '(1,x)'::pair;
+}
+expect {
+    pair|(1,x)
+}
+
+test a-null-field-is-written-as-nothing {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(,)'::pair, '(1,)'::pair, '(,x)'::pair;
+}
+expect {
+    (,)|(1,)|(,x)
+}
+
+test an-empty-string-field-is-written-in-quotes {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1,"")'::pair, '(1, )'::pair;
+}
+expect {
+    (1,"")|(1," ")
+}
+
+test quotes-and-backslashes-in-a-field {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1,"a ""q"" b")'::pair, '(1,a\\b)'::pair, '(1,"x,y")'::pair;
+}
+expect {
+    (1,"a ""q"" b")|(1,ab)|(1,"x,y")
+}
+
+test white-space-around-the-literal-is-allowed {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '  (1,x)  '::pair;
+}
+expect {
+    (1,x)
+}
+
+test white-space-in-a-field-stays {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1, x )'::pair;
+}
+expect {
+    (1," x ")
+}
+
+test a-null-field-goes-to-the-input-function-of-its-type {
+    CREATE DOMAIN nn AS int NOT NULL;
+    CREATE TYPE c1 AS (a nn, b int);
+    SELECT '(,1)'::c1;
+}
+@sqlstate 23502
+expect error {
+    domain nn does not allow null values
+}
+
+test a-composite-type-can-have-the-name-of-an-engine-table {
+    CREATE TYPE sqlite_pair AS (a int);
+    CREATE TYPE __turso_internal_pair AS (a int);
+    SELECT '(1)'::sqlite_pair, '(2)'::__turso_internal_pair;
+}
+expect {
+    (1)|(2)
+}
+
+test a-serial-column-skips-the-name-of-a-composite-type {
+    CREATE TYPE t_a_seq AS (q int);
+    CREATE TABLE t (a serial);
+    SELECT relname FROM pg_class WHERE relkind = 'S' AND relname LIKE 't_a_seq%';
+}
+expect {
+    t_a_seq1
+}
+
+test an-identity-column-skips-the-name-of-a-composite-type {
+    CREATE TYPE u_a_seq AS (q int);
+    CREATE TABLE u (a int GENERATED ALWAYS AS IDENTITY);
+    SELECT relname FROM pg_class WHERE relkind = 'S' AND relname LIKE 'u_a_seq%';
+}
+expect {
+    u_a_seq1
+}
+
+test the-fields-of-a-type-keep-the-number-of-array-bounds {
+    CREATE TYPE arrays AS (a int[][], b int[3][4], c int[], d int);
+    SELECT attname, attndims FROM pg_attribute WHERE attrelid = 'arrays'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    a|2
+    b|2
+    c|1
+    d|0
+}
+
+test the-class-of-a-composite-type-is-a-part-of-its-row-type {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT refclassid::regclass, deptype FROM pg_depend
+    WHERE classid = 'pg_class'::regclass AND objid = 'pair'::regclass AND objsubid = 0;
+    SELECT refclassid::regclass, deptype FROM pg_depend
+    WHERE classid = 'pg_type'::regclass AND objid = 'pair'::regtype;
+}
+expect {
+    pg_type|i
+    pg_namespace|n
+}
+
+test drop-schema-without-cascade-fails-when-it-has-a-composite-type {
+    CREATE SCHEMA s;
+    CREATE TYPE s.pair AS (a int);
+    DROP SCHEMA s;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema "?s"? because other objects depend on it
+}
+
+test a-literal-without-a-left-parenthesis {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '1,x)'::pair;
+}
+@sqlstate 22P02
+expect error {
+    malformed record literal: "1,x\)"
+}
+
+test a-literal-with-too-few-columns {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1)'::pair;
+}
+@sqlstate 22P02
+expect error {
+    malformed record literal: "\(1\)"
+}
+
+test a-literal-with-too-many-columns {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1,x,y)'::pair;
+}
+@sqlstate 22P02
+expect error {
+    malformed record literal: "\(1,x,y\)"
+}
+
+test a-literal-with-junk-after-the-right-parenthesis {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1,x) y'::pair;
+}
+@sqlstate 22P02
+expect error {
+    malformed record literal: "\(1,x\) y"
+}
+
+test a-literal-that-ends-inside-a-quote {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(1,"x)'::pair;
+}
+@sqlstate 22P02
+expect error {
+    malformed record literal: "\(1,"x\)"
+}
+
+test a-field-that-the-field-type-refuses {
+    CREATE TYPE pair AS (a int, b text);
+    SELECT '(x,y)'::pair;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+test a-field-has-the-type-modifier-of-its-type {
+    CREATE TYPE sized AS (a varchar(3), b numeric(5,2));
+    SELECT '(abc,1.234)'::sized;
+}
+expect {
+    (abc,1.23)
+}
+
+test a-field-that-is-too-long-for-its-type-modifier {
+    CREATE TYPE sized AS (a varchar(3));
+    SELECT '(abcd)'::sized;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test a-composite-type-in-a-composite-type {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE TYPE nested AS (p pair, n int);
+    SELECT '("(1,x)",5)'::nested;
+}
+expect {
+    ("(1,x)",5)
+}
+
+test an-array-of-a-composite-type {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE TABLE t (id int, ps pair[]);
+    INSERT INTO t VALUES (1, ARRAY['(1,x)'::pair, NULL, '(2,y)'::pair]);
+    SELECT ps FROM t;
+}
+expect {
+    {"(1,x)",NULL,"(2,y)"}
+}
+
+test a-composite-value-with-only-null-fields-is-null {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE TABLE t (id int, p pair);
+    INSERT INTO t VALUES (1, '(,)'), (2, NULL), (3, '(1,)');
+    SELECT id, p IS NULL, p IS NOT NULL FROM t ORDER BY id;
+}
+expect {
+    1|t|f
+    2|t|f
+    3|f|f
+}
+
+test a-composite-column-is-read-back-with-a-where {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE TABLE t (p pair);
+    INSERT INTO t VALUES ('(1,x)');
+    SELECT p FROM t WHERE p IS NOT NULL;
+}
+expect {
+    (1,x)
+}
+
+test the-type-of-a-composite-column-is-in-the-catalog {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE TABLE t (p pair);
+    SELECT atttypid::regtype FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'p';
+}
+expect {
+    pair
+}
+
+test a-composite-type-is-a-function-argument {
+    CREATE TYPE pair AS (a int, b text);
+    CREATE FUNCTION label(p pair) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$;
+    SELECT label('(1,y)'::pair);
+}
+expect {
+    x
+}
+
+test drop-schema-cascade-drops-the-composite-types-of-the-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.a AS (x int);
+    CREATE TYPE s.b AS (y s.a, z s.a[]);
+    CREATE DOMAIN s.d AS int;
+    DROP SCHEMA s CASCADE;
+    SELECT (SELECT count(*) FROM pg_class WHERE relkind = 'c'),
+           (SELECT count(*) FROM pg_type WHERE oid >= 16384),
+           (SELECT count(*) FROM pg_attribute WHERE attrelid >= 16384),
+           (SELECT count(*) FROM pg_depend WHERE objid >= 16384 OR refobjid >= 16384);
+}
+expect {
+    0|0|0|0
+}
+
+test drop-types-that-depend-on-each-other-in-one-statement {
+    CREATE TYPE a AS (x int);
+    CREATE TYPE b AS (y a);
+    DROP TYPE a, b;
+    SELECT count(*) FROM pg_type WHERE typname IN ('a', 'b', '_a', '_b');
+}
+expect {
+    0
+}
+
+test drop-the-types-in-the-other-order {
+    CREATE TYPE a AS (x int);
+    CREATE TYPE b AS (y a);
+    DROP TYPE b, a;
+    SELECT count(*) FROM pg_type WHERE typname IN ('a', 'b', '_a', '_b');
+}
+expect {
+    0
+}
+
+test drop-type-removes-the-catalog-rows {
+    CREATE TYPE pair AS (a int, b text);
+    DROP TYPE pair;
+    SELECT (SELECT count(*) FROM pg_class WHERE relname = 'pair'),
+           (SELECT count(*) FROM pg_type WHERE typname IN ('pair', '_pair')),
+           (SELECT count(*) FROM pg_attribute WHERE attrelid >= 16384),
+           (SELECT count(*) FROM pg_depend WHERE objid >= 16384 OR refobjid >= 16384);
+}
+expect {
+    0|0|0|0
+}
+
+test drop-type-then-create-it-again {
+    CREATE TYPE pair AS (a int);
+    DROP TYPE pair;
+    CREATE TYPE pair AS (b text);
+    SELECT attname FROM pg_attribute WHERE attrelid = 'pair'::regclass AND attnum > 0;
+}
+expect {
+    b
+}
+
+test drop-type-that-does-not-exist {
+    DROP TYPE no_such_type;
+}
+@sqlstate 42704
+expect error {
+    type "no_such_type" does not exist
+}
+
+test drop-type-if-exists-of-a-composite-type {
+    DROP TYPE IF EXISTS no_such_type;
+    CREATE TYPE pair AS (a int);
+    DROP TYPE IF EXISTS pair;
+    SELECT count(*) FROM pg_type WHERE typname = 'pair';
+}
+expect {
+    0
+}
+
+test drop-the-array-type-of-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TYPE _pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair\[\] because type pair requires it
+}
+
+test drop-a-composite-type-that-a-column-uses {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE t (p pair);
+    DROP TYPE pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair because other objects depend on it
+}
+
+test drop-a-composite-type-that-an-array-column-uses {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE t (p pair[]);
+    DROP TYPE pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair because other objects depend on it
+}
+
+test drop-a-composite-type-that-another-composite-type-uses {
+    CREATE TYPE pair AS (a int);
+    CREATE TYPE outer_type AS (p pair);
+    DROP TYPE pair;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type pair because other objects depend on it
+}
+
+test drop-a-composite-type-after-the-table-that-uses-it {
+    CREATE TYPE pair AS (a int);
+    CREATE TABLE t (p pair);
+    DROP TABLE t;
+    DROP TYPE pair;
+    SELECT count(*) FROM pg_type WHERE typname = 'pair';
+}
+expect {
+    0
+}
+
+test drop-the-row-type-of-a-table {
+    CREATE TABLE t (a int);
+    DROP TYPE t;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type t because table t requires it
+}
+
+test drop-schema-cascade-drops-a-domain-that-checks-a-type-of-the-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.ae AS ENUM ('a');
+    CREATE DOMAIN s.zd AS text CHECK ((value::s.ae) IS NOT NULL);
+    CREATE TYPE s.ac AS (a int);
+    CREATE DOMAIN s.zc AS text CHECK ((value::s.ac) IS NOT NULL);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 's');
+}
+expect {
+    0
+}
+
+test drop-a-type-with-the-domain-that-checks-it-in-one-statement {
+    CREATE TYPE ac AS (a int);
+    CREATE DOMAIN zd AS text CHECK ((value::ac) IS NOT NULL);
+    DROP TYPE ac, zd;
+    SELECT count(*) FROM pg_type WHERE typname IN ('ac', 'zd');
+}
+expect {
+    0
+}
+
+test drop-a-type-without-the-domain-that-checks-it-fails {
+    CREATE TYPE ac AS (a int);
+    CREATE DOMAIN zd AS text CHECK ((value::ac) IS NOT NULL);
+    DROP TYPE ac;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type ac because other objects depend on it
+}
+
+test create-type-with-a-field-twice-and-an-unknown-type-fails-with-the-duplicate {
+    CREATE TYPE pair AS (a no_such_type, b int, b int);
+}
+@sqlstate 42701
+expect error {
+    column "b" specified more than once
+}
+
+test create-type-with-a-pseudo-type-and-an-unknown-type-fails-with-the-unknown-type {
+    CREATE TYPE pair AS (a record, b no_such_type);
+}
+@sqlstate 42704
+expect error {
+    type "no_such_type" does not exist
+}
+
+test create-type-with-a-pseudo-type-and-a-duplicate-fails-with-the-duplicate {
+    CREATE TYPE pair AS (a record, b int, b int);
+}
+@sqlstate 42701
+expect error {
+    column "b" specified more than once
+}
+
+test a-composite-type-is-not-a-table-for-comment {
+    CREATE TYPE pair AS (a int);
+    COMMENT ON TABLE pair IS 'x';
+}
+@sqlstate 42809
+expect error {
+    "pair" is not a table
+}
+
+test create-trigger-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'begin return null; end';
+    CREATE TRIGGER tr BEFORE INSERT ON pair FOR EACH ROW EXECUTE FUNCTION f();
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+
+test drop-trigger-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TRIGGER tr ON pair;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}
+
+test drop-trigger-if-exists-on-a-composite-type {
+    CREATE TYPE pair AS (a int);
+    DROP TRIGGER IF EXISTS tr ON pair;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pair"
+}

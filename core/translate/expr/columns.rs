@@ -15,75 +15,58 @@ pub fn emit_table_column(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    do_emit_table_column(
-        program,
-        cursor_id,
-        &SelfTableContext::ForSelect {
+    if column.is_virtual_generated() {
+        return emit_virtual_column(
+            program,
+            cursor_id,
             table_ref_id,
-            referenced_tables: referenced_tables.clone(),
-        },
-        Some(referenced_tables),
-        column,
-        column_index,
-        target_register,
-        resolver,
-    )
+            referenced_tables,
+            column,
+            target_register,
+            resolver,
+        );
+    }
+    emit_stored_column(program, cursor_id, column_index, target_register);
+    maybe_apply_affinity(column, target_register, program);
+    Ok(())
 }
 
-#[inline(always)]
-#[expect(clippy::too_many_arguments)]
-pub(super) fn do_emit_table_column(
+/// Computes a virtual generated column of the row under `cursor_id`.
+pub(super) fn emit_virtual_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
-    self_table_context: &SelfTableContext,
-    referenced_tables: Option<&TableReferences>,
+    table_ref_id: TableInternalId,
+    referenced_tables: &TableReferences,
     column: &Column,
-    column_index: usize,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    match column.generated_type() {
-        GeneratedType::Virtual { .. } => {
-            let expr = column
-                .bound_generated_expr()
-                .expect("the column is generated");
-            let end_column_emission = match self_table_context {
-                SelfTableContext::ForSelect { .. } => {
-                    let end = program.allocate_label();
-                    program.emit_insn(Insn::IfNullRow {
-                        cursor_id,
-                        target_pc: end,
-                        dest: target_register,
-                    });
-                    Some(end)
-                }
-                SelfTableContext::ForDML { .. } => None,
-            };
-            resolver.with_self_table_context(program, Some(self_table_context), |program, _| {
-                if end_column_emission.is_some() {
-                    translate_expr_no_constant_opt(
-                        program,
-                        referenced_tables,
-                        expr,
-                        target_register,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                } else {
-                    translate_expr(program, referenced_tables, expr, target_register, resolver)?;
-                }
-                Ok(())
-            })?;
-            program.emit_column_affinity(target_register, column.affinity());
-            if let Some(end) = end_column_emission {
-                program.preassign_label_to_next_insn(end);
-            }
-        }
-        _ => {
-            emit_stored_column(program, cursor_id, column_index, target_register);
-            maybe_apply_affinity(column, target_register, program);
-        }
-    }
+    let expr = column
+        .bound_generated_expr()
+        .expect("the column is generated");
+    let end = program.allocate_label();
+    program.emit_insn(Insn::IfNullRow {
+        cursor_id,
+        target_pc: end,
+        dest: target_register,
+    });
+    let self_table_context = SelfTableContext::ForSelect {
+        table_ref_id,
+        referenced_tables: referenced_tables.clone(),
+    };
+    resolver.with_self_table_context(program, Some(&self_table_context), |program, _| {
+        translate_expr_no_constant_opt(
+            program,
+            Some(referenced_tables),
+            expr,
+            target_register,
+            resolver,
+            NoConstantOptReason::RegisterReuse,
+        )?;
+        Ok(())
+    })?;
+    program.emit_column_affinity(target_register, column.affinity());
+    program.preassign_label_to_next_insn(end);
     Ok(())
 }
 

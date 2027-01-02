@@ -414,22 +414,13 @@ expect {
     t|t
 }
 
-# Autofixer #12562: pg_class is also a composite row type. PostgreSQL's
-# record_in rejects '1' as a malformed record, so this returns false.
-# FIXME(pg-class): Flip this gap when the pg_class work registers relation
-# row types in pg_type and connects their field metadata to record_in.
-# Keep the test and its PostgreSQL result; remove @compat-gap and the
-# expect @tursopg block. See exec_pg_input_is_valid in frontend/functions.rs.
-@compat-gap "type:pg_class"
+# pg_class is also a composite row type. PostgreSQL's record_in rejects '1' as a malformed
+# record, so this returns false.
 test pg-input-is-valid-catalog-row-type {
     SELECT pg_input_is_valid('1', 'pg_class');
 }
 expect {
     f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function record_in is not supported
 }
 
 test pg-input-error-info-date-out-of-range {
@@ -2505,7 +2496,13 @@ expect {
     public
 }
 
-@compat-gap "function:pg_backend_pid"
+test backend-pid-is-positive-and-stays-the-same {
+    SELECT pg_backend_pid() > 0, pg_backend_pid() = pg_backend_pid();
+}
+expect {
+    t|t
+}
+
 test check-constraint-calls-an-integer-function {
     CREATE TABLE check_pid (pid int CHECK (pid = pg_backend_pid()));
     INSERT INTO check_pid VALUES (pg_backend_pid());
@@ -2513,10 +2510,6 @@ test check-constraint-calls-an-integer-function {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function pg_backend_pid\(\) is not supported
 }
 
 test timestamptz-column-compares-with-now {
@@ -3142,10 +3135,6 @@ test row-to-json-of-a-string-literal-has-no-record-input {
 expect error {
     input of anonymous composite types is not implemented
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function record_in is not supported
-}
 
 test row-to-json-of-the-column-of-a-function-in-from-finds-no-function {
     SELECT row_to_json(g) FROM generate_series(1, 2) g;
@@ -3717,16 +3706,11 @@ expect @tursopg error {
     window functions are not allowed in column generation expressions
 }
 
-@compat-gap "syntax:window-function"
 test star-argument-of-aggregate-and-window-functions {
     SELECT count(*), (SELECT row_number(*) OVER ());
 }
 expect {
     1|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 # A function that is not an aggregate does not take ORDER BY, FILTER or OVER.
@@ -4069,4 +4053,15 @@ test pg-is-in-recovery-is-false-on-a-primary {
 }
 expect {
     f
+}
+
+# SQLite replaces this * with the columns of the table. The quotes make the name an ordinary
+# function name: PostgreSQL's grammar has its own rule for json_object without them.
+test json-object-of-a-star-is-not-expanded {
+    CREATE TABLE star_columns (a int);
+    SELECT "json_object"(*) FROM star_columns;
+}
+@sqlstate 42883
+expect error {
+    function json_object\(\) does not exist
 }

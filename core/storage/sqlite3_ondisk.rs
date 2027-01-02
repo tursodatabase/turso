@@ -1280,18 +1280,10 @@ pub fn read_text(payload: &[u8]) -> Result<&str> {
     })
 }
 
-#[inline(always)]
-pub(crate) fn read_integer(buf: &[u8], serial_type: u8) -> Result<i64> {
-    match try_read_integer(buf, serial_type) {
-        Some((value, _)) => Ok(value),
-        None => invalid_integer(serial_type),
-    }
-}
-
 /// The integer of an integer `serial_type` at the start of `buf`, and its
 /// number of data bytes. None for a serial type that is not an integer, and
-/// for a `buf` that is too short: [read_integer] gives an error in these
-/// cases. This function makes no error value, so that a caller in a hot
+/// for a `buf` that is too short: [read_value] gives an error in the second
+/// case. This function makes no error value, so that a caller in a hot
 /// loop, as the comparison of two MVCC index keys, gets no error code where
 /// it is inlined.
 #[inline(always)]
@@ -1315,22 +1307,6 @@ pub(crate) fn try_read_integer(buf: &[u8], serial_type: u8) -> Option<(i64, usiz
         9 => (1, 0),
         _ => return None,
     })
-}
-
-/// The error of [read_integer] when `serial_type` is not an integer type or
-/// the buffer is too short for it.
-#[cold]
-#[inline(never)]
-fn invalid_integer(serial_type: u8) -> Result<i64> {
-    match serial_type {
-        1 => crate::bail_corrupt_error!("Invalid 1-byte int"),
-        2 => crate::bail_corrupt_error!("Invalid 2-byte int"),
-        3 => crate::bail_corrupt_error!("Invalid 3-byte int"),
-        4 => crate::bail_corrupt_error!("Invalid 4-byte int"),
-        5 => crate::bail_corrupt_error!("Invalid 6-byte int"),
-        6 => crate::bail_corrupt_error!("Invalid 8-byte int"),
-        _ => crate::bail_corrupt_error!("Invalid serial type for integer"),
-    }
 }
 
 /// Reads varint integer from the buffer.

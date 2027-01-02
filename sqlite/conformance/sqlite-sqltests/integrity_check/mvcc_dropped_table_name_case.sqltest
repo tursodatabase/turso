@@ -1,0 +1,40 @@
+@database :temp:
+@skip-file-if sqlite "MVCC is not supported in SQLite"
+
+# In MVCC mode the pages of a dropped table stay allocated until the next
+# checkpoint, and integrity_check must know them. DROP TABLE did not record the
+# root pages of the indexes when the table name in the statement had an
+# upper-case letter, so integrity_check reported "Page 4: never used".
+
+test mvcc-integrity-check-after-drop-of-table-with-upper-case-name {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE T1(id INTEGER PRIMARY KEY, b TEXT UNIQUE);
+    CREATE INDEX i2 ON T1(b, id);
+    INSERT INTO T1 VALUES (1, 'x');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    DROP TABLE T1;
+    PRAGMA integrity_check;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    PRAGMA integrity_check;
+}
+expect {
+    mvcc
+    0|0|0
+    ok
+    0|0|0
+    ok
+}
+
+test mvcc-integrity-check-after-drop-with-other-case-than-create {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, b TEXT UNIQUE);
+    INSERT INTO t1 VALUES (1, 'x');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    DROP TABLE T1;
+    PRAGMA integrity_check;
+}
+expect {
+    mvcc
+    0|0|0
+    ok
+}

@@ -31,7 +31,9 @@ use crate::{
             emit_non_from_clause_subqueries_for_phase,
         },
         values::emit_values,
-        window::{emit_window_flush, EmitWindow},
+        window::{
+            emit_computed_frame_offsets, emit_constant_frame_offsets, emit_window_flush, EmitWindow,
+        },
         ProgramBuilder, Resolver,
     },
     vdbe::{insn::Insn, BranchOffset},
@@ -293,6 +295,7 @@ fn emit_query_loops<'a>(
         emit_explain!(program, false, crate::translate::eqp::EqpDetail::DistinctOn);
     }
 
+    emit_constant_frame_offsets(program, plan, &t_ctx.resolver)?;
     let end_label = program.allocate_label();
     init_limit(
         program,
@@ -302,6 +305,7 @@ fn emit_query_loops<'a>(
         &plan.query_destination,
         end_label,
     )?;
+    emit_computed_frame_offsets(program, t_ctx, plan)?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {
@@ -456,7 +460,7 @@ pub(in crate::translate) fn emit_materialized_build_inputs(
     for table in plan.table_references.joined_tables().iter() {
         if let Operation::HashJoin(hash_join_op) = &table.op {
             let build_table = &plan.table_references.joined_tables()[hash_join_op.build_table_idx];
-            hash_tables_to_keep_open.set(build_table.internal_id.into())?;
+            hash_tables_to_keep_open.set(program.hash_join_table_id(build_table.internal_id))?;
         }
     }
 
@@ -1007,12 +1011,6 @@ fn build_materialized_build_input_plan(
         // because those tables are available during probe loops. Use the broader "included"
         // set when deciding which WHERE terms can be evaluated inside the materialization.
         term.consumed = !included_tables.contains_all_set_bits_of(&mask);
-        // A literal true replaces each term that the subplan cannot evaluate. Such a term
-        // can use a subquery that is left out of the subplan below, and looking it up
-        // there would fail.
-        if term.consumed {
-            term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
-        }
     }
 
     // Clone table references and then "sanitize" each access method so that
@@ -1142,6 +1140,15 @@ fn build_materialized_build_input_plan(
             );
         }
     }
+    // A literal true replaces each term that the subplan does not evaluate. Such a term
+    // can use a subquery that is left out of the subplan below, and looking it up there
+    // would fail. The term can prove the predicate of a partial index that the subplan
+    // reads, so the loop above needs the term itself.
+    for term in where_clause.iter_mut().filter(|term| term.consumed) {
+        // This subplan does not emit the term, because it is consumed.
+        // ast-grep-ignore: no-untyped-node-after-typing
+        term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
+    }
 
     let build_internal_id = plan.table_references.joined_tables()[build_table_idx].internal_id;
     let result_columns = match mode {
@@ -1240,6 +1247,7 @@ fn build_materialized_build_input_plan(
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,

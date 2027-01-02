@@ -17,9 +17,9 @@ use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
-    expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
-    QueryBindContext, WalkControl,
+    bind_and_rewrite_expr, bind_names_and_subqueries, bind_typed_window_clause,
+    column_reference_name, contains_over_clause, expr_is_volatile, expr_vector_size,
+    skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, QueryBindContext, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::insert::expr_contains_subquery;
@@ -30,7 +30,8 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
-    break_predicate_at_and_boundaries, parse_limit, parse_where,
+    break_predicate_at_and_boundaries, check_window_base, find_named_window, parse_limit,
+    parse_where,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::subquery::{bind_subqueries_from_values, plan_bound_query};
@@ -165,6 +166,30 @@ pub(super) fn assign_insert_source(
         assign(&mut column.expr, position)?;
         column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
+    Ok(())
+}
+
+/// Casts the one value of `plan`, a SELECT of one value without FROM, to the type of
+/// `target`, with the typer. Example: the value of the PL/pgSQL assignment `NEW.n := '7'`
+/// becomes 7 for an int4 column.
+pub(super) fn assign_query_value(
+    plan: &mut Plan,
+    target: &crate::dialect::AssignTarget<'_>,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    let Plan::Select(select) = plan else {
+        unreachable!("the value of an assignment is a SELECT of one value");
+    };
+    let SelectPlan {
+        result_columns,
+        table_references,
+        ..
+    } = &mut **select;
+    let [column] = result_columns.as_mut_slice() else {
+        unreachable!("the value of an assignment is a SELECT of one value");
+    };
+    typing.coerce_to_column(&mut column.expr, target, Some(&*table_references))?;
+    column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     Ok(())
 }
 
@@ -571,6 +596,18 @@ fn finish_compound_binding(
     last.non_from_clause_subqueries
         .extend(query.subqueries.into_inner());
 
+    // PostgreSQL merges the arms of a UNION ALL into one query and forgets their WINDOW clauses,
+    // but not of an arm that calls a window function.
+    for arm in left.iter_mut().map(|(arm, _)| arm).chain([&mut *last]) {
+        let calls_window = arm
+            .bound_clauses
+            .as_ref()
+            .is_some_and(|clauses| !clauses.windows.is_empty());
+        if !calls_window {
+            arm.constant_frame_offsets.clear();
+        }
+    }
+
     // ORDER BY names can come from any arm of a compound SELECT.
     let all_plans: Vec<&SelectPlan> = left
         .iter()
@@ -752,6 +789,7 @@ fn bind_expanded_select(
         },
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
@@ -800,6 +838,21 @@ fn bind_expanded_select(
         allows_aggregates: true,
         ..*outer_scope
     };
+
+    if resolver.facts().names.checks_window_clause {
+        bind_typed_window_clause(
+            &mut plan.table_references,
+            &query,
+            &BindScope {
+                clause: SubqueryOrigin::SelectList,
+                computes_aggregates: true,
+                ..*scope
+            },
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
 
     bind_result_columns(
         columns,
@@ -1011,6 +1064,17 @@ fn bind_select_clauses(
                     &*resolver.catalog.dialect,
                 )?;
                 if is_copy {
+                    // SQLite reports this later, when it codes the query.
+                    if resolver.facts().names.binding_stops_at_first_error
+                        && contains_over_clause(expr)
+                    {
+                        return Err(resolver.catalog.dialect.refusal_error(
+                            Refusal::WindowCallNotAllowed {
+                                alias: None,
+                                clause: Some("GROUP BY"),
+                            },
+                        ));
+                    }
                     complete_copy_of_result_column(expr, &plan, resolver)?;
                     crate::translate::expr::check_result_column_reads_no_aggregate(expr, &query)?;
                 } else {
@@ -1029,7 +1093,7 @@ fn bind_select_clauses(
                                 crate::dialect::ExprClauseKind::SortOrGroup,
                             ),
                             aliases: names.aliases,
-                            alias_is_result_column: names.alias_is_result_column,
+                            output_name_clause: names.by_output_name.then_some("GROUP BY"),
                             hides_enclosing_queries: names.hides_enclosing_queries,
                             ..*scope
                         },
@@ -1125,9 +1189,11 @@ fn bind_select_clauses(
         subqueries,
         aggregates,
         windows,
+        constant_frame_offsets,
         codegen_error,
         ..
     } = query;
+    plan.constant_frame_offsets = constant_frame_offsets.into_inner();
     plan.non_from_clause_subqueries = subqueries.into_inner();
     plan.aggregates = aggregates.into_inner();
     let (windows, _) = windows.into_inner();
@@ -1424,12 +1490,7 @@ pub(super) fn plan_bound_select(
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
                 .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
-                .chain(windows.iter().flat_map(|window| {
-                    window
-                        .partition_by
-                        .iter()
-                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-                })),
+                .chain(windows.iter().flat_map(Window::exprs)),
         )?;
         plan.non_from_clause_subqueries.retain(|subquery| {
             subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
@@ -1517,12 +1578,7 @@ pub(super) fn plan_bound_select(
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
                 .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
-                .chain(windows.iter().flat_map(|window| {
-                    window
-                        .partition_by
-                        .iter()
-                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-                })),
+                .chain(windows.iter().flat_map(Window::exprs)),
         )?;
         plan.non_from_clause_subqueries.retain(|subquery| {
             read.get(subquery.internal_id)
@@ -1620,7 +1676,12 @@ fn bind_result_columns(
                         (None, Some(name.into_compact_string()), written_name)
                     }
                     Some(ast::As::ReplacedColumnName(name)) => {
-                        (None, None, Some(name.into_compact_string()))
+                        let name = name.into_compact_string();
+                        (
+                            None,
+                            resolver.typing.replaced_column_name(&name),
+                            Some(name),
+                        )
                     }
                     None => {
                         // A dialect can name a column without a name after a
@@ -1664,7 +1725,8 @@ fn bind_result_columns(
     Ok(())
 }
 /// The named windows of `window_clause` that a result column or an ORDER BY
-/// term of the query uses, with their bases resolved.
+/// term of the query uses, with their bases resolved. All of them for a dialect
+/// that checks the whole clause ([bind_typed_window_clause]).
 ///
 /// [bind_expanded_select] is on the stack one time for each level of nested
 /// subquery. This function is not inlined, so that its values are not in that
@@ -1699,44 +1761,34 @@ fn bind_window_clause(
                 )
             })
             .collect();
+        let checks_clause = resolver.facts().names.checks_window_clause;
+        if checks_clause && named_windows.iter().any(|def| def.name == name) {
+            return Err(resolver
+                .catalog
+                .dialect
+                .refusal_error(Refusal::DuplicateWindow { name: &name }));
+        }
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar
         // only chains within the WINDOW clause, so:
         // - only EARLIER definitions are candidates, and
         // - the first definition is never chained — its base
         //   name (or a forward reference) is silently ignored,
-        //   not an error.
+        //   not an error. PostgreSQL has no such exception.
         if let Some(base) = &window_def.window.base {
-            if !named_windows.is_empty() {
-                let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
-                let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-                    return Err(crate::LimboError::UndefinedObject {
-                        kind: "window",
-                        name: base_name.to_string(),
-                    });
-                };
-                if !window_def.window.partition_by.is_empty() {
-                    crate::bail_parse_error!(
-                        "cannot override PARTITION clause of window: {}",
-                        base_name
-                    );
-                }
+            if checks_clause || !named_windows.is_empty() {
+                let base_def = find_named_window(base, &named_windows, resolver)?;
                 let base_bound = base_def
                     .bound
                     .as_ref()
                     .expect("named defs retain bound until function resolution");
-                if !base_bound.order_by.is_empty() && !order_by.is_empty() {
-                    crate::bail_parse_error!(
-                        "cannot override ORDER BY clause of window: {}",
-                        base_name
-                    );
-                }
-                if base_def.user_frame_clause.is_some() {
-                    crate::bail_parse_error!(
-                        "cannot override frame specification of window: {}",
-                        base_name
-                    );
-                }
+                check_window_base(
+                    base_def,
+                    !base_bound.order_by.is_empty(),
+                    &window_def.window,
+                    false,
+                    resolver,
+                )?;
                 partition_by.clone_from(&base_bound.partition_by);
                 if order_by.is_empty() {
                     order_by.clone_from(&base_bound.order_by);
@@ -1752,6 +1804,9 @@ fn bind_window_clause(
             }),
             names_bound: false,
         });
+    }
+    if resolver.facts().names.checks_window_clause {
+        return Ok(named_windows);
     }
     // SQLite resolves the names in a named window only when a call uses
     // the window: sqlite3WindowUpdate copies the window into the call,
@@ -1968,6 +2023,7 @@ fn bind_values(
         distinctness: Distinctness::NonDistinct,
         values,
         window: None,
+        constant_frame_offsets: vec![],
         non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,
@@ -2123,12 +2179,13 @@ fn validate_expr_correct_column_counts(
 /// Binds an ORDER BY or DISTINCT ON term, like SQLite's resolveOrderGroupBy.
 /// In SQLite a term that is only a name, ignoring COLLATE, is a result alias
 /// before it is a column, and a name in any other term is a column before it
-/// is an alias. In PostgreSQL only a term that is only a name can name an
-/// alias. A term that is a column number is a copy of a bound result column,
-/// so it is not bound again.
+/// is an alias. In PostgreSQL only a term that is only a name can name a
+/// result column, by its alias or by the name that it has without one. A term
+/// that is a column number is a copy of a bound result column, so it is not
+/// bound again.
 fn bind_sort_term(
     expr: &mut ast::Expr,
-    clause: &str,
+    clause: &'static str,
     plan: &mut SelectPlan,
     scope: &BindScope,
     resolver: &Resolver,
@@ -2144,13 +2201,12 @@ fn bind_sort_term(
         complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
-    check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
     let is_name = sort_term_is_name(expr, resolver);
     let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
     let scope = BindScope {
         aliases: names.aliases,
         aliases_before_columns: is_name,
-        alias_is_result_column: names.alias_is_result_column,
+        output_name_clause: names.by_output_name.then_some(clause),
         hides_enclosing_queries: names.hides_enclosing_queries,
         completion: crate::translate::expr::FinishMode::Place(
             crate::dialect::ExprClauseKind::SortOrGroup,
@@ -2196,11 +2252,11 @@ pub(super) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
 /// The names that a term of a clause can read besides the FROM clause, as
 /// [BindScope] fields.
 pub(super) struct ClauseNames<'a> {
-    /// The result columns whose aliases the term can name.
+    /// The result columns that the term can name.
     pub(super) aliases: &'a [ResultSetColumn],
-    /// A term that names an alias is the result column itself, not a copy.
-    /// See [ResultAliases::WholeTerm].
-    alias_is_result_column: bool,
+    /// The term names a result column as in [ResultAliases::WholeTerm]. See
+    /// [BindScope::output_name_clause].
+    by_output_name: bool,
     /// The term cannot name the enclosing queries.
     pub(super) hides_enclosing_queries: bool,
 }
@@ -2221,7 +2277,7 @@ pub(super) fn clause_visibility<'a>(
     };
     ClauseNames {
         aliases,
-        alias_is_result_column: visibility.result_aliases == ResultAliases::WholeTerm,
+        by_output_name: visibility.result_aliases == ResultAliases::WholeTerm,
         hides_enclosing_queries: !visibility.enclosing_queries,
     }
 }
@@ -2429,32 +2485,6 @@ fn check_order_by_of_distinct_is_in_select_list(
         .dialect
         .checks()
         .check_distinct_order_by(&terms_are_result_columns)
-}
-
-fn check_sort_name_is_one_output_column(
-    expr: &ast::Expr,
-    clause: &str,
-    plan: &SelectPlan,
-    resolver: &Resolver,
-) -> Result<()> {
-    let dialect = &resolver.catalog.dialect;
-    let aliases = dialect.clause_scope(ClauseKind::OrderBy).result_aliases;
-    if aliases != ResultAliases::WholeTerm {
-        return Ok(());
-    }
-    let Some((name, indexes)) = result_columns_with_name(expr, plan, resolver) else {
-        return Ok(());
-    };
-    if let Some((&first, others)) = indexes.split_first() {
-        let first = &plan.result_columns[first].expr;
-        if others
-            .iter()
-            .any(|&other| !exprs_are_equivalent(first, &plan.result_columns[other].expr))
-        {
-            crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {

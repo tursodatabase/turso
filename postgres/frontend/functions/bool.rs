@@ -182,7 +182,7 @@ fn bool_accum_inv(call: &Call<'_>) -> Result<Value> {
             state.aggtrue -= 1;
         }
     }
-    Ok(Value::Null)
+    Ok(datum::state_pointer())
 }
 
 fn bool_alltrue(call: &Call<'_>) -> Result<Value> {
@@ -337,6 +337,10 @@ mod tests {
             let port = implementation(row.oid).unwrap();
             port(&Call::new(&Site::DIRECT, &session, args).in_aggregate(&state)).unwrap()
         };
+        // NULL means that the function cannot take the row out.
+        let take_out = |value| {
+            assert_ne!(call("bool_accum_inv", &[Value::Null, value]), Value::Null);
+        };
         let results = || {
             (
                 call("bool_alltrue", &[Value::Null]),
@@ -349,15 +353,15 @@ mod tests {
         assert_eq!(results(), (TRUE, TRUE));
         call("bool_accum", &[Value::Null, FALSE]);
         assert_eq!(results(), (FALSE, TRUE));
-        call("bool_accum_inv", &[Value::Null, TRUE]);
+        take_out(TRUE);
         call("bool_accum", &[Value::Null, Value::Null]);
         assert_eq!(results(), (FALSE, FALSE));
-        call("bool_accum_inv", &[Value::Null, FALSE]);
+        take_out(FALSE);
         // Only a NULL is in the frame.
         assert_eq!(results(), (Value::Null, Value::Null));
         call("bool_accum", &[Value::Null, TRUE]);
         assert_eq!(results(), (TRUE, TRUE));
-        call("bool_accum_inv", &[Value::Null, Value::Null]);
+        take_out(Value::Null);
         call("bool_accum", &[Value::Null, TRUE]);
         assert_eq!(results(), (TRUE, TRUE));
     }

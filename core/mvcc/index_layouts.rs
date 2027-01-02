@@ -13,9 +13,6 @@ use crate::types::IndexInfo;
 /// A root is a root page, or the MVCC id of an index that no checkpoint has
 /// written.
 pub(super) trait IndexLayouts {
-    /// Whether an index has the B-tree `root`.
-    fn has_index(&self, root: i64) -> bool;
-
     /// The key layout of the index that has the B-tree `root`, allocated in
     /// `alloc`. None if no index has it.
     fn index_key_layout_in<A: ConcurrentAllocator>(
@@ -24,15 +21,18 @@ pub(super) trait IndexLayouts {
         alloc: A,
     ) -> Result<Option<IndexInfo>, TryReserveError>;
 
+    /// The root and the key layout of each index that has a B-tree. The layouts are
+    /// allocated in `alloc`.
+    fn index_key_layouts_in<A: ConcurrentAllocator>(
+        &self,
+        alloc: A,
+    ) -> impl Iterator<Item = Result<(i64, IndexInfo), TryReserveError>>;
+
     /// The root of each index that has a B-tree.
     fn index_roots(&self) -> impl Iterator<Item = i64>;
 }
 
 impl IndexLayouts for Schema {
-    fn has_index(&self, root: i64) -> bool {
-        btree_indexes(self).any(|index| index.root_page == root)
-    }
-
     fn index_key_layout_in<A: ConcurrentAllocator>(
         &self,
         root: i64,
@@ -42,6 +42,16 @@ impl IndexLayouts for Schema {
             .find(|index| index.root_page == root)
             .map(|index| IndexInfo::new_from_index_in(index, alloc))
             .transpose()
+    }
+
+    fn index_key_layouts_in<A: ConcurrentAllocator>(
+        &self,
+        alloc: A,
+    ) -> impl Iterator<Item = Result<(i64, IndexInfo), TryReserveError>> {
+        btree_indexes(self).map(move |index| {
+            let layout = IndexInfo::new_from_index_in(index, alloc.clone())?;
+            Ok((index.root_page, layout))
+        })
     }
 
     fn index_roots(&self) -> impl Iterator<Item = i64> {

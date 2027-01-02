@@ -4,15 +4,16 @@
 //! Many tests use `oidvector[]`, because the ports of the two vector types
 //! were the first element functions that the array functions could call.
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::call::Site;
 use crate::functions::lsyscache::{INT2OID, INT2VECTOROID, INT4OID, OIDOID, OIDVECTOROID, TEXTOID};
 use crate::functions::oid_function_call;
 use crate::functions::session::FixedSession;
-use crate::functions::tests::{call, i, row_of, run, run_set};
+use crate::functions::tests::{call, i, row_of, run, run_set, Raised};
 
 const BYTEAOID: Oid = 17;
 const POINTOID: Oid = 600;
@@ -63,20 +64,16 @@ pub(in crate::functions) fn out_or_null(array: Value) -> Option<String> {
 }
 
 /// The SQLSTATE, the message and the DETAIL of an error.
-pub(in crate::functions) fn report(
-    result: Result<Value>,
-) -> (&'static str, String, Option<String>) {
-    match result.unwrap_err() {
-        LimboError::Dialect(error) => (error.code, error.message, error.detail),
-        other => panic!("{other:?}"),
-    }
+pub(in crate::functions) fn report(result: Result<Value>) -> (String, String, Option<String>) {
+    let error = PgError::expect(&result.unwrap_err()).clone();
+    (error.code.to_string(), error.message, error.detail)
 }
 
 /// The SQLSTATE and the message of an error that has no DETAIL.
-pub(in crate::functions) fn error(result: Result<Value>) -> (&'static str, String) {
-    let (code, message, detail) = report(result);
-    assert_eq!(detail, None, "{message}");
-    (code, message)
+pub(in crate::functions) fn error(result: Result<Value>) -> Raised {
+    let error = result.unwrap_err();
+    assert_eq!(PgError::expect(&error).detail, None, "{error}");
+    error.into()
 }
 
 /// Whether an array has a null bitmap. The second word of `array_send` on
@@ -222,7 +219,7 @@ fn array_in_refuses_a_malformed_literal() {
         assert_eq!(
             report(try_array(text, INT4OID)),
             (
-                "22P02",
+                "22P02".to_string(),
                 format!("malformed array literal: \"{text}\""),
                 Some(detail.to_string())
             ),
@@ -647,9 +644,8 @@ fn the_error_of_an_element_function_with_no_port_passes_through() {
         assert_eq!(error(call("array_send", &args)).0, "0A000");
     }
     let receive = |type_id: Oid| {
-        get_type_io_data(&FixedSession::default(), type_id, IOFuncSelector::Receive)
-            .unwrap()
-            .func
+        get_type_binary_input_info(&FixedSession::default(), type_id)
+            .map_or(INVALID_OID, |(typreceive, _)| typreceive)
     };
     if let Some(element_type) = type_with_no_port(receive) {
         // One dimension with one element of four bytes.
@@ -752,7 +748,7 @@ fn array_fill() {
     assert!(!hasnull(&fill4(&[i(7), ints("{2}")]).unwrap()));
 
     let null_array = (
-        "22004",
+        "22004".to_string(),
         "dimension array or low bound array cannot be null".to_string(),
         None,
     );
@@ -760,7 +756,7 @@ fn array_fill() {
     assert_eq!(report(fill4(&[i(7), ints("{1}"), Value::Null])), null_array);
     let wrong_number = |detail: &str| {
         (
-            "2202E",
+            "2202E".to_string(),
             "wrong number of array subscripts".to_string(),
             Some(detail.to_string()),
         )
@@ -1963,70 +1959,144 @@ fn build_states() {
 }
 
 // These check the stored form, which PostgreSQL does not have.
-#[test]
-fn the_stored_form_holds_each_kind_of_value() {
-    let round_trip = |values: &[Value], element_type: Oid| {
-        let array = construct_md_array(values, &[values.len() as i32], &[1], element_type).unwrap();
-        let array = ArrayType::from_datum(&array);
-        assert_eq!(deconstruct_array(array), values);
-        for (position, value) in values.iter().enumerate() {
-            assert_eq!(array.get(position), ArrayElement::of(value));
-        }
-        array.as_bytes()[0]
-    };
-    // An integer takes the smallest width that holds all the integers.
-    assert_eq!(round_trip(&[i(-128), Value::Null, i(127)], INT4OID), 1);
-    assert_eq!(round_trip(&[i(-129), i(0)], INT4OID), 2);
-    assert_eq!(round_trip(&[i(0), i(40000)], INT4OID), 4);
-    assert_eq!(round_trip(&[i(i64::MIN), i(i64::MAX)], 20), 8);
-    assert_eq!(
-        round_trip(
-            &[datum::float8(1.5), Value::Null, datum::float8(-0.0)],
-            FLOAT8OID
-        ),
-        9
-    );
-    assert_eq!(
-        round_trip(
-            &[
-                datum::text("a"),
-                Value::Null,
-                datum::text(""),
-                datum::text("häagen")
-            ],
-            TEXTOID
-        ),
-        10
-    );
-    assert_eq!(
-        round_trip(
-            &[
-                datum::bytea(vec![0, 1]),
-                Value::Null,
-                datum::bytea(Vec::new())
-            ],
-            BYTEAOID
-        ),
-        11
-    );
-    // A type whose values do not all have one form.
-    assert_eq!(
-        round_trip(
-            &[
-                i(1),
-                datum::float8(2.5),
-                Value::Null,
-                datum::text("x"),
-                datum::bytea(vec![7])
-            ],
-            TEXTOID
-        ),
-        12
-    );
-    // No element is stored for an array of NULLs.
-    assert_eq!(round_trip(&[Value::Null, Value::Null], INT4OID), 0);
 
-    // A NaN keeps its bits.
-    let array = construct_array(&[datum::float8(f64::NAN)], FLOAT8OID).unwrap();
-    assert!(ArrayType::from_datum(&array).get(0).float().is_nan());
+/// The bytes that the module documentation specifies.
+#[test]
+fn the_stored_form_has_the_documented_bytes() {
+    let stored = |values: &[Value], element_type: Oid| {
+        hex(&construct_md_array(values, &[values.len() as i32], &[1], element_type).unwrap())
+    };
+    // The form, ndim, the element type, the length, the lower bound, the null bitmap, the elements.
+    let cases: [(&[Value], Oid, &str); 14] = [
+        (
+            &[i(1), Value::Null, i(300)],
+            INT4OID,
+            "03 81 17000000 03000000 01000000 05 0100 2c01",
+        ),
+        (
+            &[i(-1), i(127)],
+            INT4OID,
+            "01 01 17000000 02000000 01000000 ff 7f",
+        ),
+        (&[i(200)], INT4OID, "02 01 17000000 01000000 01000000 c8"),
+        (
+            &[i(40000)],
+            INT4OID,
+            "04 01 17000000 01000000 01000000 409c",
+        ),
+        (
+            &[i(-40000)],
+            INT4OID,
+            "05 01 17000000 01000000 01000000 c063ffff",
+        ),
+        (
+            &[i(4294967295_i64)],
+            20,
+            "06 01 14000000 01000000 01000000 ffffffff",
+        ),
+        (
+            &[i(4294967296_i64)],
+            20,
+            "07 01 14000000 01000000 01000000 0000000001000000",
+        ),
+        (
+            &[datum::float8(1.5)],
+            FLOAT8OID,
+            "08 01 bd020000 01000000 01000000 0000c03f",
+        ),
+        (
+            &[datum::float8(0.1)],
+            FLOAT8OID,
+            "09 01 bd020000 01000000 01000000 9a9999999999b93f",
+        ),
+        (
+            &[datum::text("ab"), Value::Null, datum::text("c")],
+            TEXTOID,
+            "0a 81 19000000 03000000 01000000 05 02000000 03000000 616263",
+        ),
+        (
+            &[datum::bytea(vec![1]), datum::bytea(vec![2, 3])],
+            BYTEAOID,
+            "0b 01 11000000 02000000 01000000 01000000 03000000 010203",
+        ),
+        (
+            &[
+                datum::bytea(vec![1, 2]),
+                Value::Null,
+                datum::bytea(vec![3, 4]),
+            ],
+            BYTEAOID,
+            "0c 81 11000000 03000000 01000000 05 02000000 01020304",
+        ),
+        (
+            &[Value::Null],
+            INT4OID,
+            "00 81 17000000 01000000 01000000 00",
+        ),
+        (&[], INT4OID, "00 00 17000000"),
+    ];
+    for (values, element_type, bytes) in cases {
+        assert_eq!(
+            stored(values, element_type),
+            format!("\\x{}", bytes.replace(' ', "")),
+            "{values:?}"
+        );
+    }
+}
+
+/// An element is found from each start, also on both sides of a word of the null bitmap.
+#[test]
+fn an_array_with_nulls_gives_each_element() {
+    let values: Vec<Value> = (0..200)
+        .map(|n| match n % 3 == 0 || n / 64 == 1 {
+            true => Value::Null,
+            false => datum::text(n.to_string()),
+        })
+        .collect();
+    let array = construct_md_array(&values, &[200], &[1], TEXTOID).unwrap();
+    let array = ArrayType::from_datum(&array);
+    assert_eq!(deconstruct_array(array), values);
+    for start in 0..200 {
+        assert_eq!(array.get(start).to_value(), values[start]);
+        for skip in 0..200 - start {
+            let mut elements = array.iter();
+            elements.nth(start);
+            let element = elements.nth(skip).map(ArrayElement::to_value);
+            assert_eq!(element.as_ref(), values.get(start + 1 + skip));
+        }
+    }
+}
+
+/// The sizes in the table of the module documentation.
+#[test]
+fn the_stored_form_has_the_documented_sizes() {
+    let size = |element: Value, element_type: Oid| {
+        let array = construct_array(&vec![element; 1000], element_type).unwrap();
+        datum::get_bytea(&array).len()
+    };
+    assert_eq!(size(i(99), INT4OID), 1014);
+    assert_eq!(size(i(99), 20), 1014);
+    assert_eq!(size(datum::text("12345"), TEXTOID), 9014);
+    assert_eq!(size(datum::float8(0.1), FLOAT8OID), 8014);
+    assert_eq!(size(datum::bytea(vec![1; 16]), 2950), 16018);
+    assert_eq!(size(datum::float4(0.1), 700), 4014);
+
+    let size_with_nulls = |element: Value, element_type: Oid| {
+        let mut values = vec![Value::Null; 1000];
+        values[..100].fill(element);
+        let array = construct_md_array(&values, &[1000], &[1], element_type).unwrap();
+        datum::get_bytea(&array).len()
+    };
+    assert_eq!(size_with_nulls(i(1_000_000), INT4OID), 539);
+    assert_eq!(size_with_nulls(datum::text("12345"), TEXTOID), 1039);
+}
+
+#[test]
+fn a_nan_in_an_array_keeps_its_bits() {
+    // PostgreSQL shows the sign too: `array_send(ARRAY[-('NaN'::float8)])`.
+    for nan in [f64::NAN, -f64::NAN] {
+        let array = construct_array(&[datum::float8(nan)], FLOAT8OID).unwrap();
+        let element = ArrayType::from_datum(&array).get(0).float();
+        assert_eq!(element.to_bits(), nan.to_bits());
+    }
 }

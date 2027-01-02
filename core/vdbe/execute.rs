@@ -1,11 +1,10 @@
 use crate::alloc::{
-    DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
+    DropSpareRoom, DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
-use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
-use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
-use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
+use crate::dialect::{ScalarFuncContext, StatementTimes};
+use crate::function::{AccumulatorFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
 use crate::mvcc::database::{
@@ -15,15 +14,14 @@ use crate::mvcc::MvccClock;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::numeric::Numeric;
 use crate::schema::alter_table::{
-    rename_identifiers, rewrite_check_expr_table_refs,
-    rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
-    rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
-    rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_select_table_refs, rewrite_trigger_table_refs, rewrite_view_sql_for_column_rename,
+    rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_table_refs,
+    rewrite_view_for_table_rename, rewrite_view_sql_for_column_rename, table_qualifiers,
     RewrittenView,
 };
-use crate::schema::ident::{Ident, IdentRules};
-use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
+use crate::schema::ident::Ident;
+use crate::schema::{
+    ForeignKey, Index, Schema, SqliteTriggerData, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME,
+};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -39,6 +37,7 @@ use crate::storage::pager::{
 };
 use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
+use crate::translate::schema::sqlite_schema_alter_text::exec_alter_table_function;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_immutable_iter, compare_record, AsValueRef, Extendable,
@@ -49,18 +48,16 @@ use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitesp
 use crate::vdbe::affinity::{
     apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
 };
-use crate::vdbe::hash_table::{
-    HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
-};
+use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltError, HaltOutcome, InsertFlags, Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
     record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
-    OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -82,11 +79,7 @@ use crate::{
     TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
-    error::{
-        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
-        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
-        SQLITE_ERROR, SQLITE_FULL,
-    },
+    error::{ErrorAction, LimboError},
     function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
     translate::emitter::TransactionMode,
 };
@@ -151,7 +144,7 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, ForeignKeyClause, Name, QualifiedName};
+use crate::ast::{self, Name, QualifiedName};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -166,10 +159,10 @@ use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
     json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
-    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
-    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
-    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
+    json::json_error_position, json::json_extract, json::json_object, json::json_patch,
+    json::json_quote, json::json_remove, json::json_text_from_agg_elements, json::json_type,
+    json::jsonb, json::jsonb_from_agg_elements, json::raw_jsonb_element_len, json::Conv,
+    json::OutputVariant, json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -303,12 +296,12 @@ pub(super) fn op_add(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Add { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_add(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_add)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_add,
+        Value::exec_add,
+    )
 }
 
 pub(super) fn op_subtract(
@@ -319,12 +312,12 @@ pub(super) fn op_subtract(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Subtract { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_sub(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_subtract)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_sub,
+        Value::exec_subtract,
+    )
 }
 
 pub(super) fn op_multiply(
@@ -335,12 +328,44 @@ pub(super) fn op_multiply(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Multiply { lhs, rhs, dest }, insn);
-    if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_mul(r)) {
-        state.registers.set_numeric(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_multiply)
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_mul,
+        Value::exec_multiply,
+    )
+}
+
+pub(super) fn op_divide(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(Divide { lhs, rhs, dest }, insn);
+    op_arithmetic(
+        state,
+        [*lhs, *rhs, *dest],
+        Numeric::checked_div,
+        Value::exec_divide,
+    )
+}
+
+/// The body of Add, Subtract, Multiply and Divide.
+#[inline(always)]
+fn op_arithmetic(
+    state: &mut ProgramState,
+    [lhs, rhs, dest]: [usize; 3],
+    numbers: fn(Numeric, Numeric) -> Option<Numeric>,
+    exec: fn(&Value, &Value) -> Value,
+) -> InsnResult {
+    let Some(result) = numeric_operands(state, lhs, rhs).and_then(|(l, r)| numbers(l, r)) else {
+        return op_arithmetic_slow(state, lhs, rhs, dest, exec);
+    };
+    state.registers.set_numeric(dest, result);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Arithmetic for every operand pair the fast path of the opcode does not
@@ -385,24 +410,6 @@ fn integer_operands(state: &ProgramState, lhs: usize, rhs: usize) -> Option<(i64
         ) => Some((*l, *r)),
         _ => None,
     }
-}
-
-pub(super) fn op_divide(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(Divide { lhs, rhs, dest }, insn);
-    // A zero divisor (NULL) and i64::MIN / -1 (a float quotient) stay on
-    // the slow path, which handles them like every other operand mix.
-    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_div(r)) {
-        state.registers.set_int(*dest, result);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_divide)
 }
 
 pub(super) fn op_drop_index(
@@ -885,8 +892,7 @@ pub(super) fn op_move(
     let dest_reg = *dest_reg;
     let count = *count;
     for i in 0..count {
-        state.registers.swap(source_reg + i, dest_reg + i);
-        state.registers.set_null(source_reg + i);
+        state.registers.move_register(source_reg + i, dest_reg + i);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -910,27 +916,23 @@ pub(super) fn op_if_pos(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(n)) if *n > 0 => {
-            state.pc = target_pc.as_offset_int();
-            if *decrement_by != 0 {
-                state.registers.set_int(reg, *n - *decrement_by as i64);
-            }
-        }
-        Value::Numeric(Numeric::Integer(_)) => {
-            state.pc += 1;
-        }
-        _ => {
-            mark_unlikely();
-            return Err(LimboError::InternalError(
-                "IfPos: the value in the register is not an integer".into(),
-            )
-            .into());
-        }
+    let Some(value) = state.registers.int_mut(*reg) else {
+        return Err(if_pos_without_integer());
+    };
+    if *value > 0 {
+        *value -= *decrement_by as i64;
+        state.pc = target_pc.as_offset_int();
+    } else {
+        state.pc += 1;
     }
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    #[cold]
+    #[inline(never)]
+    fn if_pos_without_integer() -> Box<LimboError> {
+        LimboError::InternalError("IfPos: the value in the register is not an integer".into())
+            .into()
+    }
 }
 
 pub(super) fn op_not_null(
@@ -944,15 +946,10 @@ pub(super) fn op_not_null(
     if !target_pc.is_offset() {
         return Err(unresolved_branch_target(*target_pc));
     }
-    let reg = *reg;
-    let target_pc = *target_pc;
-    match &state.registers[reg].get_value() {
-        Value::Null => {
-            state.pc += 1;
-        }
-        _ => {
-            state.pc = target_pc.as_offset_int();
-        }
+    if state.registers[*reg].is_null() {
+        state.pc += 1;
+    } else {
+        state.pc = target_pc.as_offset_int();
     }
     Ok(InsnFunctionStepResult::Step)
 }
@@ -2777,10 +2774,7 @@ pub(super) fn op_make_record<C, P>(
             ))
             .into());
         }
-        let registers = &mut *state.registers.write(start_reg..start_reg + count);
-        for (register, &affinity_code) in registers.iter_mut().zip(affinity_str.as_bytes()) {
-            apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-        }
+        state.registers.apply_affinities(start_reg, affinity_str);
     }
 
     if dest_reg.wrapping_sub(start_reg) < count {
@@ -3115,16 +3109,12 @@ pub(super) fn op_prev(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Ends the program without an error.
 pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
-    err_code: usize,
-    description: &str,
-    on_error: HaltAction,
-    constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
     let mv_store = state.mv_store(connection).cloned();
@@ -3132,76 +3122,6 @@ pub(crate) fn halt(
     // halt() runs while the statement is still stepping, so it is always
     // counted in n_active_root_statements here.
     let can_autocommit_now = state.can_autocommit_now(connection, true);
-
-    if err_code > 0 {
-        vtab_rollback_all(connection)?;
-    }
-
-    // RAISE(IGNORE) signals the parent to skip the current row
-    if on_error == HaltAction::Ignore {
-        // RAISE(IGNORE) is not an error: the frame unwinds, but everything
-        // the trigger wrote before the RAISE is kept. Stage index-method
-        // writes now, exactly like the normal trigger-subprogram halt
-        // below, so the kept base rows keep their index entries too.
-        if program.is_trigger_subprogram() {
-            return_if_io!(state, index_method_stage_statement_all(state));
-        }
-
-        return Err(LimboError::RaiseIgnore.into());
-    }
-
-    let constraint_error = match err_code {
-        0 => None,
-        SQLITE_CONSTRAINT_PRIMARYKEY
-        | SQLITE_CONSTRAINT_UNIQUE
-        | SQLITE_CONSTRAINT_CHECK
-        | SQLITE_CONSTRAINT_NOTNULL
-        | SQLITE_CONSTRAINT_FOREIGNKEY
-        | SQLITE_CONSTRAINT_TRIGGER => Some(build_constraint_violation_error(
-            program,
-            state,
-            constraint_info,
-            err_code,
-            description,
-        )),
-        SQLITE_FULL => Some(LimboError::DatabaseFull),
-        // SQLITE_ERROR is a generic error (e.g. ALTER TABLE validation), not a constraint.
-        // SqlError displays bare like sqlite3_errmsg and abort() doesn't apply
-        // ON CONFLICT resolution to it.
-        SQLITE_ERROR => Some(LimboError::SqlError(description.to_string())),
-        _ => Some(LimboError::Constraint(format!(
-            "undocumented halt error code {description}"
-        ))),
-    };
-
-    if let Some(error) = constraint_error {
-        // The error carries the action of the Halt, and the program that
-        // aborts applies it (see `LimboError::error_action`). A FAIL error
-        // keeps the changes made before it, unless a foreign key violation
-        // replaces it, and the dispatch loop commits them in autocommit mode
-        // (see `Program::finish_pending_fail`).
-        let error = match (on_error, error) {
-            // A failed constraint keeps its action in the violation, so that
-            // the caller sees the same error whatever the conflict resolution
-            // is.
-            (HaltAction::Error(action), LimboError::ConstraintViolation(mut violation)) => {
-                violation.error_action = action;
-                LimboError::ConstraintViolation(violation)
-            }
-            (HaltAction::Error(action), error) => {
-                turso_assert!(
-                    action == ErrorAction::Abort,
-                    "only a constraint halt carries FAIL or ROLLBACK"
-                );
-                error
-            }
-            // A RAISE error (a trigger constraint, or an error outside a
-            // trigger).
-            (HaltAction::Raise(action), error) => LimboError::Raise(action, Box::new(error)),
-            (HaltAction::Ignore, _) => unreachable!("RAISE(IGNORE) returns above"),
-        };
-        return Err(error.into());
-    }
 
     tracing::trace!(
         "halt(auto_commit={}, can_autocommit_now={})",
@@ -3323,59 +3243,6 @@ pub(crate) fn halt(
         }
         Ok(InsnFunctionStepResult::Done)
     }
-}
-
-fn build_constraint_violation_error(
-    program: &Program,
-    state: &ProgramState,
-    info: Option<&ConstraintInfo>,
-    err_code: usize,
-    description: &str,
-) -> LimboError {
-    let (kind, message) = match err_code {
-        SQLITE_CONSTRAINT_PRIMARYKEY => (
-            ConstraintKind::PrimaryKey,
-            format!("UNIQUE constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_UNIQUE => (
-            ConstraintKind::Unique,
-            format!("UNIQUE constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_CHECK => (
-            ConstraintKind::Check,
-            format!("CHECK constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_NOTNULL => (
-            ConstraintKind::NotNull,
-            format!("NOT NULL constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_FOREIGNKEY => (ConstraintKind::ForeignKey, description.to_string()),
-        SQLITE_CONSTRAINT_TRIGGER => (ConstraintKind::Trigger, description.to_string()),
-        _ => (ConstraintKind::Other, description.to_string()),
-    };
-    let mut violation = ConstraintViolation::new(kind, message);
-    if let Some(info) = info {
-        violation.kind = info.kind;
-        violation.table_name = Some(info.table_name.as_str().to_string());
-        violation.constraint_name.clone_from(&info.constraint_name);
-        violation.index.clone_from(&info.index);
-        violation.column_names = info
-            .column_names
-            .iter()
-            .map(|name| name.as_str().to_string())
-            .collect();
-        if !program.hides_constraint_values {
-            violation.values = info
-                .violation_regs
-                .iter()
-                .map(|&reg| state.registers[reg as usize].get_value().clone())
-                .collect();
-            violation.row_values = info.row_values;
-        }
-        violation.foreign_key = info.foreign_key.as_deref().cloned();
-        violation.existing_row = program.checks_existing_rows;
-    }
-    LimboError::ConstraintViolation(Box::new(violation))
 }
 
 /// Call xCommit on all virtual tables that participated in the current transaction.
@@ -3679,34 +3546,12 @@ pub(super) fn op_halt(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        Halt {
-            constraint_info,
-            err_code,
-            description,
-            on_error,
-            description_reg,
-        },
-        insn
-    );
-    // If description_reg is set, read the error message from that register at runtime
-    // (used by RAISE with expression-based error messages). Each statement
-    // ends with a Halt, so the static description is borrowed, not copied.
-    let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
-    } else {
-        std::borrow::Cow::Borrowed(description.as_str())
-    };
-    halt(
-        program,
-        state,
-        connection,
-        pager,
-        *err_code,
-        &desc,
-        *on_error,
-        constraint_info.as_deref(),
-    )
+    load_insn!(Halt { outcome }, insn);
+    match outcome {
+        HaltOutcome::Done(_) => halt(program, state, connection, pager),
+        HaltOutcome::SkipRow => halt_and_skip_row(program, state),
+        HaltOutcome::Fail(error) => halt_with_error(program, state, connection, error),
+    }
 }
 
 pub(super) fn op_halt_if_null(
@@ -3714,44 +3559,61 @@ pub(super) fn op_halt_if_null(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        HaltIfNull {
-            constraint_info,
-            target_reg,
-            err_code,
-            description,
-            on_error,
-        },
-        insn
-    );
+    load_insn!(HaltIfNull { target_reg, error }, insn);
     if matches!(state.registers[*target_reg].get_value(), Value::Null) {
-        halt(
-            program,
-            state,
-            connection,
-            pager,
-            *err_code,
-            description,
-            HaltAction::Error(*on_error),
-            constraint_info.as_deref(),
-        )
+        halt_with_error(program, state, connection, error)
     } else {
         state.pc += 1;
         Ok(InsnFunctionStepResult::Step)
     }
 }
 
-pub(super) fn op_row_security_violation(
-    _program: &Program,
-    _state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
+/// Ends a trigger program with RAISE(IGNORE), which signals the parent to skip
+/// the current row.
+fn halt_and_skip_row(program: &Program, state: &mut ProgramState) -> InsnResult {
+    state.halt_in_progress = true;
+    // RAISE(IGNORE) is not an error: the frame unwinds, but everything
+    // the trigger wrote before the RAISE is kept. Stage index-method
+    // writes now, exactly like the normal trigger-subprogram halt
+    // in `halt`, so the kept base rows keep their index entries too.
+    if program.is_trigger_subprogram() {
+        return_if_io!(state, index_method_stage_statement_all(state));
+    }
+    Err(LimboError::RaiseIgnore.into())
+}
+
+/// Ends the program with `error`. The error carries its action, and the
+/// program that aborts applies it (see `LimboError::error_action`). A FAIL
+/// error keeps the changes made before it, unless a foreign key violation
+/// replaces it, and the dispatch loop commits them in autocommit mode (see
+/// `Program::finish_pending_fail`).
+fn halt_with_error(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    error: &HaltError,
 ) -> InsnResult {
-    load_insn!(RowSecurityViolation { denial }, insn);
-    Err(LimboError::PermissionDenied(denial.clone()).into())
+    state.halt_in_progress = true;
+    vtab_rollback_all(connection)?;
+    let error = match error {
+        HaltError::Known(error) => error.clone(),
+        HaltError::Constraint {
+            info,
+            description,
+            action,
+        } => constraint_violation_error(program, state, info, description, *action),
+        HaltError::Raise {
+            message_reg,
+            action,
+            in_trigger,
+        } => {
+            let message = state.registers[*message_reg as usize].get_value();
+            LimboError::raise(message.to_string(), *action, *in_trigger)
+        }
+    };
+    Err(error.into())
 }
 
 pub(super) fn op_check_permissions(
@@ -3765,17 +3627,6 @@ pub(super) fn op_check_permissions(
     crate::translate::roles::check_relation_permissions(connection, relation)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-pub(super) fn op_not_supported(
-    _program: &Program,
-    _state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(NotSupported { message }, insn);
-    Err(LimboError::NotSupported(message.clone()).into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3823,7 +3674,7 @@ pub(super) fn op_transaction(
         Ok(result) => Ok(result),
         Err(err) => {
             state.active_op_state.clear();
-            state.stop_counting_as_reader(connection);
+            state.end_read(connection);
             Err(err)
         }
     }
@@ -4131,11 +3982,7 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
-                let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
-                turso_assert!(
-                    active_writers <= 1,
-                    "n_active_writes must be 0 or 1, got {active_writers}"
-                );
+                let connection_is_writing = conn.is_writing();
                 // One connection may have many active readers, but only one
                 // top-level writer. A second writer on the same connection is
                 // rejected before it opens transaction or savepoint state.
@@ -4145,42 +3992,31 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
+                // A statement does not count as a writer while its commit waits
+                // for I/O, but the commit must not get only a part of the
+                // changes of a second writer (see `Pager::is_committing`).
                 if statement_writes_db
                     && !conn.is_nested_stmt()
-                    && !state.is_active_write
-                    && active_writers > 0
+                    && !state.is_writing()
+                    && (connection_is_writing || (mv_store.is_none() && pager.is_committing()))
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
                     );
                 }
-                // Like SQLite's OP_Destroy, refuse to free a b-tree while another
-                // statement on this connection reads a database: its cursors
-                // would read the freed pages after they are reused. SQLite checks
-                // at the Destroy itself and undoes the statement's earlier writes
+                // `begin_read` refuses a DROP while another statement reads,
+                // and a read while a DROP is in progress. SQLite checks at the
+                // Destroy itself and undoes the statement's earlier writes
                 // with a statement journal. Turso opens none for an autocommit
                 // statement that shares its transaction with a reader, so the
-                // check is made here, before the statement writes anything.
-                // SQLite never returns to the caller in the middle of a Destroy,
-                // but Turso can suspend there for I/O, so a statement must also
-                // not start reading while a DROP is in progress. A nested
-                // statement (an index method dropping its backing tables) is
-                // part of its parent's DROP, which already passed these checks.
-                // The counts are released if this instruction fails or returns
-                // busy, so a DROP waiting on a lock does not block readers.
-                if !conn.is_nested_stmt() && !state.is_active_read {
-                    let other_readers = conn.n_active_read_statements.load(Ordering::SeqCst);
-                    let other_destroyers = conn.n_active_destroy_statements.load(Ordering::SeqCst);
-                    if (program.destroys_btree && other_readers > 0) || other_destroyers > 0 {
-                        return Err(LimboError::TableLocked.into());
-                    }
-                    conn.n_active_read_statements.fetch_add(1, Ordering::SeqCst);
-                    state.is_active_read = true;
-                    if program.destroys_btree {
-                        conn.n_active_destroy_statements
-                            .fetch_add(1, Ordering::SeqCst);
-                        state.is_active_destroy = true;
-                    }
+                // check is made here, before the statement writes anything. A
+                // nested statement (an index method dropping its backing
+                // tables) is part of its parent's DROP, which already passed
+                // these checks. The read ends if this instruction fails or
+                // returns busy, so a DROP waiting on a lock does not block
+                // readers.
+                if !conn.is_nested_stmt() && state.reading.is_none() {
+                    state.reading = Some(conn.begin_read(program.destroys_btree)?);
                 }
 
                 // Fast path: if checkpoint root publication already replaced the
@@ -4674,17 +4510,12 @@ fn op_transaction_inner(
 
                 let is_top_level_statement = !connection.is_nested_stmt();
                 if statement_writes_db && is_top_level_statement {
-                    if !state.is_active_write {
-                        let previous = connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
-                        turso_assert!(
-                            previous == 0,
-                            "starting a writer while {previous} writer(s) are already active"
-                        );
+                    if !state.is_writing() {
+                        state.writing = Some(connection.begin_write());
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
                         );
-                        state.is_active_write = true;
                         state.tx_read_only_at_start = connection.is_tx_read_only();
                         if is_main_db {
                             state.write_baseline =
@@ -4786,13 +4617,7 @@ pub(super) fn op_auto_commit(
     // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
     // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
-        let res = program.commit_txn(
-            connection,
-            pager.clone(),
-            state,
-            mv_store.as_ref(),
-            *rollback,
-        );
+        let res = program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback);
         let res = state.done_or_suspend(res);
         if matches!(
             res,
@@ -4835,9 +4660,7 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4947,13 +4770,7 @@ pub(super) fn op_auto_commit(
     // an IO yield would then fail `valid_transition` with a torn-down
     // transaction.
 
-    let res = match program.commit_txn(
-        connection,
-        pager.clone(),
-        state,
-        mv_store.as_ref(),
-        *rollback,
-    )? {
+    let res = match program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback)? {
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
@@ -4983,7 +4800,7 @@ pub(super) fn op_savepoint(
     // resume on top of pages restored by ROLLBACK TO would interleave two
     // inconsistent page states. Rejecting all three keeps the rule simple:
     // finish or reset the active writer first.
-    if !conn.is_nested_stmt() && conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+    if !conn.is_nested_stmt() && conn.is_writing() {
         return Err(LimboError::StatementsInProgress(match *op {
             SavepointOp::Begin => "cannot open savepoint",
             SavepointOp::Release => "cannot release savepoint",
@@ -5844,13 +5661,9 @@ pub(super) fn op_real_affinity(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RealAffinity { register }, insn);
-    if let Value::Numeric(Numeric::Integer(i)) = &state.registers[*register].get_value() {
-        state.registers.set_float(
-            *register,
-            Double::non_nan(*i as f64)
-                .expect("i64 passed to op_real_affinity should be a valid Double"),
-        );
-    };
+    if let Some(&mut integer) = state.registers.int_mut(*register) {
+        state.registers.set_float(*register, Double::from(integer));
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6198,11 +6011,11 @@ pub(super) enum OpSeekState {
 }
 
 pub(super) fn op_seek(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, is_index, start_reg, num_regs, target_pc) = match insn {
         Insn::SeekGE {
@@ -6287,16 +6100,7 @@ pub(super) fn op_seek(
         Insn::SeekLT { .. } => SeekOp::LT,
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
-    match seek_internal(
-        program,
-        state,
-        connection,
-        pager,
-        record_source,
-        *cursor_id,
-        is_index,
-        op,
-    ) {
+    match seek_internal(state, record_source, *cursor_id, is_index, op) {
         Ok(SeekInternalResult::Found) => {
             if op.eq_only() {
                 let cursor = state.get_cursor(*cursor_id);
@@ -6339,24 +6143,16 @@ pub(super) enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
-#[expect(clippy::too_many_arguments)]
 fn seek_internal(
-    program: &Program,
     state: &mut ProgramState,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
     record_source: RecordSource,
     cursor_id: usize,
     is_index: bool,
     op: SeekOp,
 ) -> Result<SeekInternalResult> {
-    let mv_store = connection.mv_store();
     /// wrapper so we can use the ? operator and handle errors correctly in this outer function
     fn inner(
-        _program: &Program,
         state: &mut ProgramState,
-        _pager: &Arc<Pager>,
-        _mv_store: Option<&Arc<MvStore>>,
         record_source: RecordSource,
         cursor_id: usize,
         is_index: bool,
@@ -6637,16 +6433,7 @@ fn seek_internal(
         }
     }
 
-    let result = inner(
-        program,
-        state,
-        pager,
-        mv_store.as_ref(),
-        record_source,
-        cursor_id,
-        is_index,
-        op,
-    );
+    let result = inner(state, record_source, cursor_id, is_index, op);
     if !matches!(result, Ok(SeekInternalResult::IO(..))) {
         state.seek_state = OpSeekState::Start;
     }
@@ -7669,7 +7456,8 @@ pub(crate) fn agg_payload_width(func: &AggFunc) -> Option<usize> {
 /// `take_first` is true, the caller does not use the payload again: a result
 /// that is the first payload value, as for MIN, MAX, group_concat and
 /// string_agg, moves out of the payload instead of being copied. A copy of a
-/// group_concat result copies each byte of the concatenation.
+/// group_concat result copies each byte of the concatenation. A JSON aggregate
+/// makes its result in the buffer of its first payload value.
 fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
@@ -7743,7 +7531,16 @@ fn finalize_agg_payload(
             ) {
                 Value::build_text(String::new())
             } else {
-                first_payload_value(payload, take_first)
+                let mut result = first_payload_value(payload, take_first);
+                if let Value::Text(Text {
+                    value: std::borrow::Cow::Owned(text),
+                    ..
+                }) = &mut result
+                {
+                    // The text doubled its buffer each time that it was full.
+                    text.drop_spare_room();
+                }
+                result
             }
         }
         AggFunc::Mode => {
@@ -7798,32 +7595,29 @@ fn finalize_agg_payload(
             ));
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonGroupObject | AggFunc::JsonGroupArray => {
+            let Value::Blob(elements) = &mut payload[0] else {
+                unreachable!("a JSON aggregate collects its elements in a blob")
+            };
+            if matches!(func, AggFunc::JsonGroupObject) && elements.is_empty() {
                 Value::Text(Text::json("{}".to_string()))
             } else {
-                json_from_raw_bytes_agg(data, false)?
+                json_text_from_agg_elements(elements, take_first)?
             }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonbGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonbGroupObject | AggFunc::JsonbGroupArray => {
+            let Value::Blob(elements) = first_payload_value(payload, take_first) else {
+                mark_unlikely();
+                return Err(LimboError::InternalError(
+                    "an earlier step used the elements of this JSON aggregate".to_string(),
+                ));
+            };
+            if matches!(func, AggFunc::JsonbGroupObject) && elements.is_empty() {
                 Value::Blob(json::jsonb::Jsonb::make_empty_obj(1)?.data())
             } else {
-                json_from_raw_bytes_agg(data, true)?
+                jsonb_from_agg_elements(elements)?
             }
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, false)?
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonbGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, true)?
         }
     };
 
@@ -8509,7 +8303,7 @@ pub(super) fn op_agg_inverse(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -8518,6 +8312,7 @@ pub(super) fn op_agg_inverse(
             col,
             delimiter: _,
             func,
+            restart_reg,
         },
         insn
     );
@@ -8526,6 +8321,17 @@ pub(super) fn op_agg_inverse(
         return op_window_inverse(state, *acc_reg, *col, win_func);
     }
     let func = func.expect_agg();
+    if let AggFunc::Dialect(aggregate) = func {
+        let restart_reg = restart_reg.expect("a dialect aggregate can fail to take a row out");
+        return op_agg_inverse_dialect(
+            state,
+            *acc_reg,
+            *col,
+            restart_reg.get(),
+            aggregate,
+            connection,
+        );
+    }
 
     // Run xInverse to undo a prior xStep when a row leaves the frame
     // from the left. min/max are handled separately using SQLite's
@@ -8541,6 +8347,40 @@ pub(super) fn op_agg_inverse(
     let payload = agg.payload_mut();
     inverse_agg_payload(func, arg, payload)?;
 
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// AggInverse for a dialect aggregate. When the aggregate cannot take the row out, sets
+/// `restart_reg` to 1.
+fn op_agg_inverse_dialect(
+    state: &mut ProgramState,
+    acc_reg: usize,
+    col: usize,
+    restart_reg: usize,
+    aggregate: &crate::dialect::DialectAggregate,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let times = state.times_of_statement(connection);
+    let context = crate::dialect::CallContext {
+        site: &aggregate.site,
+        connection,
+        times,
+    };
+    // Take the state out, so that we can read the arguments while we change it.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(acc_reg),
+        Register::Value(Value::Null),
+    );
+    let Register::Aggregate(AggContext::Dialect(mut group)) = accumulator else {
+        unreachable!("{accumulator:?} has no row to take out");
+    };
+    let args = &state.registers[col..col + aggregate.row_arguments()];
+    if group.0.remove(&context, args)? {
+        *state.registers.write(acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    } else {
+        state.registers.set_int(restart_reg, 1);
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -9261,39 +9101,49 @@ pub(super) fn op_agg_final(
     let func = func.expect_agg();
 
     if let AggFunc::Dialect(aggregate) = func {
-        crate::turso_assert_eq!(
-            acc_reg,
-            dest_reg,
-            "a dialect aggregate's state gives its value once"
-        );
         let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
             times,
         };
-        let accumulator = std::mem::replace(
-            &mut *state.registers.write(acc_reg),
-            Register::Value(Value::Null),
-        );
-        let mut group = match accumulator {
-            Register::Aggregate(AggContext::Dialect(group)) => group.0,
-            // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?,
-            other => unreachable!("{other:?} is not a dialect aggregate's state"),
-        };
-        let direct_args = match direct_args_reg {
-            Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
-            None => {
-                crate::turso_assert_eq!(
-                    aggregate.direct_count,
-                    0,
-                    "the direct arguments of an aggregate have registers"
-                );
-                &[]
+        let value = if matches!(insn, Insn::AggValue { .. }) {
+            // Do not take the state out. More rows can come after this value.
+            match &mut *state.registers.write(acc_reg) {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0.value(&context)?,
+                // No rows in the frame, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?.value(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
             }
+        } else {
+            crate::turso_assert_eq!(
+                acc_reg,
+                dest_reg,
+                "a dialect aggregate's state gives its value once"
+            );
+            let accumulator = std::mem::replace(
+                &mut *state.registers.write(acc_reg),
+                Register::Value(Value::Null),
+            );
+            let mut group = match accumulator {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0,
+                // No rows in the group, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
+            };
+            let direct_args = match direct_args_reg {
+                Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
+                None => {
+                    crate::turso_assert_eq!(
+                        aggregate.direct_count,
+                        0,
+                        "the direct arguments of an aggregate have registers"
+                    );
+                    &[]
+                }
+            };
+            group.finish(&context, direct_args)?
         };
-        let value = group.finish(&context, direct_args)?;
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;
@@ -9814,26 +9664,189 @@ pub(super) fn op_rowset_test(
     Ok(InsnFunctionStepResult::Step)
 }
 
-fn parse_schema_sql_for_alter(
-    dialect: &dyn crate::Dialect,
-    entry_type: &str,
-    root_page: i64,
-    sql: &str,
-) -> Result<Option<ast::Cmd>> {
-    if entry_type == "table" && root_page != 0 {
-        let stmt = dialect.parse_table_sql_ast(sql)?;
-        if !matches!(stmt, ast::Stmt::CreateTable { .. }) {
-            return Err(LimboError::Corrupt(
-                "storage-backed table schema is not CREATE TABLE".to_string(),
-            ));
-        }
-        return Ok(Some(ast::Cmd::Stmt(stmt)));
-    }
-    dialect.parse_internal(sql).map(|(cmd, _)| cmd)
-}
-
+/// Each arm is a tail call, so that this function needs no stack frame. The code of the other
+/// functions needs a large one, which costs more than a call of a short scalar function.
 pub(super) fn op_function(
     _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        Function {
+            constant_mask: _,
+            func,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let start_reg = *start_reg as usize;
+    let dest = *dest as usize;
+    match &func.func {
+        crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
+            op_turso_version(state, dest, connection, pager)
+        }
+        #[cfg(feature = "fs")]
+        #[cfg(not(target_family = "wasm"))]
+        crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
+            op_load_extension(state, start_reg, connection)
+        }
+        crate::function::Func::Scalar(ScalarFunc::Attach) => {
+            op_attach(state, start_reg, func.arg_count as usize, dest, connection)
+        }
+        crate::function::Func::Scalar(scalar_func) => {
+            op_scalar_function(state, insn, scalar_func, connection, pager)
+        }
+        _ => op_other_function(state, insn, connection, pager),
+    }
+}
+
+#[inline(never)]
+fn op_scalar_function(
+    state: &mut ProgramState,
+    insn: &Insn,
+    scalar_func: &ScalarFunc,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        Function {
+            constant_mask: _,
+            func,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let start_reg = *start_reg as usize;
+    let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
+    let context = ScalarFuncContext {
+        connection,
+        io: pager.io.as_ref(),
+        clock: &clock,
+        statement_times: Cell::from_mut(&mut state.statement_times),
+        collation: &func.collation,
+        pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
+    };
+    let args = &state.registers[start_reg..start_reg + func.arg_count as usize];
+    let value = connection
+        .dialect_ref()
+        .call_scalar(&context, scalar_func, args)?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest as usize, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn op_turso_version(
+    state: &mut ProgramState,
+    dest: usize,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    if !connection.is_db_initialized() {
+        state
+            .registers
+            .set_text(dest, Text::new(info::build::PKG_VERSION))?;
+    } else {
+        let version_integer =
+            return_if_io!(state, pager.with_header(|header| header.version_number)).get() as i64;
+        let version = execute_turso_version(version_integer);
+        state.registers.set_text(dest, Text::new(version))?;
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[cfg(feature = "fs")]
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn op_load_extension(
+    state: &mut ProgramState,
+    start_reg: usize,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    if !connection.can_load_extensions() {
+        crate::bail_parse_error!("runtime extension loading is disabled");
+    }
+    if !connection.current_role_is_superuser() {
+        return Err(
+            LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
+                Action::Execute,
+                Object::Function("load_extension".to_string()),
+            )))
+            .into(),
+        );
+    }
+    let extension = &state.registers[start_reg];
+    let ext = resolve_ext_path(&extension.get_value().to_string())?;
+    connection.load_extension(ext)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn op_attach(
+    state: &mut ProgramState,
+    start_reg: usize,
+    arg_count: usize,
+    dest: usize,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    assert_eq!(arg_count, 3);
+    let filename = state.registers[start_reg].get_value();
+    let dbname = state.registers[start_reg + 1].get_value();
+    let key = state.registers[start_reg + 2].get_value();
+    if !matches!(key, Value::Null) {
+        return Err(LimboError::InvalidArgument(
+            "ATTACH KEY is not supported; provide cipher and hexkey in the attached database URI"
+                .into(),
+        )
+        .into());
+    }
+
+    let Value::Text(filename_str) = filename else {
+        return Err(LimboError::InvalidArgument(
+            "attach: filename argument must be text".to_string(),
+        )
+        .into());
+    };
+
+    let Value::Text(dbname_str) = dbname else {
+        return Err(LimboError::InvalidArgument(
+            "attach: database name argument must be text".to_string(),
+        )
+        .into());
+    };
+
+    return_if_io!(
+        state,
+        connection.attach_database(
+            filename_str.as_str(),
+            dbname_str.as_str(),
+            state.active_op_state.attach(),
+        )
+    );
+    // Sequence descriptors for the attached database are
+    // loaded lazily by `maybe_reparse_schema` on the next
+    // statement (ATTACH bumps the schema cookie, so the
+    // very next prepare reparses). Issuing a SQL load via
+    // `prepare_internal` from inside this opcode handler
+    // would drive `pager.io.step()` synchronously and break
+    // the vdbe async contract.
+
+    state.active_op_state.clear();
+    state.registers.set_null(dest);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// The calls of functions that are not scalar functions.
+#[inline(never)]
+fn op_other_function(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -10080,101 +10093,6 @@ pub(super) fn op_function(
                 }
             }
         },
-        crate::function::Func::Scalar(ScalarFunc::Coalesce) => {}
-        crate::function::Func::Scalar(ScalarFunc::IfNull) => {}
-        crate::function::Func::Scalar(ScalarFunc::Iif) => {}
-        crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
-            if !connection.is_db_initialized() {
-                state
-                    .registers
-                    .set_text(*dest, Text::new(info::build::PKG_VERSION))?;
-            } else {
-                let version_integer =
-                    return_if_io!(state, pager.with_header(|header| header.version_number)).get()
-                        as i64;
-                let version = execute_turso_version(version_integer);
-                state.registers.set_text(*dest, Text::new(version))?;
-            }
-        }
-        #[cfg(feature = "fs")]
-        #[cfg(not(target_family = "wasm"))]
-        crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
-            if !connection.can_load_extensions() {
-                crate::bail_parse_error!("runtime extension loading is disabled");
-            }
-            if !connection.current_role_is_superuser() {
-                return Err(
-                    LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
-                        Action::Execute,
-                        Object::Function("load_extension".to_string()),
-                    )))
-                    .into(),
-                );
-            }
-            let extension = &state.registers[*start_reg];
-            let ext = resolve_ext_path(&extension.get_value().to_string())?;
-            connection.load_extension(ext)?;
-        }
-        crate::function::Func::Scalar(ScalarFunc::Attach) => {
-            assert_eq!(arg_count, 3);
-            let filename = state.registers[*start_reg].get_value();
-            let dbname = state.registers[*start_reg + 1].get_value();
-            let key = state.registers[*start_reg + 2].get_value();
-            if !matches!(key, Value::Null) {
-                return Err(LimboError::InvalidArgument(
-                    "ATTACH KEY is not supported; provide cipher and hexkey in the attached database URI".into(),
-                ).into());
-            }
-
-            let Value::Text(filename_str) = filename else {
-                return Err(LimboError::InvalidArgument(
-                    "attach: filename argument must be text".to_string(),
-                )
-                .into());
-            };
-
-            let Value::Text(dbname_str) = dbname else {
-                return Err(LimboError::InvalidArgument(
-                    "attach: database name argument must be text".to_string(),
-                )
-                .into());
-            };
-
-            return_if_io!(
-                state,
-                connection.attach_database(
-                    filename_str.as_str(),
-                    dbname_str.as_str(),
-                    state.active_op_state.attach(),
-                )
-            );
-            // Sequence descriptors for the attached database are
-            // loaded lazily by `maybe_reparse_schema` on the next
-            // statement (ATTACH bumps the schema cookie, so the
-            // very next prepare reparses). Issuing a SQL load via
-            // `prepare_internal` from inside this opcode handler
-            // would drive `pager.io.step()` synchronously and break
-            // the vdbe async contract.
-
-            state.active_op_state.clear();
-            state.registers.set_null(*dest);
-        }
-        crate::function::Func::Scalar(scalar_func) => {
-            let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
-            let context = ScalarFuncContext {
-                connection,
-                io: pager.io.as_ref(),
-                clock: &clock,
-                statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: &func.collation,
-                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
-            };
-            let args = &state.registers[*start_reg..*start_reg + arg_count];
-            let value = connection
-                .dialect_ref()
-                .call_scalar(&context, scalar_func, args)?;
-            state.registers.set_value(*dest, value);
-        }
         crate::function::Func::Vector(vector_func) => {
             let args = &state.registers[*start_reg..*start_reg + arg_count];
             match vector_func {
@@ -10304,778 +10222,13 @@ pub(super) fn op_function(
             },
         },
         crate::function::Func::AlterTable(alter_func) => {
-            let r#type = &state.registers[*start_reg].get_value().clone();
-            let Value::Text(entry_type) = r#type else {
-                panic!("sqlite_schema.type should be TEXT")
-            };
-
-            let Value::Text(name) = &state.registers[*start_reg + 1].get_value() else {
-                panic!("sqlite_schema.name should be TEXT")
-            };
-            let name = name.to_string();
-
-            let Value::Text(tbl_name) = &state.registers[*start_reg + 2].get_value() else {
-                panic!("sqlite_schema.tbl_name should be TEXT")
-            };
-            let tbl_name = tbl_name.to_string();
-
-            let Value::Numeric(Numeric::Integer(root_page)) =
-                &state.registers[*start_reg + 3].get_value().clone()
-            else {
-                panic!("sqlite_schema.root_page should be INTEGER")
-            };
-
-            let sql = &state.registers[*start_reg + 4].get_value().clone();
-
-            let (new_name, new_tbl_name, new_sql) = match alter_func {
-                AlterTableFunc::RenameTable => {
-                    let original_rename_from = {
-                        match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(rename_from) => rename_from,
-                            _ => panic!("rename_from parameter should be TEXT"),
-                        }
-                    };
-                    let rename_from =
-                        normalize_ident(connection.ident_rules(), original_rename_from.as_str());
-
-                    let original_rename_to = {
-                        match &state.registers[*start_reg + 6].get_value() {
-                            Value::Text(rename_to) => rename_to,
-                            _ => panic!("rename_to parameter should be TEXT"),
-                        }
-                    };
-                    let rename_to =
-                        normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces =
-                        connection.dialect().facts().schema.supports_namespaces;
-                    let row_namespace =
-                        crate::namespace::demangle_name(supports_namespaces, &name).0;
-
-                    // Only the renamed table's own automatic indexes embed its
-                    // name. Another table can share the prefix (`t` and `t_x`),
-                    // so its `sqlite_autoindex_t_x_1` must stay untouched.
-                    // The old name comes from the statement, so compare it
-                    // with the `name` and `tbl_name` columns without case,
-                    // as SQLite does (`tbl_name=%Q COLLATE nocase` in
-                    // alter.c). Like SQLite, store the new name as the
-                    // statement wrote it.
-                    let renamed_autoindex = if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &tbl_name,
-                        &rename_from,
-                    ) {
-                        crate::util::renamed_automatic_index_name(
-                            &normalize_ident(connection.ident_rules(), &name),
-                            &rename_from,
-                            original_rename_to.as_str(),
-                        )
-                    } else {
-                        None
-                    };
-                    let new_name = if let Some(index_name) = renamed_autoindex {
-                        index_name
-                    } else if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &name,
-                        &rename_from,
-                    ) {
-                        original_rename_to.to_string()
-                    } else {
-                        name
-                    };
-
-                    let new_tbl_name = if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &tbl_name,
-                        &rename_from,
-                    ) {
-                        original_rename_to.to_string()
-                    } else {
-                        tbl_name
-                    };
-
-                    let new_sql = 'sql: {
-                        let Value::Text(sql) = sql else {
-                            break 'sql None;
-                        };
-                        match rewrite_stored_sql_for_alter(
-                            connection,
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                            &crate::dialect::TableChange::RenameTable {
-                                from: original_rename_from.as_str(),
-                                to: original_rename_to.as_str(),
-                            },
-                        )? {
-                            crate::dialect::StoredRewrite::Text(sql) => break 'sql Some(sql),
-                            crate::dialect::StoredRewrite::Unchanged => break 'sql None,
-                            crate::dialect::StoredRewrite::ByEngine => {}
-                        }
-                        let cmd = parse_schema_sql_for_alter(
-                            connection.dialect().as_ref(),
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                        )?;
-                        let Some(ast::Cmd::Stmt(stmt)) = cmd else {
-                            return Err(LimboError::InternalError(
-                                "Unexpected command during ALTER TABLE RENAME processing"
-                                    .to_string(),
-                            )
-                            .into());
-                        };
-
-                        match stmt {
-                            ast::Stmt::CreateIndex {
-                                tbl_name,
-                                unique,
-                                if_not_exists,
-                                idx_name,
-                                columns,
-                                mut where_clause,
-                                using,
-                                with_clause,
-                            } => {
-                                if !crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.as_str(),
-                                    &rename_from,
-                                ) {
-                                    break 'sql None;
-                                }
-
-                                // Like SQLite, rename the table in column
-                                // references such as `t.b` in the WHERE of a
-                                // partial index. Else the index no longer binds.
-                                // Index expressions cannot have such references.
-                                if let Some(expr) = where_clause.as_deref_mut() {
-                                    rewrite_check_expr_table_refs(
-                                        connection.ident_rules(),
-                                        expr,
-                                        &rename_from,
-                                        &rename_to,
-                                    );
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateIndex {
-                                        tbl_name: ast::Name::exact(original_rename_to.to_string()),
-                                        unique,
-                                        if_not_exists,
-                                        idx_name,
-                                        columns,
-                                        where_clause,
-                                        using,
-                                        with_clause,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            ast::Stmt::CreateTable {
-                                tbl_name,
-                                temporary,
-                                if_not_exists,
-                                body,
-                            } => {
-                                let renames_this_table = crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                    &rename_from,
-                                );
-
-                                let ast::CreateTableBody::ColumnsAndConstraints {
-                                    mut columns,
-                                    mut constraints,
-                                    options,
-                                } = body
-                                else {
-                                    return Err(LimboError::InternalError(
-                                        "CREATE TABLE AS SELECT schemas cannot be altered"
-                                            .to_string(),
-                                    )
-                                    .into());
-                                };
-
-                                let mut any_change = false;
-
-                                // Rewrite FK targets in both paths
-                                for c in &mut constraints {
-                                    if let ast::TableConstraint::ForeignKey { clause, .. } =
-                                        &mut c.constraint
-                                    {
-                                        any_change |= rewrite_fk_parent_table_if_needed(
-                                            connection.ident_rules(),
-                                            clause,
-                                            &rename_from,
-                                            original_rename_to.as_str(),
-                                        );
-                                    }
-                                }
-                                for col in &mut columns {
-                                    any_change |= rewrite_inline_col_fk_target_if_needed(
-                                        connection.ident_rules(),
-                                        col,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
-
-                                // Rewrite table-qualified refs in CHECK constraints
-                                // (e.g. t1.a > 0 → t2.a > 0)
-                                if renames_this_table {
-                                    for c in &mut constraints {
-                                        if let ast::TableConstraint::Check {
-                                            ref mut expr,
-                                            ref mut source,
-                                        } = c.constraint
-                                        {
-                                            rewrite_check_expr_table_refs(
-                                                connection.ident_rules(),
-                                                expr,
-                                                &rename_from,
-                                                &rename_to,
-                                            );
-                                            // The captured source text no longer
-                                            // matches the rewritten expression.
-                                            *source = None;
-                                        }
-                                    }
-                                    for col in &mut columns {
-                                        for cc in &mut col.constraints {
-                                            if let ast::ColumnConstraint::Check {
-                                                ref mut expr,
-                                                ref mut source,
-                                            } = cc.constraint
-                                            {
-                                                rewrite_check_expr_table_refs(
-                                                    connection.ident_rules(),
-                                                    expr,
-                                                    &rename_from,
-                                                    &rename_to,
-                                                );
-                                                *source = None;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if renames_this_table {
-                                    // Rebuild with new table identifier so SQL persists the new name.
-                                    let new_stmt = ast::Stmt::CreateTable {
-                                        tbl_name: ast::QualifiedName {
-                                            namespace: None,
-                                            name: ast::Name::exact(original_rename_to.to_string()),
-                                            alias: None,
-                                        },
-                                        temporary,
-                                        if_not_exists,
-                                        body: ast::CreateTableBody::ColumnsAndConstraints {
-                                            columns,
-                                            constraints,
-                                            options,
-                                        },
-                                    };
-                                    Some(
-                                        connection
-                                            .dialect()
-                                            .format_rewritten_table_sql(&new_stmt)?,
-                                    )
-                                } else {
-                                    // Other tables: only emit if we actually changed their FK targets.
-                                    if !any_change {
-                                        break 'sql None;
-                                    }
-                                    let new_stmt = ast::Stmt::CreateTable {
-                                        tbl_name,
-                                        temporary,
-                                        if_not_exists,
-                                        body: ast::CreateTableBody::ColumnsAndConstraints {
-                                            columns,
-                                            constraints,
-                                            options,
-                                        },
-                                    };
-                                    Some(
-                                        connection
-                                            .dialect()
-                                            .format_rewritten_table_sql(&new_stmt)?,
-                                    )
-                                }
-                            }
-                            ast::Stmt::CreateVirtualTable(ast::CreateVirtualTable {
-                                tbl_name,
-                                if_not_exists,
-                                module_name,
-                                args,
-                            }) => {
-                                if !crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                    &rename_from,
-                                ) {
-                                    None
-                                } else {
-                                    let new_stmt =
-                                        ast::Stmt::CreateVirtualTable(ast::CreateVirtualTable {
-                                            tbl_name: ast::QualifiedName {
-                                                namespace: tbl_name.namespace,
-                                                name: ast::Name::exact(
-                                                    original_rename_to.to_string(),
-                                                ),
-                                                alias: None,
-                                            },
-                                            if_not_exists,
-                                            module_name,
-                                            args,
-                                        });
-                                    Some(new_stmt.to_string())
-                                }
-                            }
-                            ast::Stmt::CreateTrigger {
-                                temporary,
-                                if_not_exists,
-                                trigger_name,
-                                time,
-                                event,
-                                tbl_name: trigger_tbl_name,
-                                for_each_row,
-                                mut when_clause,
-                                mut commands,
-                            } => {
-                                // Rewrite ON table name if it matches the renamed table
-                                let new_trigger_tbl_name = if crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    trigger_tbl_name.name.as_str(),
-                                    &rename_from,
-                                ) {
-                                    ast::QualifiedName {
-                                        namespace: trigger_tbl_name.namespace,
-                                        name: ast::Name::exact(original_rename_to.to_string()),
-                                        alias: None,
-                                    }
-                                } else {
-                                    trigger_tbl_name
-                                };
-
-                                // The trigger's SQL names the table by its bare
-                                // name or with a qualifier, not by its stored
-                                // name. A bare name is the table only in a
-                                // trigger of the table's namespace.
-                                let (table_namespace, from) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    &rename_from,
-                                );
-                                let (_, to) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    original_rename_to.as_str(),
-                                );
-                                let qualifiers = connection
-                                    .with_schema(crate::MAIN_DB_ID, |schema| {
-                                        table_qualifiers(schema, table_namespace)
-                                    });
-                                rewrite_trigger_table_refs(
-                                    connection.ident_rules(),
-                                    when_clause.as_deref_mut(),
-                                    &mut commands,
-                                    from,
-                                    to,
-                                    row_namespace == table_namespace,
-                                    qualifiers.as_deref(),
-                                );
-
-                                Some(
-                                    ast::Stmt::CreateTrigger {
-                                        temporary,
-                                        if_not_exists,
-                                        trigger_name,
-                                        time,
-                                        event,
-                                        tbl_name: new_trigger_tbl_name,
-                                        for_each_row,
-                                        when_clause,
-                                        commands,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            view @ ast::Stmt::CreateView { .. } => {
-                                // The view text names the table as its own SQL
-                                // does: by its bare name, maybe with a qualifier.
-                                let (table_namespace, from) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    &rename_from,
-                                );
-                                let (_, to) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    original_rename_to.as_str(),
-                                );
-                                let qualifiers = connection
-                                    .with_schema(crate::MAIN_DB_ID, |schema| {
-                                        table_qualifiers(schema, table_namespace)
-                                    });
-                                rewrite_view_for_table_rename(
-                                    connection.ident_rules(),
-                                    view,
-                                    from,
-                                    to,
-                                    row_namespace == table_namespace,
-                                    qualifiers.as_deref(),
-                                )
-                                .map(|(new_sql, _)| new_sql)
-                            }
-                            _ => None,
-                        }
-                    };
-
-                    (new_name, new_tbl_name, new_sql)
-                }
-                AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {
-                    let original_table = {
-                        match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(table) => table,
-                            _ => panic!("table parameter should be TEXT"),
-                        }
-                    };
-                    let table = normalize_ident(connection.ident_rules(), original_table.as_str());
-
-                    let original_rename_from = {
-                        match &state.registers[*start_reg + 6].get_value() {
-                            Value::Text(rename_from) => rename_from,
-                            _ => panic!("rename_from parameter should be TEXT"),
-                        }
-                    };
-                    let rename_from =
-                        normalize_ident(connection.ident_rules(), original_rename_from.as_str());
-
-                    let column_def = {
-                        match &state.registers[*start_reg + 7].get_value() {
-                            Value::Text(column_def) => column_def.as_str(),
-                            _ => panic!("rename_to parameter should be TEXT"),
-                        }
-                    };
-
-                    let column_def = connection
-                        .dialect()
-                        .parse_internal_column_definition(column_def)?;
-
-                    let new_sql = 'sql: {
-                        let Value::Text(sql) = sql else {
-                            break 'sql None;
-                        };
-                        // ALTER COLUMN on PostgreSQL text fails before anything is stored.
-                        if matches!(alter_func, AlterTableFunc::RenameColumn) {
-                            match rewrite_stored_sql_for_alter(
-                                connection,
-                                entry_type.as_str(),
-                                *root_page,
-                                sql.as_str(),
-                                &crate::dialect::TableChange::RenameColumn {
-                                    table: original_table.as_str(),
-                                    from: original_rename_from.as_str(),
-                                    to: column_def.col_name.as_str(),
-                                },
-                            )? {
-                                crate::dialect::StoredRewrite::Text(sql) => break 'sql Some(sql),
-                                crate::dialect::StoredRewrite::Unchanged => break 'sql None,
-                                crate::dialect::StoredRewrite::ByEngine => {}
-                            }
-                        }
-                        let cmd = parse_schema_sql_for_alter(
-                            connection.dialect().as_ref(),
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                        )?;
-                        let Some(ast::Cmd::Stmt(stmt)) = cmd else {
-                            return Err(LimboError::InternalError(
-                                "Unexpected command during ALTER TABLE RENAME COLUMN processing"
-                                    .to_string(),
-                            )
-                            .into());
-                        };
-
-                        match stmt {
-                            ast::Stmt::CreateIndex {
-                                tbl_name,
-                                mut columns,
-                                unique,
-                                if_not_exists,
-                                idx_name,
-                                mut where_clause,
-                                using,
-                                mut with_clause,
-                            } => {
-                                if !crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    &table,
-                                    tbl_name.as_str(),
-                                ) {
-                                    break 'sql None;
-                                }
-
-                                for column in &mut columns {
-                                    rename_identifiers(
-                                        connection.ident_rules(),
-                                        column.expr.as_mut(),
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    );
-                                }
-
-                                if let Some(ref mut wc) = where_clause {
-                                    rename_identifiers(
-                                        connection.ident_rules(),
-                                        wc,
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    );
-                                }
-
-                                if let Some(using) = &using {
-                                    let syms = connection.syms.read();
-                                    let Some(index_method) = syms.index_methods.get(using.as_str())
-                                    else {
-                                        return Err(LimboError::InternalError(format!(
-                                            "index method {using} not found during ALTER TABLE RENAME COLUMN"
-                                        ))
-                                        .into());
-                                    };
-                                    index_method.rename_column_in_with_clause(
-                                        &mut with_clause,
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    )?;
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateIndex {
-                                        tbl_name,
-                                        columns,
-                                        unique,
-                                        if_not_exists,
-                                        idx_name,
-                                        where_clause,
-                                        using,
-                                        with_clause,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            ast::Stmt::CreateTable {
-                                tbl_name,
-                                body,
-                                temporary,
-                                if_not_exists,
-                            } => {
-                                let ast::CreateTableBody::ColumnsAndConstraints {
-                                    mut columns,
-                                    mut constraints,
-                                    options,
-                                } = body
-                                else {
-                                    return Err(LimboError::InternalError(
-                                        "CREATE TABLE AS SELECT schemas cannot be altered"
-                                            .to_string(),
-                                    )
-                                    .into());
-                                };
-
-                                if crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                    &table,
-                                ) {
-                                    // This is the table being altered - update its column
-                                    let Some(column) = columns.iter_mut().find(|column| {
-                                        crate::schema::ident::same(
-                                            connection.ident_rules(),
-                                            column.col_name.as_str(),
-                                            &rename_from,
-                                        )
-                                    }) else {
-                                        // MVCC/temp-schema rewrite can reach an already-updated
-                                        // CREATE TABLE SQL image for the target table. Treat that
-                                        // as idempotent and keep the existing SQL text.
-                                        break 'sql None;
-                                    };
-
-                                    match alter_func {
-                                        AlterTableFunc::AlterColumn => *column = column_def.clone(),
-                                        AlterTableFunc::RenameColumn => {
-                                            column.col_name = column_def.col_name.clone()
-                                        }
-                                        _ => unreachable!(),
-                                    }
-
-                                    // Update table-level constraints (PRIMARY KEY, UNIQUE, FOREIGN KEY)
-                                    for constraint in &mut constraints {
-                                        match &mut constraint.constraint {
-                                            ast::TableConstraint::PrimaryKey {
-                                                columns: pk_cols,
-                                                ..
-                                            } => {
-                                                for col in pk_cols {
-                                                    rename_identifiers(
-                                                        connection.ident_rules(),
-                                                        col.expr.as_mut(),
-                                                        &rename_from,
-                                                        column_def.col_name.as_str(),
-                                                    );
-                                                }
-                                            }
-                                            ast::TableConstraint::Unique {
-                                                columns: uniq_cols,
-                                                ..
-                                            } => {
-                                                for col in uniq_cols {
-                                                    rename_identifiers(
-                                                        connection.ident_rules(),
-                                                        col.expr.as_mut(),
-                                                        &rename_from,
-                                                        column_def.col_name.as_str(),
-                                                    );
-                                                }
-                                            }
-                                            ast::TableConstraint::ForeignKey {
-                                                columns: child_cols,
-                                                clause,
-                                                ..
-                                            } => {
-                                                // Update child columns in this table's FK definitions
-                                                for child_col in child_cols {
-                                                    if crate::schema::ident::same(
-                                                        connection.ident_rules(),
-                                                        child_col.col_name.as_str(),
-                                                        &rename_from,
-                                                    ) {
-                                                        child_col.col_name = Name::exact(
-                                                            column_def.col_name.as_str().to_owned(),
-                                                        );
-                                                    }
-                                                }
-                                                rewrite_fk_parent_cols_if_self_ref(
-                                                    connection.ident_rules(),
-                                                    clause,
-                                                    tbl_name.name.as_str(),
-                                                    &rename_from,
-                                                    column_def.col_name.as_str(),
-                                                );
-                                            }
-                                            ast::TableConstraint::Check {
-                                                ref mut expr,
-                                                ref mut source,
-                                            } => {
-                                                rename_identifiers(
-                                                    connection.ident_rules(),
-                                                    expr,
-                                                    &rename_from,
-                                                    column_def.col_name.as_str(),
-                                                );
-                                                *source = None;
-                                            }
-                                        }
-                                    }
-
-                                    for col in &mut columns {
-                                        rewrite_column_references_if_needed(
-                                            connection.ident_rules(),
-                                            col,
-                                            tbl_name.name.as_str(),
-                                            &rename_from,
-                                            column_def.col_name.as_str(),
-                                        )?;
-                                    }
-                                } else {
-                                    // This is a different table, check if it has FKs referencing the renamed column
-                                    let mut fk_updated = false;
-
-                                    for constraint in &mut constraints {
-                                        if let ast::TableConstraint::ForeignKey {
-                                            columns: _,
-                                            clause:
-                                                ForeignKeyClause {
-                                                    tbl_name,
-                                                    columns: parent_cols,
-                                                    ..
-                                                },
-                                            ..
-                                        } = &mut constraint.constraint
-                                        {
-                                            // Check if this FK references the table being altered
-                                            if crate::schema::ident::same(
-                                                connection.ident_rules(),
-                                                tbl_name.as_str(),
-                                                &table,
-                                            ) {
-                                                // Update parent column references if they match the renamed column
-                                                for parent_col in parent_cols {
-                                                    if crate::schema::ident::same(
-                                                        connection.ident_rules(),
-                                                        parent_col.col_name.as_str(),
-                                                        &rename_from,
-                                                    ) {
-                                                        parent_col.col_name = Name::exact(
-                                                            column_def.col_name.as_str().to_owned(),
-                                                        );
-                                                        fk_updated = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    for col in &mut columns {
-                                        if rewrite_column_level_fk_parent_columns_if_needed(
-                                            connection.ident_rules(),
-                                            col,
-                                            &table,
-                                            &rename_from,
-                                            column_def.col_name.as_str(),
-                                        ) {
-                                            fk_updated = true;
-                                        }
-                                    }
-
-                                    // Only return updated SQL if we actually changed something
-                                    if !fk_updated {
-                                        break 'sql None;
-                                    }
-                                }
-                                let new_stmt = ast::Stmt::CreateTable {
-                                    tbl_name,
-                                    body: ast::CreateTableBody::ColumnsAndConstraints {
-                                        columns,
-                                        constraints,
-                                        options,
-                                    },
-                                    temporary,
-                                    if_not_exists,
-                                };
-                                Some(connection.dialect().format_rewritten_table_sql(&new_stmt)?)
-                            }
-                            // Trigger SQL is rewritten by separate UPDATE statements
-                            // generated by alter.rs (via rewrite_trigger_sql_for_column_rename),
-                            // so we skip triggers here to avoid redundant work.
-                            _ => None,
-                        }
-                    };
-
-                    (name, tbl_name, new_sql)
-                }
-            };
-
-            state.registers.set_value(*dest, r#type.clone());
-            state.registers.set_text(*dest + 1, Text::from(new_name))?;
-            state
-                .registers
-                .set_text(*dest + 2, Text::from(new_tbl_name))?;
-            state.registers.set_int(*dest + 3, *root_page);
-
-            if let Some(new_sql) = new_sql {
-                state.registers.set_text(*dest + 4, Text::from(new_sql))?;
-            } else {
-                state.registers.set_value(*dest + 4, sql.clone());
-            }
+            exec_alter_table_function(
+                alter_func,
+                &mut state.registers,
+                *start_reg,
+                *dest,
+                connection,
+            )?;
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         crate::function::Func::Fts(fts_func) => {
@@ -11139,6 +10292,9 @@ pub(super) fn op_function(
                 }
             }
         }
+        crate::function::Func::Scalar(_) => {
+            unreachable!("Scalar functions should not be handled here")
+        }
         crate::function::Func::Agg(_) => {
             unreachable!("Aggregate functions should not be handled here")
         }
@@ -11181,33 +10337,6 @@ impl Clock for StatementClock<'_> {
 }
 
 pub(super) type OpAttachState = crate::attach::AttachDatabaseState;
-
-/// Asks the dialect to apply `change` to a schema row's stored text. Only table and index
-/// rows can hold PostgreSQL text. Other rows hold SQLite text, which core changes itself.
-fn rewrite_stored_sql_for_alter(
-    connection: &Connection,
-    entry_type: &str,
-    root_page: i64,
-    sql: &str,
-    change: &crate::dialect::TableChange<'_>,
-) -> Result<crate::dialect::StoredRewrite> {
-    let dialect = connection.dialect();
-    if entry_type == "index" {
-        return dialect.rewrite_stored_index_sql(sql, change);
-    }
-    if entry_type != "table" || root_page == 0 {
-        return Ok(crate::dialect::StoredRewrite::ByEngine);
-    }
-    let rewrite = dialect.rewrite_stored_table_sql(sql, change)?;
-    if let crate::dialect::StoredRewrite::Text(text) = &rewrite {
-        // Parse the new text as a reopen would. If that fails, the statement fails and
-        // the row keeps its old text.
-        connection.with_schema(crate::MAIN_DB_ID, |schema| {
-            dialect.parse_table_sql(schema, text, root_page)
-        })?;
-    }
-    Ok(rewrite)
-}
 
 pub(super) fn op_sequence(
     _program: &Program,
@@ -11371,9 +10500,9 @@ pub(super) struct OpInsertState {
     /// list on every sub-state transition.
     pub(super) route: Option<ChangeLogRoute>,
     pub(super) old_record: Option<(i64, crate::alloc::Vec<Value>)>,
-    /// Set by the NoopCheck sub-state to indicate the row already has the exact
+    /// Set by the Write sub-state: whether the row already has the exact
     /// same payload, so the physical write can be skipped.
-    pub(super) is_noop_update: bool,
+    pub(super) is_noop_update: Option<bool>,
 }
 
 pub(super) struct ChangeLogRoute {
@@ -11450,15 +10579,8 @@ pub(super) enum OpInsertSubState {
     /// Capture the old record at the current cursor position for IVM.
     /// The cursor must already be positioned (by a prior seek or by NotExists/NewRowid).
     CaptureRecord,
-    /// Check whether the update is a no-op (existing record matches new record).
-    /// Must complete before Insert so that cursor.rowid()/record() are never
-    /// interleaved with a partially-completed cursor.insert().
-    NoopCheck,
-    /// Insert the row into the table.
-    Insert,
-    /// Updating last_insert_rowid may return IO, so we need a separate state for it so that we don't
-    /// start inserting the same row multiple times.
-    UpdateLastRowid,
+    /// Write the row, unless the existing record matches it, and count it. See [write_table_row].
+    Write,
     /// If the row being overwritten had dependent views, record its retraction.
     ApplyRetraction,
     /// Recording the retraction started a change-log spill; wait for it to
@@ -11533,7 +10655,7 @@ fn normalize_table_change_record(
     for column in table.columns().iter().skip(values.len()) {
         let mut value = if column.is_rowid_alias() {
             Value::from_i64(rowid)
-        } else if let Some(default) = column.default.as_deref() {
+        } else if let Some(default) = column.default_of_older_rows() {
             crate::translate::alter::eval_constant_default_value(default)?
         } else {
             Value::Null
@@ -11587,7 +10709,7 @@ pub(super) fn op_insert(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         Insert {
@@ -11600,10 +10722,24 @@ pub(super) fn op_insert(
         insn
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
-    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
-    // ephemeral B-tree, so the emitter does not have to set the flag for it.
-    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
-        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
+
+    // Most writes do not wait for I/O, and then they do not need the states below. Only a seek and
+    // the changes for materialized views always need them.
+    if state.active_op_state.is_idle()
+        && !flag.has(InsertFlags::REQUIRE_SEEK)
+        && !program.prepared().has_materialized_views
+    {
+        let mut is_noop_update = None;
+        let result = write_table_row(program, state, insn, connection, &mut is_noop_update)?;
+        if let IOResult::IO(io) = result {
+            let op_state = state.active_op_state.insert();
+            op_state.sub_state = OpInsertSubState::Write;
+            op_state.is_noop_update = is_noop_update;
+            return Ok(state.suspend_on_io(io));
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
 
     loop {
         match state.active_op_state.insert().sub_state {
@@ -11629,7 +10765,7 @@ pub(super) fn op_insert(
                 } else if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 }
                 continue;
             }
@@ -11639,10 +10775,7 @@ pub(super) fn op_insert(
                     !cursor.as_btree_mut().has_rowid()
                 };
                 if let SeekInternalResult::IO(io) = seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     if is_without_rowid {
                         RecordSource::Packed {
                             record_reg: *record_reg,
@@ -11670,7 +10803,7 @@ pub(super) fn op_insert(
                 if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 }
                 continue;
             }
@@ -11680,14 +10813,11 @@ pub(super) fn op_insert(
                     let cursor = cursor.as_btree_mut();
                     if !cursor.has_rowid() {
                         state.active_op_state.insert().old_record = None;
-                        state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                        state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                         continue;
                     }
                 }
-                let insert_key = match &state.registers[*key_reg].get_value() {
-                    Value::Numeric(Numeric::Integer(i)) => *i,
-                    _ => unreachable!("expected integer key in insert"),
-                };
+                let insert_key = insert_key(&state.registers, *key_reg);
 
                 let cursor = state.get_cursor(*cursor_id);
                 let cursor = cursor.as_btree_mut();
@@ -11722,166 +10852,41 @@ pub(super) fn op_insert(
                         None
                     };
                 state.active_op_state.insert().old_record = old_record;
-                state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                state.active_op_state.insert().sub_state = OpInsertSubState::Write;
                 continue;
             }
-            // TODO: add some InsertFlags that allows us to skip this check when we know for
-            // certain that the update is not a no-op to avoid the branch.
-            OpInsertSubState::NoopCheck => {
-                // UPDATE fast path: skip the physical write if the target row already
-                // has the exact same record payload. This check is isolated in its own
-                // sub-state so that cursor.rowid()/record() IO yields never interleave
-                // with a partially-completed cursor.insert().
-                //
-                // In MVCC mode this check must be skipped: after Delete, cursor.record()
-                // cannot reliably return the pre-delete payload (btree-resident rows
-                // still appear physically intact, MVCC-store rows become invisible).
-                // The noop check is fundamentally incompatible with the MVCC
-                // Delete+Insert update pattern.
-                state.active_op_state.insert().is_noop_update = false;
-                // An INSERT never overwrites a row in place, so it skips this check. Any
-                // other write to a table, such as UPDATE, can.
-                let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
-                    && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
-                    && !is_ephemeral
-                    && {
-                        let cursor = get_cursor!(state, *cursor_id);
-                        let cursor = cursor.as_btree_mut();
-                        !cursor.is_mvcc() && cursor.has_rowid()
-                    };
-                if may_be_noop_update {
-                    let key = match &state.registers[*key_reg].get_value() {
-                        Value::Numeric(Numeric::Integer(i)) => *i,
-                        _ => unreachable!("expected integer key"),
-                    };
-                    let cursor = get_cursor!(state, *cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    let existing_key = return_if_io!(state, cursor.rowid());
-                    if existing_key == Some(key) {
-                        let record = match &state.registers[*record_reg] {
-                            Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                            Register::Value(value) => {
-                                let values = [value];
-                                let record = ImmutableRecord::from_values(values, values.len())?;
-                                std::borrow::Cow::Owned(record)
-                            }
-                            Register::Aggregate(..) => {
-                                unreachable!("Cannot insert an aggregate value.")
-                            }
-                        };
-                        let existing_payload = return_if_io!(state, cursor.record_payload());
-                        if existing_payload.is_some_and(|p| p == record.as_ref().get_payload()) {
-                            state.active_op_state.insert().is_noop_update = true;
-                        }
-                    }
-                }
-                state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
-                continue;
-            }
-            OpInsertSubState::Insert => {
-                if !state.active_op_state.insert().is_noop_update {
-                    let record = match &state.registers[*record_reg] {
-                        Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                        Register::Value(value) => {
-                            let values = [value];
-                            let record = ImmutableRecord::from_values(values, values.len())?;
-                            std::borrow::Cow::Owned(record)
-                        }
-                        Register::Aggregate(..) => {
-                            unreachable!("Cannot insert an aggregate value.")
-                        }
-                    };
-                    let cursor = get_cursor!(state, *cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    if cursor.has_rowid() {
-                        let key = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        return_if_io!(
-                            state,
-                            cursor.insert(&BTreeKey::new_table_rowid(key, Some(&record)))
-                        );
-                    } else {
-                        return_if_io!(
-                            state,
-                            cursor.insert(&BTreeKey::new_index_key(record.as_record_ref()))
-                        );
-                    }
-                    state.record_rows_written(1);
-                }
-                // Only update last_insert_rowid for regular table inserts, not schema modifications
-                let root_page = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    cursor.root_page()
-                };
-                // An MVCC cursor reports its table id as the root page, so the
-                // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
-                // instead of page 1.
-                let is_schema_root = root_page == 1
-                    || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
-                if !is_schema_root && !is_ephemeral {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::UpdateLastRowid;
-                } else {
-                    // Schema table and ephemeral writes must not produce
-                    // view deltas. The p4 table_name on these inserts
-                    // refers to the *target* table (for the update hook), not the table
-                    // actually being written to. Tracking deltas here would feed the
-                    // sqlite_master record into the DBSP circuit as if it were data
-                    // from the named table, corrupting the materialized view.
-                    state.active_op_state.insert().old_record = None;
-                    break;
-                }
-            }
-            OpInsertSubState::UpdateLastRowid => {
-                let has_rowid = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    cursor.has_rowid()
-                };
-                if has_rowid {
-                    if flag.has(InsertFlags::SET_LAST_ROWID) {
-                        let rowid = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        connection.update_last_rowid(rowid);
-                    }
-                    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                            state.record_total_change();
-                        } else {
-                            state.record_statement_change();
-                        }
-                    }
-                } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                    if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                        state.record_total_change();
-                    } else {
-                        state.record_statement_change();
-                    }
-                }
+            OpInsertSubState::Write => {
+                let mut is_noop_update = state.active_op_state.insert().is_noop_update;
+                let result = write_table_row(program, state, insn, connection, &mut is_noop_update);
+                state.active_op_state.insert().is_noop_update = is_noop_update;
+                let is_counted = return_if_io!(state, result);
                 let has_change_log_subscribers = state
                     .active_op_state
                     .insert()
                     .route
                     .as_ref()
                     .is_some_and(|route| !route.dependent_views.is_empty());
-                if has_change_log_subscribers {
-                    if !has_rowid {
-                        return Err(LimboError::ParseError(
-                            "WITHOUT ROWID tables with dependent materialized views are not supported"
-                                .to_string(),
-                        ).into());
-                    }
-                    state.active_op_state.insert().sub_state = OpInsertSubState::ApplyRetraction;
-                    continue;
+                // Schema table and ephemeral writes must not produce
+                // view deltas. The p4 table_name on these inserts
+                // refers to the *target* table (for the update hook), not the table
+                // actually being written to. Tracking deltas here would feed the
+                // sqlite_master record into the DBSP circuit as if it were data
+                // from the named table, corrupting the materialized view.
+                if !is_counted || !has_change_log_subscribers {
+                    break;
                 }
-                break;
+                if !get_cursor!(state, *cursor_id).as_btree_mut().has_rowid() {
+                    return Err(LimboError::ParseError(
+                        "WITHOUT ROWID tables with dependent materialized views are not supported"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                state.active_op_state.insert().sub_state = OpInsertSubState::ApplyRetraction;
+                continue;
             }
             OpInsertSubState::ApplyRetraction => {
-                if state.active_op_state.insert().is_noop_update {
+                if state.active_op_state.insert().is_noop_update == Some(true) {
                     state.active_op_state.insert().old_record = None;
                     break;
                 }
@@ -11939,22 +10944,8 @@ pub(super) fn op_insert(
                 assert!(!route.dependent_views.is_empty());
 
                 let (key, values) = {
-                    let key = match &state.registers[*key_reg].get_value() {
-                        Value::Numeric(Numeric::Integer(i)) => *i,
-                        _ => unreachable!("expected integer key"),
-                    };
-
-                    let record = match &state.registers[*record_reg] {
-                        Register::Record(r) => std::borrow::Cow::Borrowed(r),
-                        Register::Value(value) => {
-                            let values = [value];
-                            let record = ImmutableRecord::from_values(values, values.len())?;
-                            std::borrow::Cow::Owned(record)
-                        }
-                        Register::Aggregate(..) => {
-                            unreachable!("Cannot insert an aggregate value.")
-                        }
-                    };
+                    let key = insert_key(&state.registers, *key_reg);
+                    let record = insert_record(&state.registers, *record_reg)?;
 
                     // Add insertion of new row to view deltas
                     let new_values = record.get_values_owned()?;
@@ -12004,6 +10995,131 @@ pub(super) fn op_insert(
     state.active_op_state.clear();
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Writes the row of an `Insert` instruction at the position of its cursor. Then it sets
+/// last_insert_rowid() and counts the row, as the flags say. Returns false if it does not count
+/// the row, because the row is in the schema table or in an ephemeral table.
+///
+/// If the write waits for I/O, the next call must get the same `is_noop_update`. It has the result
+/// of the first step, so that this step does not run again.
+#[inline(always)]
+fn write_table_row(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Connection,
+    is_noop_update: &mut Option<bool>,
+) -> IOResultOr<bool> {
+    load_insn!(
+        Insert {
+            cursor: cursor_id,
+            key_reg,
+            record_reg,
+            flag,
+            table_name: _,
+        },
+        insn
+    );
+    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
+    // ephemeral B-tree, so the emitter does not have to set the flag for it.
+    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
+        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
+    let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
+    let has_rowid = cursor.has_rowid();
+
+    // UPDATE fast path: skip the physical write if the target row already
+    // has the exact same record payload. This check is isolated in its own
+    // step so that cursor.rowid()/record() IO yields never interleave
+    // with a partially-completed cursor.insert().
+    //
+    // In MVCC mode this check must be skipped: after Delete, cursor.record()
+    // cannot reliably return the pre-delete payload (btree-resident rows
+    // still appear physically intact, MVCC-store rows become invisible).
+    // The noop check is fundamentally incompatible with the MVCC
+    // Delete+Insert update pattern.
+    //
+    // TODO: add some InsertFlags that allows us to skip this check when we know for
+    // certain that the update is not a no-op to avoid the branch.
+    if is_noop_update.is_none() {
+        // An INSERT never overwrites a row in place, so it skips this check. Any
+        // other write to a table, such as UPDATE, can.
+        let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
+            && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
+            && !is_ephemeral
+            && has_rowid
+            && !cursor.is_mvcc();
+        *is_noop_update = Some(
+            may_be_noop_update
+                && crate::return_if_io!(cursor.rowid())
+                    == Some(insert_key(&state.registers, *key_reg))
+                && {
+                    let record = insert_record(&state.registers, *record_reg)?;
+                    crate::return_if_io!(cursor.payload_equals(record.get_payload()))
+                },
+        );
+    }
+
+    if *is_noop_update != Some(true) {
+        let record = insert_record(&state.registers, *record_reg)?;
+        let key = if has_rowid {
+            BTreeKey::new_table_rowid(insert_key(&state.registers, *key_reg), Some(&record))
+        } else {
+            BTreeKey::new_index_key(record.as_record_ref())
+        };
+        crate::return_if_io!(cursor.insert(&key));
+        state.record_rows_written(1);
+    }
+
+    // Only update last_insert_rowid for regular table inserts, not schema modifications.
+    // An MVCC cursor reports its table id as the root page, so the
+    // schema table shows up as SQLITE_SCHEMA_MVCC_TABLE_ID there
+    // instead of page 1.
+    let root_page = get_cursor!(state, *cursor_id).as_btree_mut().root_page();
+    let is_schema_root = root_page == 1
+        || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
+    if is_ephemeral || is_schema_root {
+        return Ok(IOResult::Done(false));
+    }
+    if has_rowid && flag.has(InsertFlags::SET_LAST_ROWID) {
+        connection.update_last_rowid(insert_key(&state.registers, *key_reg));
+    }
+    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
+            state.record_total_change();
+        } else {
+            state.record_statement_change();
+        }
+    }
+    Ok(IOResult::Done(true))
+}
+
+/// The record in the record register of an `Insert` instruction.
+#[inline(always)]
+fn insert_record(
+    registers: &super::registers::Registers,
+    record_reg: usize,
+) -> Result<std::borrow::Cow<'_, ImmutableRecord>> {
+    match &registers[record_reg] {
+        Register::Record(r) => Ok(std::borrow::Cow::Borrowed(r)),
+        Register::Value(value) => {
+            let values = [value];
+            let record = ImmutableRecord::from_values(values, values.len())?;
+            Ok(std::borrow::Cow::Owned(record))
+        }
+        Register::Aggregate(..) => {
+            unreachable!("Cannot insert an aggregate value.")
+        }
+    }
+}
+
+/// The rowid in the key register of an `Insert` instruction.
+#[inline(always)]
+fn insert_key(registers: &super::registers::Registers, key_reg: usize) -> i64 {
+    match registers[key_reg].get_value() {
+        Value::Numeric(Numeric::Integer(rowid)) => *rowid,
+        _ => unreachable!("expected integer key in insert"),
+    }
 }
 
 pub(super) fn op_int_64(
@@ -12067,118 +11183,121 @@ pub(super) fn op_delete(
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
 
-    loop {
-        match state.active_op_state.delete().sub_state {
-            OpDeleteSubState::MaybeCaptureRecord => {
-                let route = if program.prepared().has_materialized_views {
-                    change_log_route(program, state, connection, *cursor_id)?
-                } else {
-                    None
-                };
-                let Some(route) = route else {
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                    continue;
-                };
-                if route.dependent_views.is_empty() {
+    // Without materialized views, the delete is the only step, so it needs no state.
+    if !program.prepared().has_materialized_views {
+        return_if_io!(state, state.get_cursor(*cursor_id).as_btree_mut().delete());
+        // Increment metrics for row write (DELETE is a write operation)
+        state.record_rows_written(1);
+    } else {
+        loop {
+            match state.active_op_state.delete().sub_state {
+                OpDeleteSubState::MaybeCaptureRecord => {
+                    let Some(route) = change_log_route(program, state, connection, *cursor_id)?
+                    else {
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
+                        continue;
+                    };
+                    if route.dependent_views.is_empty() {
+                        state.active_op_state.delete().route = Some(route);
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
+                        continue;
+                    }
+
+                    let deleted_record = {
+                        let cursor = state.get_cursor(*cursor_id);
+                        let cursor = cursor.as_btree_mut();
+                        // Get the current key
+                        let maybe_key = return_if_io!(state, cursor.rowid());
+                        let key = maybe_key.ok_or_else(|| {
+                            LimboError::InternalError("Cannot delete: no current row".to_string())
+                        })?;
+                        // Get the current record before deletion and extract values
+                        let maybe_record = return_if_io!(state, cursor.record());
+                        if let Some(record) = maybe_record {
+                            let values = record.get_values_owned()?;
+                            let values = if route.is_materialized_view {
+                                values
+                            } else {
+                                normalize_table_change_record(&route.table, key, values)?
+                            };
+                            Some((key, values))
+                        } else {
+                            None
+                        }
+                    };
+                    state.active_op_state.delete().deleted_record = deleted_record;
                     state.active_op_state.delete().route = Some(route);
                     state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
                     continue;
                 }
-
-                let deleted_record = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    // Get the current key
-                    let maybe_key = return_if_io!(state, cursor.rowid());
-                    let key = maybe_key.ok_or_else(|| {
-                        LimboError::InternalError("Cannot delete: no current row".to_string())
-                    })?;
-                    // Get the current record before deletion and extract values
-                    let maybe_record = return_if_io!(state, cursor.record());
-                    if let Some(record) = maybe_record {
-                        let values = record.get_values_owned()?;
-                        let values = if route.is_materialized_view {
-                            values
-                        } else {
-                            normalize_table_change_record(&route.table, key, values)?
-                        };
-                        Some((key, values))
-                    } else {
-                        None
+                OpDeleteSubState::Delete => {
+                    {
+                        let cursor = state.get_cursor(*cursor_id);
+                        let cursor = cursor.as_btree_mut();
+                        return_if_io!(state, cursor.delete());
                     }
-                };
-                state.active_op_state.delete().deleted_record = deleted_record;
-                state.active_op_state.delete().route = Some(route);
-                state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                continue;
-            }
-            OpDeleteSubState::Delete => {
-                {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.delete());
-                }
-                // Increment metrics for row write (DELETE is a write operation)
-                state.record_rows_written(1);
-                let has_change_log_subscribers = state
-                    .active_op_state
-                    .delete()
-                    .route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
-                if !has_change_log_subscribers {
-                    break;
-                }
-                state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
-                continue;
-            }
-            OpDeleteSubState::ApplyViewChange => {
-                let Some((key, values)) = state.active_op_state.delete().deleted_record.take()
-                else {
-                    // No record existed at the delete position; nothing to publish.
-                    break;
-                };
-                let delete_state = state.active_op_state.delete();
-                let route = delete_state.route.as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "changed btree for {table_name} missing from schema"
-                    ))
-                })?;
-                assert!(!route.dependent_views.is_empty());
-                let spill_started = if route.is_materialized_view {
-                    let (values, weight) =
-                        materialized_view_record_change(&route.table, values, -1)?;
-                    connection.transaction_changes.change(
-                        &route.table,
-                        &route.dependent_views,
-                        key,
-                        values,
-                        weight,
-                        connection.get_temp_store(),
-                    )?
-                } else {
-                    connection.transaction_changes.delete(
-                        &route.table,
-                        &route.dependent_views,
-                        key,
-                        values,
-                        connection.get_temp_store(),
-                    )?
-                };
-                if spill_started {
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::WaitForSpill;
+                    // Increment metrics for row write (DELETE is a write operation)
+                    state.record_rows_written(1);
+                    let has_change_log_subscribers = state
+                        .active_op_state
+                        .delete()
+                        .route
+                        .as_ref()
+                        .is_some_and(|route| !route.dependent_views.is_empty());
+                    if !has_change_log_subscribers {
+                        break;
+                    }
+                    state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
                     continue;
                 }
-                break;
-            }
-            OpDeleteSubState::WaitForSpill => {
-                return_if_io!(state, connection.transaction_changes.finish_spill());
-                break;
+                OpDeleteSubState::ApplyViewChange => {
+                    let Some((key, values)) = state.active_op_state.delete().deleted_record.take()
+                    else {
+                        // No record existed at the delete position; nothing to publish.
+                        break;
+                    };
+                    let delete_state = state.active_op_state.delete();
+                    let route = delete_state.route.as_ref().ok_or_else(|| {
+                        LimboError::InternalError(format!(
+                            "changed btree for {table_name} missing from schema"
+                        ))
+                    })?;
+                    assert!(!route.dependent_views.is_empty());
+                    let spill_started = if route.is_materialized_view {
+                        let (values, weight) =
+                            materialized_view_record_change(&route.table, values, -1)?;
+                        connection.transaction_changes.change(
+                            &route.table,
+                            &route.dependent_views,
+                            key,
+                            values,
+                            weight,
+                            connection.get_temp_store(),
+                        )?
+                    } else {
+                        connection.transaction_changes.delete(
+                            &route.table,
+                            &route.dependent_views,
+                            key,
+                            values,
+                            connection.get_temp_store(),
+                        )?
+                    };
+                    if spill_started {
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::WaitForSpill;
+                        continue;
+                    }
+                    break;
+                }
+                OpDeleteSubState::WaitForSpill => {
+                    return_if_io!(state, connection.transaction_changes.finish_spill());
+                    break;
+                }
             }
         }
+        state.active_op_state.clear();
     }
 
-    state.active_op_state.clear();
     // DELETEs do not count towards the total changes if they are part of an UPDATE statement,
     // i.e. the DELETE and subsequent INSERT of a row are the same "change". Rows removed
     // from an ephemeral table, such as a recursive CTE queue or a window frame buffer,
@@ -12190,7 +11309,7 @@ pub(super) fn op_delete(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) enum OpIdxDeleteState {
     Seeking,
     Deleting,
@@ -12200,7 +11319,7 @@ pub(super) fn op_idx_delete(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxDelete {
@@ -12223,74 +11342,67 @@ pub(super) fn op_idx_delete(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    loop {
-        #[cfg(debug_assertions)]
-        tracing::debug!(
-            "op_idx_delete(cursor_id={}, start_reg={}, num_regs={}, rootpage={}, state={:?})",
-            cursor_id,
-            start_reg,
-            num_regs,
-            state.get_cursor(*cursor_id).as_btree_mut().root_page(),
-            state.active_op_state.idx_delete()
-        );
-        match state.active_op_state.idx_delete() {
-            OpIdxDeleteState::Seeking => {
-                let found = match seek_internal(
-                    program,
-                    state,
-                    connection,
-                    pager,
-                    RecordSource::Unpacked {
-                        start_reg: *start_reg,
-                        num_regs: *num_regs,
-                    },
-                    *cursor_id,
-                    true,
-                    SeekOp::GE { eq_only: true },
-                ) {
-                    Ok(SeekInternalResult::Found) => true,
-                    Ok(SeekInternalResult::NotFound) => false,
-                    Ok(SeekInternalResult::IO(io)) => return Ok(state.suspend_on_io(io)),
-                    Err(e) => return Err(e.into()),
-                };
+    // Most deletes do not wait for I/O, and then the state is never stored.
+    let is_key_found = !state.active_op_state.is_idle()
+        && *state.active_op_state.idx_delete() == OpIdxDeleteState::Deleting;
+    #[cfg(debug_assertions)]
+    tracing::debug!(
+        "op_idx_delete(cursor_id={}, start_reg={}, num_regs={}, rootpage={}, is_key_found={})",
+        cursor_id,
+        start_reg,
+        num_regs,
+        state.get_cursor(*cursor_id).as_btree_mut().root_page(),
+        is_key_found
+    );
+    if !is_key_found {
+        let found = match seek_internal(
+            state,
+            RecordSource::Unpacked {
+                start_reg: *start_reg,
+                num_regs: *num_regs,
+            },
+            *cursor_id,
+            true,
+            SeekOp::GE { eq_only: true },
+        )? {
+            SeekInternalResult::Found => true,
+            SeekInternalResult::NotFound => false,
+            SeekInternalResult::IO(io) => return Ok(state.suspend_on_io(io)),
+        };
 
-                if !found {
-                    // If we didn't find it because a txn we depended on was aborted, then it means it isn't really corrupt, we simply
-                    // might have found some garbage data because other tx trashed all row versions we depended on (basically it sets begin: None, end: None).
-                    if connection.mvcc_tx_should_abort() {
-                        return Err(LimboError::CommitDependencyAborted.into());
-                    }
-                    // If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found
-                    // Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
+        if !found {
+            // If we didn't find it because a txn we depended on was aborted, then it means it isn't really corrupt, we simply
+            // might have found some garbage data because other tx trashed all row versions we depended on (basically it sets begin: None, end: None).
+            if connection.mvcc_tx_should_abort() {
+                return Err(LimboError::CommitDependencyAborted.into());
+            }
+            // If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found
+            // Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
 
-                    if *raise_error_if_no_matching_entry {
-                        let reg_values = (*start_reg..*start_reg + *num_regs)
-                            .map(|i| &state.registers[i])
-                            .collect::<Vec<_>>();
-                        return Err(LimboError::Corrupt(format!(
-                            "IdxDelete: no matching index entry found for key {reg_values:?} while seeking"
-                        )).into());
-                    }
-                    state.pc += 1;
-                    state.active_op_state.clear();
-                    return Ok(InsnFunctionStepResult::Step);
-                }
-                *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
+            if *raise_error_if_no_matching_entry {
+                let reg_values = (*start_reg..*start_reg + *num_regs)
+                    .map(|i| &state.registers[i])
+                    .collect::<Vec<_>>();
+                return Err(LimboError::Corrupt(format!(
+                    "IdxDelete: no matching index entry found for key {reg_values:?} while seeking"
+                ))
+                .into());
             }
-            OpIdxDeleteState::Deleting => {
-                {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.delete());
-                }
-                // Increment metrics for index write (delete is a write operation)
-                state.record_rows_written(1);
-                state.pc += 1;
-                state.active_op_state.clear();
-                return Ok(InsnFunctionStepResult::Step);
-            }
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
         }
     }
+
+    let result = state.get_cursor(*cursor_id).as_btree_mut().delete()?;
+    if let IOResult::IO(io) = result {
+        *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
+        return Ok(state.suspend_on_io(io));
+    }
+    // Increment metrics for index write (delete is a write operation)
+    state.record_rows_written(1);
+    state.pc += 1;
+    state.active_op_state.clear();
+    Ok(InsnFunctionStepResult::Step)
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -12310,8 +11422,8 @@ pub(super) fn op_idx_insert(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxInsert {
@@ -12348,113 +11460,124 @@ pub(super) fn op_idx_insert(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    let record_to_insert = match &state.registers[record_reg] {
-        Register::Record(ref r) => r,
-        o => {
-            return Err(LimboError::InternalError(format!("expected record, got {o:?}")).into());
-        }
+    // Most writes do not wait for I/O, and then the state is never stored.
+    let mut op_state = if state.active_op_state.is_idle() {
+        OpIdxInsertState::MaybeSeek
+    } else {
+        *state.active_op_state.idx_insert()
     };
+    let result = insert_index_key(program, state, &mut op_state, cursor_id, record_reg, flags)?;
+    if let IOResult::IO(io) = result {
+        *state.active_op_state.idx_insert() = op_state;
+        return Ok(state.suspend_on_io(io));
+    }
+    state.active_op_state.clear();
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
 
-    match *state.active_op_state.idx_insert() {
-        OpIdxInsertState::MaybeSeek => {
-            let (_, cursor_type) = program
-                .cursor_ref
-                .get(cursor_id)
-                .expect("cursor_id should exist in cursor_ref");
-            let CursorType::BTreeIndex(index_meta) = cursor_type else {
-                panic!("IdxInsert: not a BTreeIndex cursor");
-            };
-
-            // APPEND: SeekEnd put the cursor after the last entry, and the key
-            // is larger than every key of the index. The spec of
-            // `BTreeCursor::insert_into_page` compares it with the last entry.
-            //
-            // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
-            // Skip the redundant seek and go directly to insert.
-            // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
-            //
-            // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
-            // (since NULLs can't conflict), so we must fall back to seeking here.
-            if flags.has(IdxInsertFlags::APPEND)
-                || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
-            {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert { key_is_new: true };
-                return Ok(InsnFunctionStepResult::Step);
-                // Fall through to do the seek since NoConflict skipped it due to NULLs
-            }
-
-            match seek_internal(
-                program,
-                state,
-                connection,
-                pager,
-                RecordSource::Packed { record_reg },
-                cursor_id,
-                true,
-                SeekOp::GE { eq_only: true },
-            )? {
-                SeekInternalResult::Found => {
-                    *state.active_op_state.idx_insert() = if index_meta.unique {
-                        OpIdxInsertState::UniqueConstraintCheck
-                    } else {
-                        OpIdxInsertState::Insert { key_is_new: false }
-                    };
-                    Ok(InsnFunctionStepResult::Step)
-                }
-                SeekInternalResult::NotFound => {
-                    *state.active_op_state.idx_insert() =
-                        OpIdxInsertState::Insert { key_is_new: true };
-                    Ok(InsnFunctionStepResult::Step)
-                }
-                SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
-            }
-        }
-        OpIdxInsertState::UniqueConstraintCheck => {
-            let ignore_conflict = 'i: {
-                let (cursor, index_info) = get_cursor!(state, cursor_id).as_index_cursor_mut();
-                let has_rowid = cursor.has_rowid();
-                let record_opt = return_if_io!(state, cursor.record());
-                let Some(record) = record_opt.as_ref() else {
-                    // Cursor not pointing at a record — table is empty or past last
-                    break 'i false;
+/// Writes the key of an `IdxInsert` instruction. If the write waits for I/O, `op_state` is the
+/// step where the next call continues.
+#[inline(always)]
+fn insert_index_key(
+    program: &Program,
+    state: &mut ProgramState,
+    op_state: &mut OpIdxInsertState,
+    cursor_id: usize,
+    record_reg: usize,
+    flags: IdxInsertFlags,
+) -> IOResultOr<()> {
+    loop {
+        let Register::Record(record_to_insert) = &state.registers[record_reg] else {
+            return Err(LimboError::InternalError(format!(
+                "expected record, got {:?}",
+                state.registers[record_reg]
+            ))
+            .into());
+        };
+        match *op_state {
+            OpIdxInsertState::MaybeSeek => {
+                let (_, cursor_type) = program
+                    .cursor_ref
+                    .get(cursor_id)
+                    .expect("cursor_id should exist in cursor_ref");
+                let CursorType::BTreeIndex(index_meta) = cursor_type else {
+                    panic!("IdxInsert: not a BTreeIndex cursor");
                 };
-                // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
-                // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
-                let existing_key_len = record.column_count().saturating_sub(usize::from(has_rowid));
-                if existing_key_len != record_to_insert.column_count() {
-                    break 'i false;
+
+                // APPEND: SeekEnd put the cursor after the last entry, and the key
+                // is larger than every key of the index. The spec of
+                // `BTreeCursor::insert_into_page` compares it with the last entry.
+                //
+                // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
+                // Skip the redundant seek and go directly to insert.
+                // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
+                //
+                // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
+                // (since NULLs can't conflict), so we must fall back to seeking here.
+                if flags.has(IdxInsertFlags::APPEND)
+                    || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+                {
+                    *op_state = OpIdxInsertState::Insert { key_is_new: true };
+                    continue;
                 }
 
-                let conflict = compare_immutable_iter(
-                    record.iter()?,
-                    record_to_insert.iter()?,
-                    &index_info.key_info,
-                )?
-                .is_eq();
-                if conflict {
-                    if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
-                        break 'i true;
+                *op_state = match seek_internal(
+                    state,
+                    RecordSource::Packed { record_reg },
+                    cursor_id,
+                    true,
+                    SeekOp::GE { eq_only: true },
+                )? {
+                    SeekInternalResult::Found if index_meta.unique => {
+                        OpIdxInsertState::UniqueConstraintCheck
                     }
-                    return Err(LimboError::Constraint(
-                        "UNIQUE constraint failed: duplicate key".into(),
-                    )
-                    .into());
-                }
-
-                false
-            };
-            if ignore_conflict {
-                state.pc += 1;
-                state.active_op_state.clear();
-                Ok(InsnFunctionStepResult::Step)
-            } else {
-                *state.active_op_state.idx_insert() =
-                    OpIdxInsertState::Insert { key_is_new: false };
-                Ok(InsnFunctionStepResult::Step)
+                    SeekInternalResult::Found => OpIdxInsertState::Insert { key_is_new: false },
+                    SeekInternalResult::NotFound => OpIdxInsertState::Insert { key_is_new: true },
+                    SeekInternalResult::IO(io) => return Ok(IOResult::IO(io)),
+                };
             }
-        }
-        OpIdxInsertState::Insert { key_is_new } => {
-            {
+            OpIdxInsertState::UniqueConstraintCheck => {
+                let ignore_conflict = 'i: {
+                    let (cursor, index_info) = get_cursor!(state, cursor_id).as_index_cursor_mut();
+                    let has_rowid = cursor.has_rowid();
+                    let record_opt = crate::return_if_io!(cursor.record());
+                    let Some(record) = record_opt.as_ref() else {
+                        // Cursor not pointing at a record — table is empty or past last
+                        break 'i false;
+                    };
+                    // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
+                    // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
+                    let existing_key_len =
+                        record.column_count().saturating_sub(usize::from(has_rowid));
+                    if existing_key_len != record_to_insert.column_count() {
+                        break 'i false;
+                    }
+
+                    let conflict = compare_immutable_iter(
+                        record.iter()?,
+                        record_to_insert.iter()?,
+                        &index_info.key_info,
+                    )?
+                    .is_eq();
+                    if conflict {
+                        if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
+                            break 'i true;
+                        }
+                        return Err(LimboError::Constraint(
+                            "UNIQUE constraint failed: duplicate key".into(),
+                        )
+                        .into());
+                    }
+
+                    false
+                };
+                if ignore_conflict {
+                    return Ok(IOResult::Done(()));
+                }
+                *op_state = OpIdxInsertState::Insert { key_is_new: false };
+            }
+            OpIdxInsertState::Insert { key_is_new } => {
                 let record = record_to_insert.as_record_ref();
                 let key = if key_is_new {
                     BTreeKey::NewIndexKey(record)
@@ -12462,15 +11585,12 @@ pub(super) fn op_idx_insert(
                     BTreeKey::IndexKey(record)
                 };
                 let cursor = get_cursor!(state, cursor_id);
-                let cursor = cursor.as_btree_mut();
-                return_if_io!(state, cursor.insert(&key));
+                crate::return_if_io!(cursor.as_btree_mut().insert(&key));
+                if flags.has(IdxInsertFlags::NCHANGE) {
+                    state.record_rows_written(1);
+                }
+                return Ok(IOResult::Done(()));
             }
-            if flags.has(IdxInsertFlags::NCHANGE) {
-                state.record_rows_written(1);
-            }
-            state.active_op_state.clear();
-            state.pc += 1;
-            Ok(InsnFunctionStepResult::Step)
         }
     }
 }
@@ -12542,19 +11662,12 @@ fn new_rowid_inner(
     const MAX_ROWID: i64 = i64::MAX;
     const MAX_ATTEMPTS: u32 = 100;
     let has_mv_store = state.mv_store(connection).is_some();
-    if !has_mv_store && state.active_op_state.is_idle() {
-        let cursor = state.get_cursor(*cursor).as_btree_mut() as &mut dyn Any;
-        let new_rowid = cursor
-            .downcast_mut::<BTreeCursor>()
-            .and_then(BTreeCursor::rowid_after_last_row_of_current_page);
-        if let Some(new_rowid) = new_rowid {
-            if *prev_largest_reg > 0 {
-                state.registers.set_int(*prev_largest_reg, new_rowid - 1);
-            }
-            state.registers.set_int(*rowid_reg, new_rowid);
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
-        }
+    if !has_mv_store
+        && state.active_op_state.is_idle()
+        && set_rowid_after_last_row(state, *cursor, *rowid_reg, *prev_largest_reg)
+    {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
     }
     loop {
         match *state.active_op_state.new_rowid() {
@@ -12618,6 +11731,11 @@ fn new_rowid_inner(
                     let cursor = state.get_cursor(*cursor);
                     let cursor = cursor.as_btree_mut();
                     return_if_io!(state, cursor.seek_to_last());
+                }
+                if set_rowid_after_last_row(state, *cursor, *rowid_reg, *prev_largest_reg) {
+                    state.active_op_state.clear();
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
                 }
                 if mvcc_already_initialized {
                     *state.active_op_state.new_rowid() = OpNewRowidState::GoNext;
@@ -12770,6 +11888,31 @@ fn new_rowid_inner(
     }
 }
 
+/// Sets the registers of a `NewRowid` instruction, if its cursor is a B-tree cursor on the last page
+/// of the table. The cursor then is after the last row. Returns whether it did this.
+#[inline(always)]
+fn set_rowid_after_last_row(
+    state: &mut ProgramState,
+    cursor: usize,
+    rowid_reg: usize,
+    prev_largest_reg: usize,
+) -> bool {
+    // In MVCC mode, an ephemeral table and an attached database without MVCC have a B-tree
+    // cursor too. Such a cursor gets its new rowid as without MVCC.
+    let cursor = state.get_cursor(cursor).as_btree_mut() as &mut dyn Any;
+    let Some(new_rowid) = cursor
+        .downcast_mut::<BTreeCursor>()
+        .and_then(BTreeCursor::rowid_after_last_row_of_current_page)
+    else {
+        return false;
+    };
+    if prev_largest_reg > 0 {
+        state.registers.set_int(prev_largest_reg, new_rowid - 1);
+    }
+    state.registers.set_int(rowid_reg, new_rowid);
+    true
+}
+
 #[inline]
 fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
     if matches!(
@@ -12874,20 +12017,14 @@ pub(super) fn op_soft_null(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum OpNoConflictState {
-    Start,
-    Seeking(RecordSource),
-}
-
 /// If a matching record is not found in the btree ("no conflict"), jump to the target PC.
 /// Otherwise, continue execution.
 pub(super) fn op_no_conflict(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         NoConflict {
@@ -12899,77 +12036,57 @@ pub(super) fn op_no_conflict(
         insn
     );
 
-    loop {
-        match *state.active_op_state.no_conflict() {
-            OpNoConflictState::Start => {
-                let record_source = if *num_regs == 0 {
-                    RecordSource::Packed {
-                        record_reg: *record_reg,
-                    }
-                } else {
-                    RecordSource::Unpacked {
-                        start_reg: *record_reg,
-                        num_regs: *num_regs,
-                    }
-                };
+    let record_source = if *num_regs == 0 {
+        RecordSource::Packed {
+            record_reg: *record_reg,
+        }
+    } else {
+        RecordSource::Unpacked {
+            start_reg: *record_reg,
+            num_regs: *num_regs,
+        }
+    };
 
-                // If there is at least one NULL in the index record, there cannot be a conflict so we can immediately jump.
-                let contains_nulls = match &record_source {
-                    RecordSource::Packed { record_reg } => {
-                        let Register::Record(record) = &state.registers[*record_reg] else {
-                            return Err(LimboError::InternalError(
-                                "NoConflict: expected a record in the register".into(),
-                            )
-                            .into());
-                        };
-                        record.iter()?.any(|val| matches!(val, Ok(ValueRef::Null)))
-                    }
-                    RecordSource::Unpacked {
-                        start_reg,
-                        num_regs,
-                    } => (0..*num_regs).any(|i| {
-                        matches!(
-                            &state.registers[start_reg + i],
-                            Register::Value(Value::Null)
-                        )
-                    }),
-                };
+    // If there is at least one NULL in the index record, there cannot be a conflict so we can immediately jump.
+    let contains_nulls = match &record_source {
+        RecordSource::Packed { record_reg } => {
+            let Register::Record(record) = &state.registers[*record_reg] else {
+                return Err(LimboError::InternalError(
+                    "NoConflict: expected a record in the register".into(),
+                )
+                .into());
+            };
+            record.iter()?.any(|val| matches!(val, Ok(ValueRef::Null)))
+        }
+        RecordSource::Unpacked {
+            start_reg,
+            num_regs,
+        } => (0..*num_regs).any(|i| {
+            matches!(
+                &state.registers[start_reg + i],
+                Register::Value(Value::Null)
+            )
+        }),
+    };
 
-                if contains_nulls {
-                    state.pc = target_pc.as_offset_int();
-                    state.active_op_state.clear();
-                    return Ok(InsnFunctionStepResult::Step);
-                } else {
-                    *state.active_op_state.no_conflict() =
-                        OpNoConflictState::Seeking(record_source);
-                }
+    if !contains_nulls {
+        match seek_internal(
+            state,
+            record_source,
+            *cursor_id,
+            true,
+            SeekOp::GE { eq_only: true },
+        )? {
+            SeekInternalResult::Found => {
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
             }
-            OpNoConflictState::Seeking(record_source) => {
-                return match seek_internal(
-                    program,
-                    state,
-                    connection,
-                    pager,
-                    record_source,
-                    *cursor_id,
-                    true,
-                    SeekOp::GE { eq_only: true },
-                )? {
-                    SeekInternalResult::Found => {
-                        state.pc += 1;
-                        state.active_op_state.clear();
-                        Ok(InsnFunctionStepResult::Step)
-                    }
-                    SeekInternalResult::NotFound => {
-                        state.pc = target_pc.as_offset_int();
-                        state.active_op_state.clear();
-                        Ok(InsnFunctionStepResult::Step)
-                    }
-                    SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
-                };
-            }
+            SeekInternalResult::NotFound => {}
+            SeekInternalResult::IO(io) => return Ok(state.suspend_on_io(io)),
         }
     }
+    state.pc = target_pc.as_offset_int();
+    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_not_exists(
@@ -13269,13 +12386,24 @@ pub(super) fn op_copy(
     if *extra_amount == 0 {
         state.registers.copy(*src_reg, *dst_reg)?;
     } else {
-        for i in 0..=*extra_amount {
-            state.registers.copy(*src_reg + i, *dst_reg + i)?;
-        }
+        copy_range(&mut state.registers, *src_reg, *dst_reg, *extra_amount)?;
     }
-
     state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    return Ok(InsnFunctionStepResult::Step);
+
+    // not inlined, so that the usual copy of one register needs no stack frame for the loop
+    #[inline(never)]
+    fn copy_range(
+        registers: &mut super::registers::Registers,
+        src_reg: usize,
+        dst_reg: usize,
+        extra_amount: usize,
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        for i in 0..=extra_amount {
+            registers.copy(src_reg + i, dst_reg + i)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reopening a cursor slot invalidates any deferred seek that points to it or
@@ -14423,12 +13551,6 @@ pub(super) fn op_sequence_commit_inner_tx(
             state.sequence_inner_tx_pending = None;
             conn.set_mv_tx_for_db(*db, saved_outer);
             // Bail out with Busy when the retry budget is exhausted.
-            // Routing this through `Insn::Halt { err_code: SQLITE_BUSY }`
-            // would land in `op_halt`'s constraint_error catch-all and be
-            // mis-wrapped as `LimboError::Constraint("undocumented halt
-            // error code ...")` — `halt()` is for permanent statement
-            // errors, not transient retryable ones. Returning Err here
-            // surfaces as a proper `LimboError::Busy` to the caller.
             state.sequence_inner_retry_count = state.sequence_inner_retry_count.saturating_add(1);
             // Mirror onto the connection so cross-statement observers (tests
             // asserting that the non-CYCLE hot path is conflict-free) can
@@ -16027,11 +15149,11 @@ pub(super) fn op_reset_once(
 }
 
 pub(super) fn op_found(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, target_pc, record_reg, num_regs) = match insn {
         Insn::NotFound {
@@ -16062,10 +15184,7 @@ pub(super) fn op_found(
         }
     };
     let seek_result = match seek_internal(
-        program,
         state,
-        connection,
-        pager,
         record_source,
         *cursor_id,
         true,
@@ -16111,10 +15230,7 @@ pub(super) fn op_affinity(
         .into());
     }
 
-    let registers = &mut *state.registers.write(*start_reg..*start_reg + count.get());
-    for (register, &affinity_code) in registers.iter_mut().zip(affinities.as_bytes()) {
-        apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-    }
+    state.registers.apply_affinities(*start_reg, affinities);
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -16405,11 +15521,14 @@ pub(super) fn op_cast(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Regenerate trigger SQL from its in-memory fields to keep trigger.sql
-/// in sync after table/column renames. `table_qualifier` is the `db.` of the
-/// trigger's `ON db.t` as its SQL wrote it, which the new SQL has to keep.
+/// Regenerate trigger SQL from its in-memory fields and `commands`, the
+/// commands of its body, to keep the SQL of the trigger in sync after
+/// table/column renames. `table_qualifier` is the `db.` of the trigger's
+/// `ON db.t` as its SQL wrote it, which the new SQL has to keep.
 fn regenerate_trigger_sql(
     trigger: &crate::schema::Trigger,
+    when_clause: Option<&ast::Expr>,
+    commands: &[ast::TriggerCmd],
     table_qualifier: Option<Name>,
 ) -> String {
     use crate::translate::trigger::create_trigger_to_sql;
@@ -16432,8 +15551,8 @@ fn regenerate_trigger_sql(
         &trigger.event,
         &tbl_name,
         trigger.for_each_row,
-        trigger.when_clause.as_ref(),
-        &trigger.commands,
+        when_clause,
+        commands,
     )
 }
 
@@ -16460,22 +15579,29 @@ fn rewrite_trigger_for_table_rename(
     unqualified_names_table: bool,
     table_qualifiers: Option<&[String]>,
 ) {
-    let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
+    // A copy of the schema can share the data of the trigger. Thus the
+    // rename changes a copy of the condition and the commands, and the trigger
+    // gets new data.
+    let data = SqliteTriggerData::of(trigger);
+    let mut when_clause = data.when_clause.clone();
+    let mut commands = data.commands.clone();
     rewrite_trigger_table_refs(
         conn.ident_rules(),
-        trigger.when_clause.as_mut(),
-        &mut trigger.commands,
+        when_clause.as_mut(),
+        &mut commands,
         normalized_from,
         normalized_to,
         unqualified_names_table,
         table_qualifiers,
     );
-    let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
-    if new_sql != old_sql {
-        trigger.sql = new_sql;
-    }
+    let sql = regenerate_trigger_sql(trigger, when_clause.as_ref(), &commands, table_qualifier);
+    trigger.catalog_data = Arc::new(SqliteTriggerData {
+        sql,
+        when_clause,
+        commands,
+    });
 }
 
 pub(super) fn op_rename_table(
@@ -16503,6 +15629,7 @@ pub(super) fn op_rename_table(
     // The new name is as the statement wrote it.
     let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
     let dialect = conn.dialect();
+    let constraint_index_name = dialect.facts().schema.constraint_index_name;
     let stored_change = crate::dialect::TableChange::RenameTable {
         from: &mangled_from,
         to: &mangled_to,
@@ -16522,12 +15649,14 @@ pub(super) fn op_rename_table(
                         &normalized_to,
                     );
                 }
-                if let Some(name) = crate::util::renamed_automatic_index_name(
-                    index.name.as_str(),
-                    &mangled_from,
-                    &mangled_to,
-                ) {
-                    index.name = Ident::with_rules(name, index.name.rules());
+                if constraint_index_name == crate::dialect::ConstraintIndexName::TableAndNumber {
+                    if let Some(name) = crate::util::renamed_automatic_index_name(
+                        index.name.as_str(),
+                        &mangled_from,
+                        &mangled_to,
+                    ) {
+                        index.name = Ident::with_rules(name, index.name.rules());
+                    }
                 }
             });
 
@@ -16584,7 +15713,11 @@ pub(super) fn op_rename_table(
                 // The name keeps the case that the statement gave the new
                 // name, as the schema row does.
                 btree.name = Ident::with_rules(to.clone(), btree.name.rules());
-                btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                dialect.catalog().change_table_definition(
+                    dialect.as_ref(),
+                    btree,
+                    &stored_change,
+                )?;
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -16625,7 +15758,11 @@ pub(super) fn op_rename_table(
                         fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
                 }
-                child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                dialect.catalog().change_table_definition(
+                    dialect.as_ref(),
+                    child_btree,
+                    &stored_change,
+                )?;
             }
         }
 
@@ -16696,7 +15833,10 @@ pub(super) fn op_rename_table(
         let trigger_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
         for trigger_namespace in trigger_namespaces {
             for trigger_arc in schema.triggers_mut(trigger_namespace) {
-                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
+                if !sql_might_reference_identifier(
+                    &SqliteTriggerData::of(trigger_arc).sql,
+                    &normalized_from,
+                ) {
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
@@ -16793,7 +15933,10 @@ pub(super) fn op_rename_table(
             }
 
             for trigger_arc in schema.triggers_mut(NamespaceId::ROOT) {
-                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
+                if !sql_might_reference_identifier(
+                    &SqliteTriggerData::of(trigger_arc).sql,
+                    &normalized_from,
+                ) {
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
@@ -16814,68 +15957,6 @@ pub(super) fn op_rename_table(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Renames the table `normalized_from` to `to` in a view. In a database
-/// with namespaces, `unqualified_names_table` says whether the view is in
-/// the table's namespace, and `table_qualifiers` are the names of that
-/// namespace; without namespaces both are ignored.
-fn rewrite_view_for_table_rename(
-    rules: &dyn IdentRules,
-    view: ast::Stmt,
-    normalized_from: &str,
-    to: &str,
-    unqualified_names_table: bool,
-    table_qualifiers: Option<&[String]>,
-) -> Option<(String, ast::Select)> {
-    let ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        mut select,
-    } = view
-    else {
-        panic!("rewrite_view_for_table_rename called with a statement that is not CREATE VIEW");
-    };
-    let old_select = select.clone();
-    match table_qualifiers {
-        Some(qualifiers) => rewrite_select_namespace_table_refs(
-            rules,
-            &mut select,
-            normalized_from,
-            to,
-            unqualified_names_table,
-            qualifiers,
-        ),
-        None => rewrite_select_table_refs(rules, &mut select, normalized_from, to),
-    }
-    if select == old_select {
-        return None;
-    }
-    let new_sql = ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        select: select.clone(),
-    }
-    .to_string();
-    Some((new_sql, select))
-}
-
-/// The qualifiers that name `namespace` in the body of a view, or None when
-/// the database has no namespaces and any qualifier may name a table.
-fn table_qualifiers(schema: &Schema, namespace: NamespaceId) -> Option<Vec<String>> {
-    if !schema.supports_namespaces() {
-        return None;
-    }
-    let name = if namespace.is_root() {
-        Some("main")
-    } else {
-        schema.namespace_name(namespace)
-    };
-    Some(name.into_iter().map(str::to_string).collect())
-}
-
 pub(super) fn op_drop_column(
     _program: &Program,
     state: &mut ProgramState,
@@ -16889,7 +15970,7 @@ pub(super) fn op_drop_column(
         namespace,
         table,
         column_index,
-        dialect_sql,
+        stored_definition,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -16930,7 +16011,7 @@ pub(super) fn op_drop_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
-                btree.dialect_sql.clone_from(dialect_sql);
+                btree.stored_definition.clone_from(stored_definition);
                 btree.columns_mut().remove(*column_index);
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
@@ -16960,26 +16041,6 @@ pub(super) fn op_drop_column(
     })??;
 
     conn.with_schema(*db, |schema| -> crate::Result<()> {
-        let dropped = format!(
-            "column {column_name} of table {}",
-            conn.dialect().relation_name_in_messages(
-                &conn,
-                schema,
-                *namespace,
-                &normalized_table_name
-            )
-        );
-        let dependents = views_broken_by_dropped_column(
-            &conn,
-            schema,
-            *db,
-            *namespace,
-            &normalized_table_name,
-            &dropped,
-        );
-        if !dependents.is_empty() {
-            return Err(LimboError::dependent_objects(dropped, dependents));
-        }
         for (view_name, view) in schema.views(*namespace) {
             let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
             let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
@@ -16994,48 +16055,6 @@ pub(super) fn op_drop_column(
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-/// A description of each view that the dialect says depends on `table` of
-/// `namespace` and that can no longer be prepared now that the table has
-/// lost a column. `dropped` names the column, as in `column c of table t`.
-fn views_broken_by_dropped_column(
-    conn: &Arc<Connection>,
-    schema: &crate::schema::Schema,
-    db: usize,
-    namespace: NamespaceId,
-    table: &str,
-    dropped: &str,
-) -> Vec<String> {
-    if db != MAIN_DB_ID {
-        return Vec::new();
-    }
-    conn.dialect()
-        .relation_dependents(schema, namespace, table)
-        .iter()
-        .rev()
-        .filter_map(|dependent| match &dependent.object {
-            DependentObject::View { namespace, name } => Some((dependent, *namespace, name)),
-            // The foreign keys that reference the table do not read its
-            // columns.
-            DependentObject::ForeignKey { .. } => None,
-        })
-        .filter(|(_, view_namespace, name)| {
-            let view_select_sql = select_from_view_sql(conn, db, schema, *view_namespace, name);
-            conn.prepare_sqlite(view_select_sql.as_str()).is_err()
-        })
-        .map(|(dependent, view_namespace, name)| {
-            if dependent.depends_on.0 == namespace && dependent.depends_on.1 == table {
-                let view_name =
-                    conn.dialect()
-                        .relation_name_in_messages(conn, schema, view_namespace, name);
-
-                format!("view {view_name} depends on {dropped}")
-            } else {
-                crate::translate::view::describe_dependent(conn, schema, dependent)
-            }
-        })
-        .collect()
 }
 
 /// SQL that selects from the view `view_name` of database `db`, named with
@@ -17063,14 +16082,14 @@ fn select_from_view_sql(
     )
 }
 
-pub(super) fn op_add_column(
+pub(super) fn op_set_column(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(AddColumn { data }, insn);
+    load_insn!(SetColumn { data }, insn);
 
     let conn = connection.clone();
     let new_check_constraints = data.check_constraints.try_to_vec()?;
@@ -17084,8 +16103,14 @@ pub(super) fn op_add_column(
             &dialect,
             &conn.syms.read(),
             |btree, _| {
-                btree.dialect_sql.clone_from(&data.dialect_sql);
-                btree.columns_mut().try_push(data.column.clone())?;
+                btree.stored_definition.clone_from(&data.stored_definition);
+                let mut columns = btree.columns_mut();
+                if data.column_index == columns.len() {
+                    columns.try_push(data.column.clone())?;
+                } else {
+                    columns[data.column_index] = data.column.clone();
+                }
+                drop(columns);
                 // Update CHECK constraints to include any constraints from the new column
                 btree.check_constraints = new_check_constraints;
                 // Update foreign keys to include any FK constraints from the new column
@@ -17261,14 +16286,13 @@ pub(super) fn op_alter_column(
                 }
                 match &new_column {
                     None => {
-                        btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
                         btree.columns_mut()[*column_index]
                             .name
                             .clone_from(&new_name);
                     }
                     Some(new_column) => {
                         turso_assert!(
-                            btree.dialect_sql.is_none(),
+                            !btree.stored_definition.is_dialect_text(),
                             "ALTER COLUMN is refused for a table whose text the dialect wrote"
                         );
                         btree.columns_mut()[*column_index] = new_column.clone();
@@ -17406,6 +16430,14 @@ pub(super) fn op_alter_column(
                     }
                 }
 
+                // The catalog gets the table when all its parts have the new name.
+                if new_column.is_none() {
+                    dialect.catalog().change_table_definition(
+                        dialect.as_ref(),
+                        btree,
+                        &stored_rename,
+                    )?;
+                }
                 Ok(())
             },
         )?;
@@ -17451,7 +16483,11 @@ pub(super) fn op_alter_column(
                 // The schema row of the child names the new column, so its text in memory
                 // does too.
                 if *rename {
-                    child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
+                    dialect.catalog().change_table_definition(
+                        dialect.as_ref(),
+                        child_btree,
+                        &stored_rename,
+                    )?;
                 }
             }
         }
@@ -17535,10 +16571,14 @@ fn replace_trigger_sql(
         .trigger_mut(namespace, trigger_name)
         .expect("rewritten trigger should be in schema");
     let trigger = Arc::make_mut(trigger);
-    trigger.sql = sql.to_string();
     trigger.event = event;
-    trigger.when_clause = when_clause.map(|expr| *expr);
-    trigger.commands = commands;
+    // The trigger gets new data, because a copy of the schema can share the
+    // old data.
+    trigger.catalog_data = Arc::new(SqliteTriggerData {
+        sql: sql.to_string(),
+        when_clause: when_clause.map(|expr| *expr),
+        commands,
+    });
     Ok(())
 }
 
@@ -17582,7 +16622,7 @@ pub(super) fn op_add_constraint(
             &dialect,
             &connection.syms.read(),
             |btree, _| {
-                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.stored_definition.clone_from(&data.stored_definition);
                 btree.unique_sets = unique_sets;
                 btree.foreign_keys = foreign_keys;
                 btree.check_constraints = check_constraints;
@@ -17880,12 +16920,12 @@ pub(super) fn op_fk_counter(
     load_insn!(FkCounter { count, counter }, insn);
     match counter {
         FkCounterKind::Statement => state.count_fk_immediate(count, |state, info| {
-            build_constraint_violation_error(
+            constraint_violation_error(
                 program,
                 state,
-                Some(info),
-                SQLITE_CONSTRAINT_FOREIGNKEY,
+                info,
                 "FOREIGN KEY constraint failed",
+                ErrorAction::Abort,
             )
         }),
         FkCounterKind::Transaction(counter) => {
@@ -17963,12 +17003,12 @@ pub(super) fn op_fk_restrict(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    let error = build_constraint_violation_error(
+    let error = constraint_violation_error(
         program,
         state,
-        constraint_info.as_deref(),
-        SQLITE_CONSTRAINT_FOREIGNKEY,
+        constraint_info,
         "FOREIGN KEY constraint failed",
+        ErrorAction::Abort,
     );
     // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
     // actions fires during row execution, while PostgreSQL checks every key
@@ -17986,6 +17026,48 @@ pub(super) fn op_fk_restrict(
     Ok(InsnFunctionStepResult::Step)
 }
 
+/// The error of the failed constraint `info`. See [HaltError::Constraint].
+fn constraint_violation_error(
+    program: &Program,
+    state: &ProgramState,
+    info: &ConstraintInfo,
+    description: &str,
+    action: ErrorAction,
+) -> LimboError {
+    let message = match info.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
+            format!("UNIQUE constraint failed: {description}")
+        }
+        ConstraintKind::Check => format!("CHECK constraint failed: {description}"),
+        ConstraintKind::NotNull => format!("NOT NULL constraint failed: {description}"),
+        ConstraintKind::ForeignKey
+        | ConstraintKind::Trigger
+        | ConstraintKind::Datatype
+        | ConstraintKind::Other => description.to_string(),
+    };
+    let mut violation = ConstraintViolation::new(info.kind, message);
+    violation.error_action = action;
+    violation.table_name = Some(info.table_name.as_str().to_string());
+    violation.constraint_name.clone_from(&info.constraint_name);
+    violation.index.clone_from(&info.index);
+    violation.column_names = info
+        .column_names
+        .iter()
+        .map(|name| name.as_str().to_string())
+        .collect();
+    if !program.hides_constraint_values {
+        violation.values = info
+            .violation_regs
+            .iter()
+            .map(|&reg| state.registers[reg as usize].get_value().clone())
+            .collect();
+        violation.row_values = info.row_values;
+    }
+    violation.foreign_key = info.foreign_key.as_deref().cloned();
+    violation.existing_row = program.checks_existing_rows;
+    LimboError::ConstraintViolation(Box::new(violation))
+}
+
 pub(super) fn op_hash_build(
     _program: &Program,
     state: &mut ProgramState,
@@ -17994,25 +17076,6 @@ pub(super) fn op_hash_build(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(HashBuild { data }, insn);
-
-    let mut op_state = match state.active_op_state.hash_build().take().filter(|s| {
-        s.hash_table_id == data.hash_table_id
-            && s.cursor_id == data.cursor_id
-            && s.key_start_reg == data.key_start_reg
-            && s.num_keys == data.num_keys
-    }) {
-        Some(op_state) => op_state,
-        None => OpHashBuildState {
-            values: crate::alloc::Vec::try_with_capacity_ext(data.num_keys + data.num_payload)?,
-            key_idx: 0,
-            payload_idx: 0,
-            rowid: None,
-            cursor_id: data.cursor_id,
-            hash_table_id: data.hash_table_id,
-            key_start_reg: data.key_start_reg,
-            num_keys: data.num_keys,
-        },
-    };
 
     // Create hash table if it doesn't exist yet
     let temp_store = connection.get_temp_store();
@@ -18040,46 +17103,19 @@ pub(super) fn op_hash_build(
         e.insert(HashTable::new(config, pager.io.clone())?);
     }
 
-    // Read pre-computed key values directly from registers
-    while op_state.key_idx < data.num_keys {
-        let i = op_state.key_idx;
-        let reg = &state.registers[data.key_start_reg + i];
-        let value = reg.get_value().clone();
-        // The resume state preallocates space for every key register before the loop starts.
-        op_state.values.push(value);
-        op_state.key_idx += 1;
-    }
-
-    // Read payload values from registers if provided
-    if let Some(payload_reg) = data.payload_start_reg {
-        while op_state.payload_idx < data.num_payload {
-            let i = op_state.payload_idx;
-            let reg = &state.registers[payload_reg + i];
-            let value = reg.get_value().clone();
-            // The resume state preallocates space for every payload register before the loop starts.
-            op_state.values.push(value);
-            op_state.payload_idx += 1;
-        }
-    }
-
-    // Get the rowid from the cursor
-    if op_state.rowid.is_none() {
-        let cursor = state.get_cursor(data.cursor_id);
-        let rowid_val = match cursor {
-            Cursor::BTree(..) | Cursor::Dyn(..) => {
-                let btree_cursor = cursor.as_btree_mut();
-                let rowid_opt = match btree_cursor.rowid() {
-                    Ok(IOResult::Done(v)) => v,
-                    Ok(IOResult::IO(io)) => {
-                        *state.active_op_state.hash_build() = Some(op_state);
-                        return Ok(state.suspend_on_io(io));
-                    }
-                    Err(e) => {
-                        *state.active_op_state.hash_build() = Some(op_state);
-                        return Err(e);
-                    }
-                };
-                rowid_opt.ok_or_else(|| {
+    // If the insert waits for I/O, this instruction runs again. Another statement
+    // of the connection can delete the row during the wait, and the cursor then
+    // moves to a different row. Thus the instruction keeps the rowid.
+    let kept_rowid = if state.active_op_state.is_idle() {
+        None
+    } else {
+        state.active_op_state.hash_build().take()
+    };
+    let rowid = match kept_rowid {
+        Some(rowid) => rowid,
+        None => match state.get_cursor(data.cursor_id) {
+            cursor @ (Cursor::BTree(..) | Cursor::Dyn(..)) => {
+                return_if_io!(state, cursor.as_btree_mut().rowid()).ok_or_else(|| {
                     LimboError::InternalError("HashBuild: cursor has no rowid".to_string())
                 })?
             }
@@ -18089,25 +17125,22 @@ pub(super) fn op_hash_build(
                 )
                 .into());
             }
-        };
-        op_state.rowid = Some(rowid_val);
-    }
+        },
+    };
 
-    // Insert the rowid into the hash table
-    if let Some(ht) = hash_table_mut(&mut state.hash_tables, data.hash_table_id) {
-        let rowid = op_state.rowid.expect("rowid set");
-        let pending = PendingHashInsert {
-            values: std::mem::replace(&mut op_state.values, crate::alloc::vec![]),
-            rowid,
-        };
-        match ht.insert_pending(pending, Some(state.metrics.hash_join_mut()?))? {
-            HashInsertResult::Done => {}
-            HashInsertResult::IO { io, pending } => {
-                op_state.values = pending.values;
-                *state.active_op_state.hash_build() = Some(op_state);
-                return Ok(state.suspend_on_io(io));
-            }
-        }
+    // The registers do not change while the insert waits.
+    let keys = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let payload = match data.payload_start_reg {
+        Some(start) => &state.registers[start..start + data.num_payload],
+        None => &[],
+    };
+    let hash_table =
+        hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
+    let metrics = state.metrics.hash_join_mut()?;
+    let inserted = hash_table.insert_row(keys, payload, rowid, Some(metrics))?;
+    if let IOResult::IO(io) = inserted {
+        *state.active_op_state.hash_build() = Some(rowid);
+        return Ok(state.suspend_on_io(io));
     }
 
     state.active_op_state.clear();
@@ -18151,21 +17184,13 @@ pub(super) fn op_hash_distinct(
     let hash_table =
         hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
 
-    // Stage the key values in a per-statement scratch Vec, which the refill
-    // reuses across rows.
-    refill_from_registers(
-        &mut state.distinct_key_values,
-        &state.registers,
-        data.key_start_reg,
-        data.num_keys,
-    )?;
-    let key_values = &mut state.distinct_key_values;
-
-    let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
-    key_refs.extend(key_values.iter().map(|v| v.as_ref()));
-    let inserted =
-        hash_table.insert_distinct(key_values, &key_refs, Some(state.metrics.hash_join_mut()?))?;
-    drop(key_refs);
+    let key_registers = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let key: SmallVec<[ValueRef; 2]> = key_registers
+        .iter()
+        .map(|reg| reg.get_value().as_ref())
+        .collect();
+    let inserted = hash_table.insert_distinct(&key, Some(state.metrics.hash_join_mut()?))?;
+    drop(key);
     match inserted {
         IOResult::Done(inserted) => {
             state.pc = if inserted {
@@ -18212,10 +17237,9 @@ fn write_hash_payload_to_registers(
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
         let mut outputs = registers.write(dest_reg..dest_reg + num_payload);
-        let payload_values = entry.payload_values(num_keys);
-        for (i, value) in payload_values.iter().take(num_payload).enumerate() {
+        for (output, value) in outputs.iter_mut().zip(entry.payload(num_keys)) {
             // try_clone_value_from reuses the destination register's allocation.
-            outputs[i].try_clone_value_from(value)?;
+            output.try_clone_value_from(value)?;
         }
     }
     Ok(())
@@ -18294,7 +17318,7 @@ pub(super) fn op_hash_probe<C, P>(
                     _ => 0,
                 };
                 match hash_table.buffer_probe_row(
-                    probe_keys,
+                    &probe_keys,
                     probe_rowid,
                     Some(state.metrics.hash_join_mut()?),
                 )? {
@@ -18389,30 +17413,18 @@ fn read_probe_keys(
     let mut keys = hash_table_mut(&mut state.hash_tables, hash_table_id)
         .and_then(HashTable::take_probe_keys)
         .unwrap_or_else(|| crate::alloc::vec![]);
-    refill_from_registers(&mut keys, &state.registers, key_start_reg, num_keys)?;
-    Ok(keys)
-}
-
-/// Sets `values` to a copy of the values of the `count` registers from
-/// `start`, written over the values that are there. `try_clone_from` reuses
-/// the text or blob allocation of each old value, so a refill for each row
-/// allocates only when a value needs more room than the old one had.
-fn refill_from_registers(
-    values: &mut crate::alloc::Vec<Value>,
-    registers: &super::registers::Registers,
-    start: usize,
-    count: usize,
-) -> Result<()> {
-    values.truncate(count);
-    values.try_reserve_exact(count - values.len())?;
-    for i in 0..count {
-        let value = registers[start + i].get_value();
-        match values.get_mut(i) {
+    // `try_clone_from` reuses the text or blob allocation of each old value, so
+    // a probe allocates only when a value needs more room than the old one had.
+    keys.truncate(num_keys);
+    keys.try_reserve_exact(num_keys - keys.len())?;
+    for i in 0..num_keys {
+        let value = state.registers[key_start_reg + i].get_value();
+        match keys.get_mut(i) {
             Some(old) => old.try_clone_from(value)?,
-            None => values.push(value.try_clone()?),
+            None => keys.push(value.try_clone()?),
         }
     }
-    Ok(())
+    Ok(keys)
 }
 
 pub(super) fn op_hash_next(
@@ -18824,21 +17836,19 @@ fn hash_table_mut(
 }
 
 #[inline(always)]
-fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
+pub(super) fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
     // handle the common cases that don't require a conversion inline
     if let Register::Value(value) = target {
-        let settled = match affinity {
-            Affinity::Blob | Affinity::None => true,
-            Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
-            Affinity::Integer | Affinity::Numeric => matches!(
-                value,
-                Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
-            ),
-            Affinity::Real => match value {
-                Value::Numeric(Numeric::Float(f)) => *f != 0.0,
-                Value::Null | Value::Blob(_) => true,
-                _ => false,
-            },
+        let has_no_affinity = matches!(affinity, Affinity::Blob | Affinity::None);
+        let settled = match value {
+            Value::Null | Value::Blob(_) => true,
+            Value::Text(_) => has_no_affinity || affinity == Affinity::Text,
+            Value::Numeric(Numeric::Integer(_)) => {
+                !matches!(affinity, Affinity::Text | Affinity::Real)
+            }
+            Value::Numeric(Numeric::Float(f)) => {
+                has_no_affinity || (affinity == Affinity::Real && *f != 0.0)
+            }
         };
         if settled {
             return true;
@@ -20213,7 +19223,7 @@ mod tests {
         let mut ht = HashTable::new(config, io).unwrap();
 
         for i in 0..1024 {
-            match ht.insert_row(vec![Value::from_i64(i)], i, None).unwrap() {
+            match ht.insert_row(&[Value::from_i64(i)], &[], i, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO should complete synchronously"),
             }

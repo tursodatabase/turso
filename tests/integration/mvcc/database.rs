@@ -6948,6 +6948,94 @@ fn test_scan_follows_rollback_to_savepoint_ahead_of_the_scan() {
     }
 }
 
+/// A statement that stays open can read its current row again. It must see the later changes
+/// of its own transaction, and what `ROLLBACK TO` and `ROLLBACK` undo.
+#[test]
+fn test_open_select_reads_its_row_again() {
+    for (setup, write, write_while_open, expected) in [
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'",
+            "UPDATE t SET v = 'new2'",
+            "new|1,new2|2",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'; SAVEPOINT p; UPDATE t SET v = 'new2'",
+            "ROLLBACK TO p",
+            "new2|1,new|2",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'",
+            "ROLLBACK",
+            "new|1,old|2",
+        ),
+        (
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (1, 'new')",
+            "ROLLBACK",
+            "new|1,|2",
+        ),
+    ] {
+        let db = MvccTestDb::new();
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE s(x)").unwrap();
+        conn.execute("INSERT INTO s VALUES (1), (2)").unwrap();
+        conn.execute(setup).unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute(write).unwrap();
+        // The outer row stays the current row for both rows of `s`.
+        let scan_sql = "SELECT t.v, s.x FROM t CROSS JOIN s";
+        assert_eq!(
+            scan_with_write_after_rows(conn, scan_sql, 1, conn, write_while_open),
+            expected,
+            "{write}; {write_while_open}"
+        );
+    }
+}
+
+/// A join that stays open after the `COMMIT` of its transaction must not compare a value that it
+/// read before the `COMMIT` with a value that it reads after it. Then it would lose pairs.
+#[test]
+fn test_open_join_keeps_its_pairs_after_commit() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'old'), (2, 'old')")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("UPDATE t SET v = 'new'").unwrap();
+    let join_sql = "SELECT a.id, b.id FROM t a CROSS JOIN t b WHERE a.v || '' = b.v || ''";
+    assert_eq!(
+        scan_with_write_after_rows(conn, join_sql, 1, conn, "COMMIT"),
+        "1|1,1|2,2|1,2|2"
+    );
+}
+
+/// A statement that stays open after `ROLLBACK` returns the other rows of its snapshot, also
+/// if the connection writes a new row to the table.
+#[test]
+fn test_open_select_continues_after_a_rollback_and_a_write() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    let end_and_write = "ROLLBACK; INSERT INTO t VALUES (10, 'd')";
+    assert_eq!(
+        scan_with_write_after_rows(conn, "SELECT id, v FROM t", 1, conn, end_and_write),
+        "1|a,2|b,3|c"
+    );
+    assert_eq!(get_rows(conn, "SELECT id FROM t").len(), 4);
+}
+
 /// Steps `scan_sql` on `conn` and runs `write_sql` on `writer` once the scan has
 /// returned `rows_before_write` rows. Returns the rows, with columns joined by `|`.
 fn scan_with_write_after_rows(
@@ -10580,6 +10668,73 @@ fn test_create_index_succeeds_while_concurrent_writer_aborts_at_commit() {
     assert_eq!(indexes.len(), 1);
     let rows = get_rows(&verify, "PRAGMA integrity_check");
     assert_eq!(rows[0][0].to_string(), "ok");
+}
+
+/// A statement that goes stale in a BEGIN CONCURRENT transaction compiles against the schema of
+/// the transaction, also after another connection changes the schema. The writes of the
+/// transaction then have the old schema, so its COMMIT must still fail.
+#[test]
+fn test_stale_statement_keeps_schema_while_concurrent_writer_aborts_at_commit() {
+    for make_stale in [
+        "PRAGMA busy_timeout = 100",
+        "SAVEPOINT s; ROLLBACK TO s",
+        "CREATE TEMP TABLE temp_t(x)",
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let ddl = db.connect();
+        ddl.execute("CREATE TABLE t(a)").unwrap();
+        ddl.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        let writer = db.connect();
+        let mut insert = writer.prepare("INSERT INTO t VALUES (2)").unwrap();
+        writer.execute("BEGIN CONCURRENT").unwrap();
+        insert.run_ignore_rows().unwrap();
+
+        ddl.execute("ALTER TABLE t ADD COLUMN b DEFAULT 7").unwrap();
+        writer.prepare_execute_batch(make_stale).unwrap();
+        insert.reset().unwrap();
+        insert.run_ignore_rows().unwrap();
+        assert_eq!(
+            get_rows(&writer, "SELECT * FROM t"),
+            vec![row![1], row![2], row![2]],
+            "{make_stale}"
+        );
+
+        let commit_err = writer
+            .execute("COMMIT")
+            .expect_err("writer snapshot predates committed schema change");
+        assert!(matches!(commit_err, LimboError::SchemaConflict));
+        assert_eq!(get_rows(&writer, "SELECT * FROM t"), vec![row![1, 7]]);
+    }
+}
+
+/// Another connection changes the schema before and after a transaction takes its snapshot. Then
+/// neither the schema of the connection nor the shared schema matches the snapshot. A stale
+/// statement must read the schema from the snapshot.
+#[test]
+fn test_stale_statement_reads_schema_that_only_its_snapshot_has() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let ddl = db.connect();
+    ddl.execute("CREATE TABLE t(a)").unwrap();
+    ddl.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let conn = db.connect();
+    let mut select = conn.prepare("SELECT * FROM t").unwrap();
+    // SAVEPOINT starts a transaction and does not compare the schema with the snapshot.
+    conn.set_yield_injector(Some(FixedYieldInjector::new([
+        TransactionYieldPoint::BeforeMvccBegin.point(),
+    ])));
+    let mut savepoint = conn.prepare("SAVEPOINT s").unwrap();
+    assert!(matches!(savepoint.step().unwrap(), StepResult::Yield));
+    ddl.execute("ALTER TABLE t ADD COLUMN b DEFAULT 7").unwrap();
+    savepoint.run_ignore_rows().unwrap();
+    ddl.execute("ALTER TABLE t ADD COLUMN c DEFAULT 8").unwrap();
+
+    assert_eq!(select.run_collect_rows().unwrap(), vec![row![1, 7]]);
+    assert_eq!(get_rows(&conn, "SELECT * FROM t"), vec![row![1, 7]]);
+
+    conn.execute("RELEASE s").unwrap();
+    assert_eq!(get_rows(&conn, "SELECT * FROM t"), vec![row![1, 7, 8]]);
 }
 
 #[test]

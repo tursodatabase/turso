@@ -2454,10 +2454,23 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         let had_cdc_table = has_table(coro, &conn, "turso_cdc").await?;
         let (local_pull_gen, local_last_change_id) =
             read_last_change_id(coro, &conn, &self.client_unique_id).await?;
+        let resolve_replay_floor = || {
+            let meta = self.meta();
+            resolve_local_replay_floor_change_id(
+                true,
+                local_pull_gen,
+                local_pull_gen,
+                local_last_change_id,
+                meta.last_pushed_pull_gen_hint,
+                meta.last_pushed_change_id_hint,
+            )
+        };
         let mut precollected_local_changes = Vec::new();
         if had_cdc_table {
             let iterate_opts = DatabaseChangesIteratorOpts {
-                first_change_id: None,
+                // The CDC table also has the changes that the remote already has, back to
+                // the bootstrap. A push during this pull can only raise the replay floor.
+                first_change_id: resolve_replay_floor().map(|change_id| change_id + 1),
                 mode: DatabaseChangesIteratorMode::Apply,
                 ignore_schema_changes: false,
                 ..Default::default()
@@ -2497,31 +2510,17 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                 )
                 .await?;
 	            tracing::info!(
-	                "apply_logical_mvcc_changes(path={}): applied remote logical transactions; touched_rows={}",
+	                "apply_logical_mvcc_changes(path={}): applied remote logical transactions; row_changes={}",
 	                self.main_db_path,
-	                remote_apply_stats.touched_rows.len()
+	                remote_apply_stats.row_changes
 	            );
 
-            let (last_pushed_pull_gen_hint, last_pushed_change_id_hint) = {
-                let meta = self.meta();
-                (
-                    meta.last_pushed_pull_gen_hint,
-                    meta.last_pushed_change_id_hint,
-                )
-            };
             // Raise the replay floor to the pushed change-id hint so already-pushed
             // local changes are excluded from replay. A subsequent remote update to
             // a row this replica pushed (e.g. sync-fuzzer phase 3 push then phase 4
             // remote update of the same rows) then wins, instead of being clobbered
             // by re-replaying the stale pushed value.
-            let last_change_id = resolve_local_replay_floor_change_id(
-                true,
-                local_pull_gen,
-                local_pull_gen,
-                local_last_change_id,
-                last_pushed_pull_gen_hint,
-                last_pushed_change_id_hint,
-            );
+            let last_change_id = resolve_replay_floor();
             let replay_floor = last_change_id.unwrap_or(0);
             let local_changes = precollected_local_changes
                 .into_iter()

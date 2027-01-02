@@ -10,6 +10,7 @@ use super::funcs::{
     AggregateRequest, DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc,
     DialectTableFunc, IoCoercion, ScalarRequest,
 };
+use crate::function::WindowFunc;
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
 pub use crate::translate::optimizer::constraints::BinaryExprSide;
@@ -17,8 +18,8 @@ use crate::{ast, Result};
 
 pub use ast::typed::{
     AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
-    FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
-    ResultListUse, SequenceFunction, Strategy, UnifyKind,
+    FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, NodeProperties,
+    OperatorFamily, ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
@@ -63,6 +64,11 @@ pub trait DialectTyper {
     /// The properties of a function that the planner needs.
     /// Example: `random()` is volatile, so the planner must not compute it once and reuse it.
     fn function_info(&self, function: ast::FunctionId) -> FunctionProperties;
+
+    /// Whether a typed node can fail, and whether it gives the same value each time.
+    /// It says nothing about the sub-expressions of `node`, which core asks about separately.
+    /// Example: `a / b` can fail, and `a < b` cannot.
+    fn node_properties(&self, node: &ast::Typed) -> NodeProperties;
 
     /// The schema to write in front of a function name when core stores an expression as SQL
     /// text. Stored SQL is parsed later with an empty search path.
@@ -144,6 +150,10 @@ pub trait DialectTyper {
     /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>>;
 
+    /// Which of the engine's window functions `function` is, such as `rank()`. Fails with 0A000
+    /// when it is none of them.
+    fn window_func(&self, function: ast::FunctionId) -> Result<DialectWindowFunc>;
+
     /// Returns a function that returns rows.
     /// Example: `SELECT * FROM generate_series(1, 3)`.
     fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>>;
@@ -174,6 +184,16 @@ pub trait DialectTyper {
     /// The DEFAULT of a type, as parsed, or None. Core binds and types it for a column of the
     /// type that has no DEFAULT of its own. Example: `CREATE DOMAIN d AS int DEFAULT 7`.
     fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>>;
+}
+
+/// The engine's code for a window function of a dialect.
+#[derive(Debug)]
+pub struct DialectWindowFunc {
+    pub func: WindowFunc,
+    /// Whether a bad offset in a frame that the function ignores is an error. Example:
+    /// `lag(a) OVER (ORDER BY a ROWS -1 PRECEDING)` fails in PostgreSQL. `rank()` with the same
+    /// frame works.
+    pub checks_ignored_frame: bool,
 }
 
 /// The result of [DialectTyper::key_search].
@@ -244,11 +264,32 @@ pub trait StatementTyper {
     /// Picks the function that a call means from its argument types, and casts the arguments.
     /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
     /// Core asks early in the bind, because only the picked function says if it is an aggregate.
+    /// Fails for an aggregate or window call in an argument where the dialect does not allow it,
+    /// as in `sum(count(*))`. Core does not check this.
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
+
+    /// Checks a frame before its offsets have names and types. `order_by` has no repeated keys.
+    /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
+    fn check_window_frame(
+        &mut self,
+        frame: &ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
+
+    /// Checks one offset of a frame that [Self::check_window_frame] accepted, and casts it to the
+    /// right type. Example: `ROWS 'x' PRECEDING` is an error.
+    fn window_frame_offset(
+        &mut self,
+        offset: &mut ast::Expr,
+        mode: ast::FrameMode,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
 
     /// Applies the rule of the clause that the expression is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
@@ -284,8 +325,9 @@ pub trait StatementTyper {
     /// expression is true. pg_depend still says that `true OR b = 1` uses `b`.
     ///
     /// Core calls this one time for each part of an expression, before it inlines the SQL
-    /// function calls of that part. So the step must not change an aggregate call or the body
-    /// of an [ast::Typed::InlinableCall]: core ran the step on those when it bound them.
+    /// function calls of that part. So the step must not change an aggregate call, a window call
+    /// or the body of an [ast::Typed::InlinableCall]: core ran the step on those when it bound
+    /// them.
     fn simplify(&self, expr: &mut ast::Expr);
 
     /// Casts the inlined body of an SQL function to the function's return type.

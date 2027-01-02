@@ -18,10 +18,9 @@
 //! on both engines.
 //!
 //! Every run writes the full statement history, with the setup statements
-//! and the seed, to `simulator-output/test.sql`. After a divergence the file
-//! also marks the failing statement. `psql` can replay the file on an empty
-//! database. There is no shrinker in PostgreSQL mode: reduce the history by
-//! hand.
+//! and the seed, to `simulator-output/test.sql`. A run does not stop at a
+//! failure: it shrinks each failure with [`runner::PgLab`] and records it
+//! as a finding (see `findings`), as the SQLite mode does.
 
 mod engine;
 mod introspect;
@@ -30,4 +29,4 @@ pub mod runner;
 
 pub use engine::{Engine, Outcome, PostgresEngine, Row, StepResult, TursoEngine, TxState};
 pub use oracle::{KNOWN_SQLSTATE_GAPS, SqlstateGap, Verdict, compare_row_multisets, compare_steps};
-pub use runner::{History, PgSession, PgSimConfig, StepReport};
+pub use runner::{History, PgLab, PgSession, PgSimConfig, StepReport};

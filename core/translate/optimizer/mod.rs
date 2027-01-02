@@ -10,12 +10,12 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId};
 use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
-use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
+use crate::translate::plan::{update_changes_key, BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
@@ -24,10 +24,7 @@ use crate::{
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     namespace::NamespaceId,
     numeric::Numeric,
-    schema::{
-        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, Column, Index, IndexColumn,
-        Schema, Table, ROWID_SENTINEL,
-    },
+    schema::{BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table},
     stats::STATS_TABLE,
     translate::{
         expr::{
@@ -51,7 +48,7 @@ use crate::{
             NameSource, NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan,
             SeekKeyComponent, SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
+        trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -97,6 +94,9 @@ mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
+mod untyped_nodes;
+
+pub(super) use untyped_nodes::debug_assert_no_untyped_nodes;
 
 #[derive(Debug, Default)]
 pub(super) struct AvailableIndexes {
@@ -717,6 +717,7 @@ pub(crate) fn optimize_plan(
     {
         program.release_registers(*start, *count);
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
     // When debug tracing is enabled, print the optimized plan as a SQL string for debugging
     tracing::debug!(plan_sql = plan.to_string());
     Ok(())
@@ -913,6 +914,8 @@ fn transform_match_to_fts_match(
                     };
                     args.push(rhs.clone());
 
+                    // A typed statement has no `Expr::Like`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     let func_call = Expr::FunctionCall {
                         name: Name::exact("fts_match".to_string()),
                         distinctness: None,
@@ -1477,6 +1480,8 @@ fn simplify_select_plan_form(plan: &mut SelectPlan, resolver: &Resolver) -> Resu
                     .select_limit_mut()
                     .expect("an EXISTS subquery is a SELECT");
                 if limit.is_none() {
+                    // `emit_limit_counter` accepts an untyped number.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     *limit = Some(Box::new(Expr::Literal(ast::Literal::Numeric(
                         "1".to_string(),
                     ))));
@@ -1931,8 +1936,7 @@ fn update_write_set_reason(
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
-            TriggerEvent::Update,
-            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
+            &FiringEvent::update(btree_table, UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {
@@ -1998,15 +2002,13 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
-            set_clause.column_index != ROWID_SENTINEL
-                && btree_table.columns()[set_clause.column_index].is_rowid_alias()
-        });
-        let direct_rowid_update = plan
-            .set_clauses
-            .iter()
-            .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        let updates_rowid = rowid_alias_used || direct_rowid_update;
+        let updates_rowid = update_changes_key(
+            btree_table.columns(),
+            plan.set_clauses
+                .iter()
+                .map(|set_clause| set_clause.column_index),
+            &plan.columns_modified_by_triggers,
+        );
 
         // REPLACE deletes the conflicting rows from the table and from all of its
         // indexes, also from the index that the scan iterates. The REPLACE can come
@@ -2296,6 +2298,7 @@ pub(super) fn write_set_plan(
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
@@ -3504,6 +3507,8 @@ fn plan_unmatched_right_rows(
                 || term.origin.join_origin().is_some()
                 || !available_tables.contains_all_set_bits_of(&term_tables)
             {
+                // `conditions` below leaves out consumed terms, so this is never emitted.
+                // ast-grep-ignore: no-untyped-node-after-typing
                 term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
                 term.consumed = true;
             }
@@ -4783,18 +4788,20 @@ impl Optimizable for ast::Expr {
             // runs for each row, to see what a volatile set_config() did before it.
             Expr::Typed(typed) => {
                 // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
-                // and an aggregate from the rows. PostgreSQL never folds CoerceToDomain, so its
-                // checks fail only when a row needs the value.
+                // and an aggregate or a window call from the rows. PostgreSQL never folds
+                // CoerceToDomain, so its checks fail only when a row needs the value. An ExecParam
+                // reads a register that the program writes, as Expr::Register does: the column of
+                // the NEW row that a trigger WHEN condition reads changes from row to row.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
                         | ast::Typed::CoerceToDomainValue { .. }
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
-                ) && crate::translate::expr::typed_node_volatility(
-                    typed,
-                    resolver.catalog.typer(),
-                ) == crate::dialect::FunctionVolatility::Immutable;
+                        | ast::Typed::WindowFunc { .. }
+                        | ast::Typed::ExecParam { .. }
+                ) && resolver.catalog.typer().node_properties(typed).volatility
+                    == crate::dialect::FunctionVolatility::Immutable;
                 typed.for_each_child(&mut |child| {
                     constant = constant && child.is_constant(resolver)
                 });
@@ -5029,12 +5036,6 @@ fn ephemeral_index_build(
         where_clause,
         resolver,
     );
-    // An automatic index has no key expression and no partial index WHERE
-    // clause. The prefilter is in Index::prefilter.
-    let bound = BoundIndexExpressions {
-        keys: ephemeral_columns.iter().map(|_| None).try_collect()?,
-        where_clause: None,
-    };
     let ephemeral_index = Index {
         name: Ident::internal(format!(
             "ephemeral_{}_{}",
@@ -5054,8 +5055,10 @@ fn ephemeral_index_build(
             .is_some_and(|btree| btree.has_rowid),
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
-        bound: Some(bound),
+        constraint: None,
+        // An automatic index has no key expression and no partial index WHERE
+        // clause. The prefilter is in Index::prefilter.
+        bound: None,
     };
 
     Ok(ephemeral_index)

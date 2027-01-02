@@ -312,7 +312,7 @@ mod tests {
     use crate::functions::call::Site;
     use crate::functions::oid_function_call;
     use crate::functions::session::{EnumLabel, FixedSession};
-    use crate::functions::tests::row_of;
+    use crate::functions::tests::{row_of, Raised};
 
     /// The enum `mood` with the labels `sad`, `ok` and `happy`. `ok` has an
     /// odd oid and sorts between the other two, as a label that ALTER TYPE
@@ -354,11 +354,8 @@ mod tests {
         call_with(symbol, &[], args)
     }
 
-    fn code(result: Result<Value>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            turso_core::LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn code(result: Result<Value>) -> Raised {
+        result.unwrap_err().into()
     }
 
     #[test]

@@ -5,7 +5,9 @@
 use turso_ast as ast;
 use turso_ast::{Expr, Literal, OperatorName, SqlValueFunction, Unresolved};
 use turso_pg_parser::prepared::{try_extract_execute, try_extract_prepare};
-use turso_pg_parser::translator::{frontend_stmt, FrontendStmt, PostgreSQLTranslator};
+use turso_pg_parser::translator::{
+    frontend_stmt, FrontendStmt, FunctionBody, PostgreSQLTranslator,
+};
 use turso_pg_parser::{parse, ParseError};
 
 fn translate(sql: &str) -> Result<ast::Stmt, ParseError> {
@@ -637,7 +639,8 @@ fn a_type_of_another_database_setof_and_percent_type_are_not_supported() {
     let sql = "CREATE FUNCTION f(a t.c%TYPE) RETURNS int LANGUAGE sql AS 'SELECT 1'";
     assert!(matches!(
         frontend_stmt(sql, &parse(sql).unwrap()),
-        Err(ParseError::Sqlstate { sqlstate: "0A000", message, .. }) if message.contains("%TYPE")
+        Err(ParseError::Sqlstate { sqlstate, message, .. })
+            if sqlstate == "0A000" && message.contains("%TYPE")
     ));
 }
 
@@ -1338,8 +1341,11 @@ fn create_function_gives_the_types_next_to_the_statement() {
     );
     assert_eq!(definition.return_type, sys_with("varchar", &[num("5")]));
     // The body is as written: no cast to the return type, and `a` is a name.
+    let FunctionBody::Sql(body) = definition.body else {
+        panic!("a function in SQL has a body in SQL");
+    };
     assert_eq!(
-        definition.body,
+        body,
         op(
             "+",
             id("a"),

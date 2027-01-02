@@ -2,15 +2,16 @@
 //! (GUC variables), the clock of the transaction and the catalog.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::typing::{AggregateRow, Builtins, Catalog, ProcRow, TypeRow};
-use turso_core::{LimboError, Result};
+use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 use turso_pg_tz::FoundZone;
 
 use crate::functions::error::{ereport, SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED};
 use crate::functions::lsyscache::TypeLookup;
+use crate::functions::pseudorandomfuncs::BackendPrng;
 
 #[cfg(test)]
 mod fixed_catalog;
@@ -45,6 +46,14 @@ pub(crate) trait SessionState {
 
     /// `GetCurrentTimestamp`: the time of the clock at the call.
     fn clock_timestamp(&self) -> i64;
+
+    /// The generator of `random()`, which `setseed` seeds.
+    fn backend_prng(&self) -> &Mutex<BackendPrng>;
+
+    /// The part of `domain_check_input` of `domains.c` that evaluates the CHECK constraints: fails
+    /// with 23514 when `value` violates a constraint of `domain` or of a domain that it is based
+    /// on. A session with no connection fails with 0A000, because it cannot evaluate an expression.
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()>;
 }
 
 /// The lookups in the catalog that a port makes: by oid, or by a name that
@@ -97,13 +106,29 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// of the relation with the oid `relid`. The relation exists.
     fn get_rel_persistence(&self, relid: Oid) -> Result<char>;
 
+    /// `get_attname(relid, attnum, true)` of `lsyscache.c`: the name of the
+    /// column with the number `attnum` of the relation with the oid `relid`,
+    /// or None when the relation has no such column.
+    fn get_attname(&self, relid: Oid, attnum: i16) -> Result<Option<String>>;
+
+    /// The text of the WHEN condition `tgqual` of a trigger on the relation
+    /// with the oid `relid`, as `get_rule_expr` prints it in the deparse
+    /// context of `pg_get_triggerdef_worker`.
+    fn deparse_trigger_qual(
+        &self,
+        relid: Oid,
+        tgqual: &crate::node_tree::NodeTree,
+        pretty: bool,
+    ) -> Result<String>;
+
     /// `SearchSysCacheExists1(STATEXTOID, statextid)`: whether pg_statistic_ext
     /// has a row with the oid `statextid`.
     fn statistics_object_exists(&self, statextid: Oid) -> Result<bool>;
 
-    /// Whether pg_trigger has a row with the oid `trigid`, as the scan of
-    /// `TriggerOidIndexId` in `pg_get_triggerdef_worker` finds it.
-    fn trigger_exists(&self, trigid: Oid) -> Result<bool>;
+    /// The row of pg_trigger with the oid `trigid`, as the scan of
+    /// `TriggerOidIndexId` in `pg_get_triggerdef_worker` finds it, or None
+    /// when no trigger has the oid.
+    fn trigger(&self, trigid: Oid) -> Result<Option<TriggerRow>>;
 
     /// `RelationIsVisible` of `namespace.c`: whether the name of the
     /// relation `relid` without its schema finds this relation through the
@@ -130,6 +155,12 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// function `funcid` without its schema, with its argument types, finds
     /// this function through the search path. The function exists.
     fn function_is_visible(&self, funcid: Oid) -> Result<bool>;
+
+    /// `generate_function_name(funcid, 0, NIL, NULL, false, NULL, false)` of
+    /// `ruleutils.c`: the name of the function `funcid` for a call without
+    /// arguments, with its schema when such a call without the schema does
+    /// not find this function. The function exists.
+    fn generate_function_name(&self, funcid: Oid) -> Result<String>;
 
     /// `get_func_name` of `lsyscache.c`: the name of the function `funcid`,
     /// or None when no function has the oid.
@@ -163,11 +194,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// role `roleid`, or None when no role has the oid.
     fn get_user_name_from_id(&self, roleid: Oid) -> Result<Option<String>>;
 
-    /// The names of the CHECK constraints of the domain `domain` alone, not
-    /// of its base domains, in the order of their names: the rows of
-    /// pg_constraint with `contypid` = `domain` and `contype` = `c`, as
+    /// Whether the domain `domain` itself, not a domain that it is based on, has a CHECK
+    /// constraint: a row of pg_constraint with `contypid` = `domain` and `contype` = `c`, as
     /// `load_domaintype_info` of `typcache.c` reads them. The domain exists.
-    fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>>;
+    fn domain_has_check(&self, domain: Oid) -> Result<bool>;
 
     /// The enum with the pg_type oid `type_oid` and its rows of pg_enum, as
     /// `lookup_type_cache` with `TYPECACHE_ENUM` reads them. None when no
@@ -201,7 +231,26 @@ pub(crate) trait CatalogLookup: TypeLookup {
 pub(crate) struct Attribute {
     pub(crate) attname: String,
     pub(crate) atttypid: Oid,
+    pub(crate) attcollation: Oid,
+    pub(crate) atttypmod: i32,
     pub(crate) attisdropped: bool,
+}
+
+/// The columns of a row of pg_trigger that `pg_get_triggerdef_worker`
+/// reads. tursopg stores no trigger with `tgconstraint` or transition
+/// tables, so the row has none of these columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerRow {
+    pub(crate) tgname: String,
+    pub(crate) tgrelid: Oid,
+    pub(crate) tgfoid: Oid,
+    pub(crate) tgtype: i16,
+    /// The numbers of the columns of `UPDATE OF`.
+    pub(crate) tgattr: Vec<i16>,
+    /// The arguments in `tgargs`, without the 0 byte after each one.
+    pub(crate) tgargs: Vec<String>,
+    /// The WHEN condition.
+    pub(crate) tgqual: Option<crate::node_tree::NodeTree>,
 }
 
 /// A function that [Session::funcname_get_candidates] finds: a part of
@@ -265,6 +314,7 @@ pub(crate) struct FixedSession {
     settings: HashMap<String, String>,
     time_zone: Arc<FoundZone>,
     enums: Vec<Arc<EnumType>>,
+    prng: Mutex<BackendPrng>,
     /// The three timestamps of [Session].
     pub(super) now: i64,
 }
@@ -399,6 +449,7 @@ impl Default for FixedSession {
                 .collect(),
             time_zone: Arc::new(turso_pg_tz::lookup("Etc/UTC").expect("UTC is a zone")),
             enums: Vec::new(),
+            prng: Mutex::default(),
             now: 0,
         }
     }
@@ -445,6 +496,22 @@ impl SessionState for FixedSession {
     fn clock_timestamp(&self) -> i64 {
         self.now
     }
+
+    fn backend_prng(&self) -> &Mutex<BackendPrng> {
+        &self.prng
+    }
+
+    // FIXME(pg-stored-text): PostgreSQL folds `DEFAULT '{1}'::pos[]` to an array constant at CREATE
+    // TABLE and stores the expression tree. tursopg stores the SQL text and type-checks it again at
+    // each schema load, where no connection can evaluate the CHECK of `pos`. So it rejects such a
+    // constant in a stored definition. A stored expression tree with the folded constant would
+    // remove this restriction.
+    fn check_domain_value(&self, _domain: Oid, _value: &Value) -> Result<()> {
+        Err(ereport(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a value of a domain with a CHECK constraint is not supported in a constant of a stored definition",
+        ))
+    }
 }
 
 impl CatalogLookup for FixedSession {
@@ -462,7 +529,7 @@ impl CatalogLookup for FixedSession {
             .cloned()
     }
 
-    fn domain_check_constraints(&self, _domain: Oid) -> Result<Vec<String>> {
+    fn domain_has_check(&self, _domain: Oid) -> Result<bool> {
         Err(no_catalog())
     }
 
@@ -494,14 +561,27 @@ impl CatalogLookup for FixedSession {
         Err(no_catalog())
     }
 
+    fn get_attname(&self, _relid: Oid, _attnum: i16) -> Result<Option<String>> {
+        Err(no_catalog())
+    }
+
+    fn deparse_trigger_qual(
+        &self,
+        _relid: Oid,
+        _tgqual: &crate::node_tree::NodeTree,
+        _pretty: bool,
+    ) -> Result<String> {
+        Err(no_catalog())
+    }
+
     /// The session has no statistics objects.
     fn statistics_object_exists(&self, _statextid: Oid) -> Result<bool> {
         Ok(false)
     }
 
     /// The session has no triggers.
-    fn trigger_exists(&self, _trigid: Oid) -> Result<bool> {
-        Ok(false)
+    fn trigger(&self, _trigid: Oid) -> Result<Option<TriggerRow>> {
+        Ok(None)
     }
 
     fn relation_is_visible(&self, _relid: Oid) -> Result<bool> {
@@ -518,6 +598,10 @@ impl CatalogLookup for FixedSession {
     }
 
     fn function_is_visible(&self, _funcid: Oid) -> Result<bool> {
+        Err(no_catalog())
+    }
+
+    fn generate_function_name(&self, _funcid: Oid) -> Result<String> {
         Err(no_catalog())
     }
 

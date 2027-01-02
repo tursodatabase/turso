@@ -293,3 +293,87 @@ fn pg_writes_count_toward_shape_coverage_only_when_they_run() {
         assert_eq!(coverage.touches()[&FkShape::SelfReference], writes, "{sql}");
     }
 }
+
+/// The shrinker and the findings work in PostgreSQL mode: a long statement
+/// whose only failure is a division by zero that PostgreSQL does not
+/// evaluate becomes a short script, and its finding says that the
+/// expression fails in both engines by itself.
+#[test]
+fn pg_failure_is_shrunk_to_the_error_of_a_skipped_expression() {
+    use std::time::Duration;
+
+    use differential_fuzzer::findings::{Findings, Origin};
+    use differential_fuzzer::pg::{PgLab, PgSimConfig};
+    use differential_fuzzer::shrinker::{Lab, Repro};
+
+    let Ok(dsn) = std::env::var("PG_DSN") else {
+        eprintln!("PG_DSN is not set; skipping the PostgreSQL mode shrinking test");
+        return;
+    };
+    let repro = Repro::from_script(
+        "CREATE TABLE tbl_a (col_1 bigint, col_2 text);\n\
+         INSERT INTO tbl_a VALUES (7, 'x');\n\
+         SELECT col_2, CASE WHEN TRUE THEN NULL ELSE EXISTS (SELECT WHERE col_1 IN (0 / 0)) END \
+         FROM tbl_a WHERE col_1 > 3 ORDER BY col_2;\n",
+    )
+    .unwrap();
+    let mut lab = PgLab::new(&PgSimConfig::new(1, 0, dsn));
+    let Some(failure) = lab.failure(&repro) else {
+        // The engines agree: the difference that this test needs is gone.
+        return;
+    };
+    let mut findings = Findings::new(Duration::from_secs(60), Duration::from_secs(60));
+    let origin = Origin {
+        seed: 1,
+        statement: 2,
+        sql: repro.statement.clone(),
+    };
+    let finding = findings.record(
+        &mut lab,
+        std::slice::from_ref(&repro),
+        &failure,
+        "postgres",
+        origin,
+    );
+    let text = finding.file_text();
+    assert!(
+        text.contains("from an expression that fails in both engines by itself and that the result does not need"),
+        "{text}"
+    );
+    assert!(text.contains("0 / 0"), "{text}");
+    // The failure needs no table and no row.
+    assert!(finding.repro.setup.is_empty(), "{text}");
+    assert!(
+        finding.repro.statement.len() < repro.statement.len(),
+        "{text}"
+    );
+}
+
+/// PostgreSQL returns an updated row last and Turso does not. For a LIMIT
+/// without an ORDER BY, each engine then chooses another row, and both
+/// results are correct.
+#[test]
+fn pg_replay_accepts_the_rows_of_a_limit_without_an_order() {
+    use differential_fuzzer::pg::{PgLab, PgSimConfig};
+    use differential_fuzzer::shrinker::{Lab, Repro};
+
+    let Ok(dsn) = std::env::var("PG_DSN") else {
+        eprintln!("PG_DSN is not set; skipping the PostgreSQL mode replay test");
+        return;
+    };
+    let script = |query: &str| {
+        Repro::from_script(&format!(
+            "CREATE TABLE t (a integer);\n\
+             INSERT INTO t VALUES (1), (2);\n\
+             UPDATE t SET a = a + 10 WHERE a = 1;\n\
+             {query};\n"
+        ))
+        .unwrap()
+    };
+    let mut lab = PgLab::new(&PgSimConfig::new(1, 0, dsn));
+    let failure = lab.failure(&script("SELECT a FROM t LIMIT 1"));
+    assert!(failure.is_none(), "{failure:?}");
+    // With a LIMIT that takes each row, the engines return the same rows.
+    let failure = lab.failure(&script("SELECT a FROM t LIMIT 2"));
+    assert!(failure.is_none(), "{failure:?}");
+}

@@ -706,6 +706,8 @@ pub(super) fn add_implied_column_equalities(
             continue;
         }
         inferred.push(WhereTerm {
+            // A typed statement cannot get here: see `assert_no_typer` above.
+            // ast-grep-ignore: no-untyped-node-after-typing
             expr: ast::Expr::Binary(
                 Box::new(columns[representative].expr.clone()),
                 ast::Operator::Equals,

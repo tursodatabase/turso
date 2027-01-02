@@ -6,10 +6,12 @@ use turso_core::ast::QualifiedName;
 use turso_core::ast::Stmt;
 use turso_core::dialect::*;
 use turso_core::function::ScalarFunc;
+use turso_core::function::WindowFunc;
 use turso_core::io::PlatformIO;
 use turso_core::native_ext::VirtualTable;
 use turso_core::native_ext::VirtualTableCursor;
 use turso_core::native_ext::VirtualTableModule;
+use turso_core::schema::stored_text::StoredDefinition;
 use turso_core::schema::BTreeTable;
 use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
@@ -21,6 +23,7 @@ use turso_core::ConnectOpts;
 use turso_core::Connection;
 use turso_core::Database;
 use turso_core::DatabaseOpts;
+use turso_core::DialectErrorType;
 use turso_core::Func;
 use turso_core::IOResult;
 use turso_core::LimboError;
@@ -67,6 +70,28 @@ impl Dialect for TestDialect {
         }
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        if name.eq_ignore_ascii_case("nvl") {
+            return turso_core::dialect::resolve_builtin_function("coalesce", arg_count);
+        }
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
+        options.native_module(
+            "test_catalog",
+            VTabKind::TableValuedFunction,
+            TestCatalogTable,
+        )
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for TestDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -103,21 +128,6 @@ impl Dialect for TestDialect {
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        if name.eq_ignore_ascii_case("nvl") {
-            return turso_core::dialect::resolve_builtin_function("coalesce", arg_count);
-        }
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
-
-    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
-        options.native_module(
-            "test_catalog",
-            VTabKind::TableValuedFunction,
-            TestCatalogTable,
-        )
-    }
 }
 
 /// Stores table definitions in syntax that SQLite cannot parse and always
@@ -138,6 +148,17 @@ impl Dialect for StrictTestDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for StrictTestDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -172,10 +193,6 @@ impl Dialect for StrictTestDialect {
         stmt: &turso_core::ast::Stmt,
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
 }
 
@@ -419,6 +436,49 @@ fn dialect_catalog_survives_mvcc_recovery() {
     conn.close().unwrap();
 }
 
+/// The replay of the logical log parses each stored table a fixed number of times, however
+/// many transactions of the log change the schema.
+#[test]
+fn log_replay_does_not_parse_every_table_for_each_schema_change() {
+    const TABLES: usize = 30;
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "dialect-replay-parses.db";
+    {
+        let db = open_db(&io, path, Arc::new(TestDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        for i in 0..TABLES {
+            conn.execute(format!("CREATE TABLE t{i} (x UNIQUE)"))
+                .unwrap();
+            conn.execute(format!("INSERT INTO t{i} VALUES (1), (2)"))
+                .unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let dialect = Arc::new(TestDialect::default());
+    let db = open_db(&io, path, dialect.clone()).unwrap();
+    let parses = dialect.parse_calls.load(Ordering::SeqCst);
+    // One parse for the order of the keys of the table's index, and one for the schema of
+    // the database. The 10 more are for the internal tables that the engine makes.
+    assert!(
+        parses <= 2 * TABLES + 10,
+        "the open parsed {parses} stored tables"
+    );
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let rows = conn
+        .prepare("SELECT x FROM t7 WHERE x = 2")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(2)]]);
+    conn.close().unwrap();
+}
+
 #[test]
 fn dialect_catalog_available_in_initialized_temp_schema() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -516,6 +576,17 @@ impl Dialect for NoFunctionsDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
+        Ok(None)
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for NoFunctionsDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -552,10 +623,6 @@ impl Dialect for NoFunctionsDialect {
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
-
-    fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
-        Ok(None)
-    }
 }
 
 /// A dialect that resolves the built-in names but runs `upper` its own
@@ -573,6 +640,30 @@ impl Dialect for ShoutingUpperDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn call_scalar(
+        &self,
+        context: &ScalarFuncContext<'_>,
+        func: &ScalarFunc,
+        args: &[Register],
+    ) -> Result<Value> {
+        let value = turso_core::dialect::call_builtin_scalar(context, func, args)?;
+        if !matches!(func, ScalarFunc::Upper) {
+            return Ok(value);
+        }
+        Ok(Value::build_text(format!("{value}!")))
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for ShoutingUpperDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -604,23 +695,6 @@ impl Dialect for ShoutingUpperDialect {
         stmt: &turso_core::ast::Stmt,
     ) -> turso_core::Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
-
-    fn call_scalar(
-        &self,
-        context: &ScalarFuncContext<'_>,
-        func: &ScalarFunc,
-        args: &[Register],
-    ) -> Result<Value> {
-        let value = turso_core::dialect::call_builtin_scalar(context, func, args)?;
-        if !matches!(func, ScalarFunc::Upper) {
-            return Ok(value);
-        }
-        Ok(Value::build_text(format!("{value}!")))
     }
 }
 
@@ -924,6 +998,17 @@ impl Dialect for OwnTextDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for OwnTextDialect {
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -933,7 +1018,7 @@ impl Dialect for OwnTextDialect {
         let own = sql.strip_prefix(Self::PREFIX);
         let mut table = BTreeTable::from_stored_sql(self, own.unwrap_or(sql), root_page, false)?;
         if own.is_some() {
-            table.dialect_sql = Some(sql.into());
+            table.stored_definition = StoredDefinition::dialect_text(sql);
         }
         Ok(table)
     }
@@ -989,10 +1074,6 @@ impl Dialect for OwnTextDialect {
         };
         Ok(StoredRewrite::Text(format!("{}{rewritten}", Self::PREFIX)))
     }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
 }
 
 /// An ALTER TABLE fails when the dialect's new text does not parse, and the old text stays.
@@ -1041,6 +1122,13 @@ struct UnreadableRewriteDialect;
 
 #[turso_macros::delegate(to = OwnTextDialect)]
 impl Dialect for UnreadableRewriteDialect {
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = OwnTextDialect)]
+impl turso_core::dialect::StoredSql for UnreadableRewriteDialect {
     fn rewrite_stored_table_sql(
         &self,
         sql: &str,
@@ -1474,11 +1562,11 @@ fn mvcc_recovery_gives_each_stored_row_to_the_catalog_of_the_dialect() {
         .filter(|note| !note.contains("__turso_internal_"))
         .collect();
     // The database file has only internal rows, and the open reads it two times. Recovery
-    // adds the last five notes: the log has a transaction with the table, and then a
-    // transaction with the table and the index.
+    // adds the last six notes: it builds the table of the index for the order of the keys,
+    // and then the schema after the last transaction.
     assert_eq!(
         notes,
-        ["build", "build", "table t", "build", "table t", "index i", "build"]
+        ["build", "build", "table t", "index i", "build", "table t", "index i", "build"]
     );
     let mut stmt = conn
         .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
@@ -1514,9 +1602,9 @@ impl turso_core::Catalog for NotesSchemaBuilds {
     }
 }
 
-/// MVCC log recovery does not build a schema itself. For each transaction of the log
-/// that changes the schema, it gives the rows to the catalog of the dialect, and reads
-/// the keys of the index entries with the schema that the catalog builds.
+/// MVCC log recovery does not build a schema itself. The catalog of the dialect builds the
+/// table of an index that the log writes, for the order of the keys, and the schema of the
+/// database after the last transaction.
 #[test]
 fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -1542,6 +1630,7 @@ fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
         conn.execute("CREATE TABLE t (x)").unwrap();
         conn.execute("CREATE INDEX i ON t (x)").unwrap();
         conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.execute("CREATE TABLE u (y)").unwrap();
         conn.close().unwrap();
     }
     // A statement builds its objects with `ParseSchema`, not with the catalog.
@@ -1550,7 +1639,10 @@ fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
     let (_db, conn) = open(&builds);
     assert_eq!(
         *builds.lock().unwrap(),
-        [vec!["table t"], vec!["table t", "index i"]]
+        [
+            vec!["table t", "index i"],
+            vec!["table t", "index i", "table u"]
+        ]
     );
     let mut stmt = conn
         .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
@@ -1614,27 +1706,23 @@ impl turso_core::Catalog for NotesCommands {
                     .push(format!("drop schema {}", schema.name));
                 return Ok(());
             }
-            // SQLite's catalog stores no functions, so this one stores
-            // nothing either.
-            turso_core::CatalogCmd::CreateFunction(function) => {
-                self.commands.lock().unwrap().push(format!(
-                    "create function {} with {} parameters: {}",
-                    function.name, function.argument_count, function.sql
-                ));
-                return Ok(());
-            }
-            turso_core::CatalogCmd::DropFunction(drop) => {
-                for function in drop.functions {
-                    self.commands
-                        .lock()
-                        .unwrap()
-                        .push(format!("drop function {}", function.name));
-                }
-                return Ok(());
-            }
             _ => {}
         }
         turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        _program: &mut turso_core::ProgramBuilder,
+        _ctx: &turso_core::CmdContext<'_>,
+        statement: &turso_core::ast::DialectStatement,
+    ) -> Result<CatalogEffect> {
+        let parsed = statement.parsed::<&str>().expect("the test made it");
+        self.commands
+            .lock()
+            .unwrap()
+            .push(format!("{}: {parsed}", statement.sql()));
+        Ok(CatalogEffect::ChangesCatalog)
     }
 }
 
@@ -1666,33 +1754,8 @@ fn the_catalog_gets_a_new_trigger_and_a_dropped_trigger() {
     );
 }
 
-/// A CREATE FUNCTION and a DROP FUNCTION as a frontend translates them.
-fn function_statements() -> [turso_core::ast::Stmt; 2] {
-    use turso_core::ast::{FunctionSignature, Name, QualifiedName, Stmt};
-    let name = QualifiedName::single(Name::exact("answer".to_string()));
-    [
-        Stmt::CreateFunction {
-            or_replace: false,
-            name: name.clone(),
-            argument_count: 0,
-            body: Box::new(turso_core::ast::Expr::Literal(
-                turso_core::ast::Literal::Numeric("42".to_string()),
-            )),
-            types: None,
-            sql: "CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'".to_string(),
-        },
-        Stmt::DropFunction {
-            if_exists: false,
-            functions: vec![FunctionSignature {
-                name,
-                argument_types: Some(Vec::new()),
-            }],
-        },
-    ]
-}
-
 #[test]
-fn the_catalog_gets_a_new_function_and_a_dropped_function() {
+fn the_catalog_gets_the_parsed_statement_of_the_frontend() {
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let dialect = Arc::new(DialectWithCatalog {
         catalog: NotesCommands {
@@ -1705,69 +1768,14 @@ fn the_catalog_gets_a_new_function_and_a_dropped_function() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    for stmt in function_statements() {
-        conn.prepare_ast_stmt(stmt)
-            .unwrap()
-            .run_ignore_rows()
-            .unwrap();
-    }
-
-    assert_eq!(
-        *commands.lock().unwrap(),
-        [
-            "create function answer with 0 parameters: \
-             CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'",
-            "drop function answer"
-        ]
-    );
-}
-
-#[test]
-fn a_printed_create_function_has_the_parameters_and_the_body() {
-    use turso_core::ast::{Expr, Name, Operator, Parameter, QualifiedName, Stmt};
-    let parameter = |position| {
-        Box::new(Expr::Parameter(Parameter::indexed(
-            std::num::NonZeroU32::new(position).unwrap(),
-        )))
-    };
-    let [answer, _] = function_statements();
-    let plus = Stmt::CreateFunction {
-        or_replace: true,
-        name: QualifiedName::single(Name::exact("plus".to_string())),
-        argument_count: 2,
-        body: Box::new(Expr::Binary(parameter(1), Operator::Add, parameter(2))),
-        types: None,
-        sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
-            .to_string(),
-    };
-
-    assert_eq!(answer.to_string(), "CREATE FUNCTION answer () RETURN 42");
-    assert_eq!(
-        plus.to_string(),
-        "CREATE OR REPLACE FUNCTION plus (?1, ?2) RETURN ?1 + ?2"
-    );
-}
-
-#[test]
-fn sqlite_catalog_refuses_functions() {
-    let db = Database::open_file(
-        Arc::new(MemoryIO::new()),
-        ":memory:",
-        Arc::new(SqliteDialect),
-    )
-    .unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
+    let statement =
+        turso_core::ast::DialectStatement::new("CREATE TYPE mood".to_string(), "parsed mood");
+    conn.prepare_ast_stmt(turso_core::ast::Stmt::DialectCatalog(statement))
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
 
-    let [create, drop] = function_statements();
-    for (stmt, message) in [
-        (create, "CREATE FUNCTION is not supported"),
-        (drop, "DROP FUNCTION is not supported"),
-    ] {
-        let error = conn.prepare_ast_stmt(stmt).expect_err("refused");
-        assert!(error.to_string().contains(message), "{error}");
-    }
+    assert_eq!(*commands.lock().unwrap(), ["CREATE TYPE mood: parsed mood"]);
 }
 
 #[test]
@@ -1934,6 +1942,77 @@ fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
     }
 }
 
+/// A dialect that computes the generated columns of a new row only after the BEFORE triggers, as
+/// PostgreSQL does.
+struct DialectThatComputesGeneratedColumnsAfterTriggers;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for DialectThatComputesGeneratedColumnsAfterTriggers {
+    fn name(&self) -> &'static str {
+        "generated-after-triggers-test"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            writes: WriteFacts {
+                computes_generated_columns_before_triggers: false,
+                ..SQLITE_FACTS.writes
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
+    }
+}
+
+/// When the dialect computes the generated columns only after the BEFORE triggers, NEW holds
+/// NULL for them in the triggers of INSERT, UPDATE and ON CONFLICT DO UPDATE, also for a row
+/// after the first. The row gets the values that the statement computes after the triggers,
+/// also for a constant.
+#[test]
+fn before_triggers_read_null_generated_columns_when_the_dialect_computes_them_after() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(DialectThatComputesGeneratedColumnsAfterTriggers))
+        .build();
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, g AS (b * 10) STORED, c AS (7) STORED, v AS (b + 1))",
+        "CREATE TABLE log (event TEXT, g, c, v)",
+        "CREATE TRIGGER ti BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('insert', NEW.g, NEW.c, NEW.v); END",
+        "CREATE TRIGGER tu BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES ('update', NEW.g, NEW.c, NEW.v); END",
+        "INSERT INTO t (a, b) VALUES (1, 1), (2, 2)",
+        "UPDATE t SET b = b + 1",
+        "INSERT INTO t (a, b) VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 7",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let texts = |rows: &[&'static str]| {
+        rows.iter()
+            .map(|row| Value::build_text(*row))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT event || ' ' || quote(g) || ' ' || quote(c) || ' ' || quote(v) FROM log ORDER BY rowid",
+        ),
+        texts(&[
+            "insert NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+            "update NULL NULL NULL",
+            "insert NULL NULL NULL",
+            "update NULL NULL NULL",
+        ])
+    );
+    assert_eq!(
+        first_column(
+            &conn,
+            "SELECT a || ' ' || b || ' ' || g || ' ' || c || ' ' || v FROM t ORDER BY a",
+        ),
+        texts(&["1 7 70 7 8", "2 3 30 7 4"])
+    );
+}
+
 /// A typed test dialect whose rules differ from SQLite's, so a test sees when the engine
 /// falls back to a SQLite rule. Each code fails the test when it gets a value that is not
 /// in its type's stored form.
@@ -1945,7 +2024,6 @@ mod typing {
         self, CollationId, ColumnTypes, Datum, DialectType, FunctionId, Literal, Operator,
         OperatorId, TypeId, Typed, ValueType,
     };
-    use turso_core::DialectError;
 
     const UNKNOWN: TypeId = TypeId(705);
     /// Stored as an integer in the range of 4 bytes.
@@ -2008,6 +2086,12 @@ mod typing {
     const RANK: FunctionId = FunctionId(3101);
     /// `series(n)` returns the rows 1 to n in one int column.
     const SERIES: FunctionId = FunctionId(9140);
+    /// A window function with no code.
+    const NOCODE_WINDOW: FunctionId = FunctionId(9133);
+    /// A window function: its argument from the row before.
+    const PREVIOUS: FunctionId = FunctionId(9134);
+    /// A window function that reads its frame: argument 1 from the row that argument 2 says, from 1.
+    const FRAME_VALUE: FunctionId = FunctionId(9135);
     const INT_FAMILY: OperatorFamily = OperatorFamily(1976);
     const TEXT_LT: (OperatorId, FunctionId) = (OperatorId(664), FunctionId(740));
     const TEXT_CMP: FunctionId = FunctionId(360);
@@ -2086,13 +2170,25 @@ mod typing {
         LimboError::ParseError(message)
     }
 
+    /// An error that the code of this dialect raises.
+    #[derive(Debug)]
+    pub(super) struct TestError {
+        pub(super) code: &'static str,
+        message: String,
+    }
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for TestError {}
+
+    impl DialectErrorType for TestError {}
+
     fn dialect_error(code: &'static str, message: String) -> LimboError {
-        LimboError::Dialect(Box::new(DialectError {
-            code,
-            message,
-            detail: None,
-            hint: None,
-        }))
+        TestError { code, message }.encode()
     }
 
     fn integer(value: i64) -> Value {
@@ -2745,6 +2841,50 @@ mod typing {
                     }
                     Ok(values[0].clone())
                 }
+                NodeOp::NthValueCount => {
+                    count_call(&self.calls, "nth_value_count");
+                    Ok(values[0].clone())
+                }
+                NodeOp::FrameOffset { .. } => {
+                    count_call(&self.calls, "frame_offset");
+                    if matches!(values[0], Value::Null) || int(values[0]) < 0 {
+                        return Err(dialect_error("22013", "wrong frame offset".to_string()));
+                    }
+                    Ok(values[0].clone())
+                }
+                NodeOp::RangeBound {
+                    bound,
+                    preceding,
+                    order,
+                    nulls,
+                    ..
+                } => {
+                    count_call(&self.calls, "range_bound");
+                    let descending = order == turso_core::ast::SortOrder::Desc;
+                    let is_end = bound == turso_core::dialect::FrameBoundPosition::End;
+                    let row_is_null = matches!(values[0], Value::Null);
+                    if row_is_null || matches!(values[1], Value::Null) {
+                        // By default, core puts NULL first for ASC and last for DESC.
+                        let nulls_first = nulls.map_or(!descending, |nulls| {
+                            nulls == turso_core::ast::NullsOrder::First
+                        });
+                        let both = matches!((values[0], values[1]), (Value::Null, Value::Null));
+                        return Ok(boolean(both || (row_is_null == nulls_first) == is_end));
+                    }
+                    let (row, current) = (int(values[0]), int(values[1]));
+                    let offset = int(values[2]);
+                    let edge = if preceding != descending {
+                        current - offset
+                    } else {
+                        current + offset
+                    };
+                    Ok(boolean(if is_end != descending {
+                        row <= edge
+                    } else {
+                        row >= edge
+                    }))
+                }
+                NodeOp::Ntile => unreachable!("the test dialect has no ntile"),
                 NodeOp::Relabel { .. } => {
                     unreachable!("the test dialect converts no relabeled value")
                 }
@@ -2841,6 +2981,10 @@ mod typing {
                 texts: Vec::new(),
             }))
         }
+
+        fn removes_rows(&self) -> bool {
+            matches!(self.function, COUNT_STAR | COUNT | SUM)
+        }
     }
 
     /// The state of one group. Each aggregate uses only its part.
@@ -2877,10 +3021,45 @@ mod typing {
             Ok(())
         }
 
-        fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
+        /// `sum` cannot take out the value 100, so core must start again.
+        fn remove(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<bool> {
             let aggregate = &self.aggregate;
             aggregate.check_site(context.site);
-            count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
+            count_call(&aggregate.calls, &format!("{}.remove", aggregate.name()));
+            match (aggregate.function, args) {
+                (COUNT_STAR, []) => self.count -= 1,
+                (_, [value]) if matches!(value.get_value(), Value::Null) => {}
+                (COUNT, [_]) => self.count -= 1,
+                (SUM, [value]) if int(value.get_value()) == 100 => return Ok(false),
+                (SUM, [value]) => {
+                    self.sum =
+                        Some(self.sum.expect("the row is in the sum") - int(value.get_value()));
+                }
+                other => unreachable!("{other:?}"),
+            }
+            Ok(true)
+        }
+
+        fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
+            self.result(context, direct_args, "finish")
+        }
+
+        fn value(&mut self, context: &CallContext<'_>) -> Result<Value> {
+            self.result(context, &[], "value")
+        }
+    }
+
+    impl MockAggregateState {
+        /// The value so far. Also counts that `method` was called.
+        fn result(
+            &self,
+            context: &CallContext<'_>,
+            direct_args: &[Register],
+            method: &str,
+        ) -> Result<Value> {
+            let aggregate = &self.aggregate;
+            aggregate.check_site(context.site);
+            count_call(&aggregate.calls, &format!("{}.{method}", aggregate.name()));
             Ok(match (aggregate.function, direct_args) {
                 (COUNT_STAR | COUNT, []) => integer(self.count),
                 (SUM, []) => self.sum.map_or(Value::Null, integer),
@@ -2986,12 +3165,16 @@ mod typing {
                 names: NameFacts {
                     plain_with_query_sees_itself_and_later_queries: false,
                     binding_stops_at_first_error: true,
+                    checks_window_clause: true,
                     ..SQLITE_FACTS.names
                 },
                 queries: QueryFacts {
                     compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
                     // The typer's function checks each count (NodeOp::LimitOffsetCheck).
                     limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    // The test typer checks the offsets (NodeOp::FrameOffset).
+                    frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
+                    window_argument_evaluation: WindowArgumentEvaluation::WhenRead,
                     ..SQLITE_FACTS.queries
                 },
                 values: ValueFacts {
@@ -3037,6 +3220,17 @@ mod typing {
             Ok(statement.to_string())
         }
 
+        fn checks(&self) -> &dyn DialectChecks {
+            self
+        }
+
+        fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+            self
+        }
+    }
+
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+    impl turso_core::dialect::StoredSql for TypingDialect {
         // Stored tables get their column types from this dialect, not the forwarded one.
         // SQLite tables keep engine types, because untyped engine statements read them.
         fn parse_table_sql(
@@ -3052,10 +3246,6 @@ mod typing {
                 return SqliteDialect.parse_table_sql(schema, sql, root_page);
             }
             BTreeTable::from_stored_sql(self, sql, root_page, false)
-        }
-
-        fn checks(&self) -> &dyn DialectChecks {
-            self
         }
     }
 
@@ -3075,6 +3265,34 @@ mod typing {
             );
             if checked && calls_not_immutable()? {
                 return Err(LimboError::ParseError(format!("{kind:?} is not immutable")));
+            }
+            Ok(())
+        }
+
+        // The typer checks the types of the columns. The other checks are not made.
+        fn check_new_foreign_key(
+            &self,
+            schema: &turso_core::schema::Schema,
+            key: &turso_core::schema::ForeignKey,
+            table: &BTreeTable,
+            _references_new_table: bool,
+            _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
+        ) -> Result<()> {
+            let parent = schema.get_btree_table(key.parent_namespace, key.parent_table.as_str());
+            let Some(parent) = parent else {
+                return Ok(());
+            };
+            for (child, parent_column) in key.child_columns.iter().zip(&key.parent_columns) {
+                let (_, child) = table.get_column(child).unwrap();
+                let (_, parent_column) = parent.get_column(parent_column).unwrap();
+                self.typer.foreign_key_comparison(
+                    key,
+                    table.name.as_str(),
+                    &child.name,
+                    child.value_type().unwrap(),
+                    &parent_column.name,
+                    parent_column.value_type().unwrap(),
+                )?;
             }
             Ok(())
         }
@@ -3184,10 +3402,42 @@ mod typing {
                 volatility: function.map_or(FunctionVolatility::Immutable, |function| {
                     function.volatility
                 }),
-                leakproof: false,
                 result: DialectType::plain(function.map_or(TypeId(0), |function| function.result)),
                 // The test dialect has no function of a sequence.
                 sequence: None,
+            }
+        }
+
+        // Each function of the test dialect can fail.
+        fn node_properties(&self, node: &Typed) -> NodeProperties {
+            let volatility = |function: &FunctionId| self.function_info(*function).volatility;
+            let mut volatilities: Vec<_> = node.functions().iter().map(volatility).collect();
+            if let Typed::CoerceViaIo { source, ty, .. } = node {
+                let io = self.io_coercion(*source, *ty);
+                volatilities.extend([io.output, io.input].iter().map(volatility));
+            }
+            NodeProperties {
+                volatility: if matches!(node, Typed::SqlValueFunction { .. }) {
+                    FunctionVolatility::Stable
+                } else {
+                    volatilities
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(FunctionVolatility::Immutable)
+                },
+                can_fail: !volatilities.is_empty()
+                    || matches!(
+                        node,
+                        Typed::ArrayCoerce { .. }
+                            | Typed::CoerceToDomain { .. }
+                            | Typed::Array {
+                                multidims: true,
+                                ..
+                            }
+                            | Typed::ArraySubLink { .. }
+                            | Typed::InlinableCall { .. }
+                    ),
             }
         }
 
@@ -3360,7 +3610,12 @@ mod typing {
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
                         NodeOp::Row { ty, .. } => ty == RECORD,
-                        NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
+                        NodeOp::RowNullTest { .. }
+                        | NodeOp::LimitOffsetCheck { .. }
+                        | NodeOp::NthValueCount
+                        | NodeOp::Ntile
+                        | NodeOp::FrameOffset { .. }
+                        | NodeOp::RangeBound { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
                         }
@@ -3403,14 +3658,19 @@ mod typing {
             match request {
                 AggregateRequest::Function(
                     function @ (COUNT_STAR | COUNT | SUM | LIST | JOINED),
-                ) => Ok(Arc::new(MockAggregate {
-                    function,
-                    calls: self.calls.clone(),
-                })),
-                AggregateRequest::Function(other) => Err(LimboError::NotSupported(format!(
-                    "the test dialect has no implementation for aggregate {}",
-                    other.0
-                ))),
+                )
+                | AggregateRequest::Moving(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
+                    Ok(Arc::new(MockAggregate {
+                        function,
+                        calls: self.calls.clone(),
+                    }))
+                }
+                AggregateRequest::Function(other) | AggregateRequest::Moving(other) => {
+                    Err(LimboError::NotSupported(format!(
+                        "the test dialect has no implementation for aggregate {}",
+                        other.0
+                    )))
+                }
                 AggregateRequest::ArraySubLink { column } => {
                     Err(LimboError::NotSupported(format!(
                         "the test dialect has no ARRAY subquery of type {}",
@@ -3418,6 +3678,24 @@ mod typing {
                     )))
                 }
             }
+        }
+
+        fn window_func(&self, function: FunctionId) -> Result<DialectWindowFunc> {
+            let func = match function {
+                RANK => WindowFunc::Rank,
+                PREVIOUS => WindowFunc::Lag,
+                FRAME_VALUE => WindowFunc::NthValue,
+                other => {
+                    return Err(LimboError::NotSupported(format!(
+                        "the test dialect has no implementation for window function {}",
+                        other.0
+                    )))
+                }
+            };
+            Ok(DialectWindowFunc {
+                func,
+                checks_ignored_frame: function == PREVIOUS,
+            })
         }
 
         fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
@@ -4268,6 +4546,9 @@ mod typing {
             let name = name.as_str().to_lowercase();
             let filter = filter_over.filter_clause.is_some();
             let over = filter_over.over_clause.is_some();
+            let nested = matches!(&*call, Expr::FunctionCall { args, .. } if args.iter().any(|arg| {
+                matches!(&**arg, Expr::Typed(node) if matches!(**node, Typed::Aggregate { .. }))
+            }));
             let types: Vec<TypeId> = match &*call {
                 Expr::FunctionCall { args, .. } => {
                     args.iter().map(|arg| self.type_of(arg, context)).collect()
@@ -4288,10 +4569,25 @@ mod typing {
                 if over { " over" } else { "" },
                 if within_group { " within_group" } else { "" },
             ));
+            let aggregate = matches!(
+                name.as_str(),
+                "count" | "sum" | "list" | "joined" | "nocode_agg"
+            );
+            if nested && aggregate && !over {
+                return Err(type_error(
+                    "aggregate function calls cannot be nested".to_string(),
+                ));
+            }
             // A call with OVER is a window call, even for an aggregate function.
             let chosen = |function, kind, result| CallResolution {
                 target: CallTarget::Function(function),
-                kind: if over { CallKind::Window } else { kind },
+                kind: if over {
+                    CallKind::Window {
+                        aggregate: kind == CallKind::Aggregate,
+                    }
+                } else {
+                    kind
+                },
                 result: plain(result),
                 input_collation: CollationId::NONE,
             };
@@ -4313,6 +4609,16 @@ mod typing {
                 }
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
+                    // The values of a DISTINCT call come in the order of the type.
+                    if let Expr::FunctionCall { args, order_by, .. } = &mut *call {
+                        if distinct && !ordered {
+                            order_by.push(ast::SortedColumn {
+                                expr: args[0].clone(),
+                                order: None,
+                                nulls: Some(ast::NullsOrder::Last),
+                            });
+                        }
+                    }
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
                 }
                 ("joined", [TEXT | UNKNOWN]) if within_group => {
@@ -4321,11 +4627,30 @@ mod typing {
                 }
                 // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
-                ("rank", []) => return Ok(chosen(RANK, CallKind::Window, INT)),
+                ("rank", []) => {
+                    return Ok(chosen(RANK, CallKind::Window { aggregate: false }, INT))
+                }
                 // Core keeps the call node and builds the scan of the function.
                 ("series", [INT | UNKNOWN]) => {
                     settle_argument(self, call, INT);
                     return Ok(chosen(SERIES, CallKind::SetReturning, INT));
+                }
+                ("nocode_window", []) => {
+                    return Ok(chosen(
+                        NOCODE_WINDOW,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ))
+                }
+                ("previous", [INT]) => {
+                    return Ok(chosen(PREVIOUS, CallKind::Window { aggregate: false }, INT))
+                }
+                ("frame_value", [INT, INT]) => {
+                    return Ok(chosen(
+                        FRAME_VALUE,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ))
                 }
                 _ => {}
             }
@@ -4377,6 +4702,28 @@ mod typing {
                 format: turso_core::ast::CoercionForm::ExplicitCall,
             });
             Ok(chosen(function.id, CallKind::Scalar, function.result))
+        }
+
+        fn check_window_frame(
+            &mut self,
+            frame: &turso_core::ast::FrameClause,
+            order_by: &[&Expr],
+            _context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            Ok(())
+        }
+
+        fn window_frame_offset(
+            &mut self,
+            offset: &mut Expr,
+            _mode: turso_core::ast::FrameMode,
+            _order_by: &[&Expr],
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            // An offset with no type, such as `?`, is an integer.
+            self.settle(offset, INT, context);
+            Ok(())
         }
 
         fn finish_expr(
@@ -5818,23 +6165,328 @@ fn typer_chooses_aggregates() {
     );
 }
 
-/// The statement then fails, because the engine has no typed node for a window call yet.
+/// The typer picks the function and checks the window. Core binds the window.
 #[test]
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
     check(
         "SELECT rank() OVER (ORDER BY a) FROM t",
-        &["call rank() over"],
-        Some("does not type a window function call yet"),
+        &[
+            "call rank() over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
     );
+    // Core asks for the code of a window function while it binds the window.
+    check(
+        "SELECT nocode_window() OVER (ORDER BY a) FROM t",
+        &[
+            "call nocode_window() over",
+            "type_node Column",
+            "finish SortOrGroup",
+        ],
+        Some("the test dialect has no implementation for window function 9133"),
+    );
+    // An aggregate with OVER is finished like a normal aggregate, after its window is bound.
     check(
         "SELECT sum(a) OVER () FROM t",
+        &[
+            "type_node Column",
+            "call sum(integer) over",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    // Core binds the WINDOW clause first, and only once, also when a call builds on it. The typer
+    // checks the frame, then gives the offset its type.
+    check(
+        "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
+        &[
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "call sum(integer) over",
+            "window_frame Rows 1",
+            "type_node Literal",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    // The window does not exist. Core says so.
+    check(
+        "SELECT sum(a) OVER w FROM t",
         &["type_node Column", "call sum(integer) over"],
-        Some("does not type a window function call yet"),
+        Some("no such window: w"),
+    );
+    // A window call is not allowed here. Core says so before it looks at the window.
+    check(
+        "SELECT a FROM t WHERE rank() OVER (ORDER BY a) = 1",
+        &["type_node Column", "call rank() over"],
+        Some("misuse of a window function"),
     );
 }
 
+/// Core asks an aggregate for its value after each frame. The state lives on until the partition
+/// ends. Each partition starts with a new one.
+#[test]
+fn typer_runs_aggregates_over_windows() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_aggregates_over_windows.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a), count(*) OVER () FROM t ORDER BY a",
+        &["1|1|3", "2|3|3", "3|6|3"],
+    );
+    for (name, calls) in [
+        ("sum.start", 1),
+        ("sum.step", 3),
+        ("sum.value", 3),
+        ("sum.finish", 0),
+        ("count_star.step", 3),
+        // No ORDER BY, so all rows tie and share one frame.
+        ("count_star.value", 1),
+    ] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(b) FILTER (WHERE a < 3) OVER (PARTITION BY a) FROM t ORDER BY a",
+        &["1|2", "1|2", "2|1", "2|1", "3|0"],
+    );
+    // FILTER drops all rows of one partition. It still gets a value, from a new state.
+    for (name, calls) in [("count.start", 3), ("count.step", 4), ("count.value", 3)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    // You can compute with the result of a call with OVER, and sort by it.
+    check(
+        "SELECT a, sum(a) OVER (PARTITION BY a) + 1 FROM t ORDER BY sum(a) OVER (PARTITION BY a) + 1, a",
+        &["1|3", "1|3", "3|4", "2|5", "2|5"],
+    );
+}
+
+/// The engine runs the window functions that the dialect chooses.
+#[test]
+fn typer_runs_window_functions() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_window_functions.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, rank() OVER (ORDER BY a) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|3", "2|3", "3|5"],
+    );
+    // This function ignores the frame.
+    check(
+        "SELECT a, b, rank() OVER (PARTITION BY a ORDER BY b ROWS CURRENT ROW) FROM t ORDER BY a, b",
+        &["1|'z'|1", "1|'x'|2", "2|NULL|1", "2|'Y'|2", "3|NULL|1"],
+    );
+    // With no ORDER BY, all rows tie.
+    check("SELECT DISTINCT rank() OVER () FROM t", &["1"]);
+    // A window function and an aggregate can share one window. You can also compute with the
+    // result.
+    check(
+        "SELECT a, rank() OVER w + 10, count(*) OVER w FROM t WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|11|2", "1|11|2", "2|13|4", "2|13|4", "3|15|5"],
+    );
+    // The function reads the argument of another row.
+    check(
+        "SELECT a, previous(a) OVER (ORDER BY a, b) FROM t ORDER BY a, b",
+        &["1|NULL", "1|1", "2|1", "2|2", "3|2"],
+    );
+    check("SELECT rank() OVER () FROM t WHERE a < 0", &[]);
+    // lag ignores its frame. Each offset is still checked, once for the query.
+    dialect.reset_calls();
+    check(
+        "SELECT a, previous(a) OVER (ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM t \
+         ORDER BY a, b",
+        &["1|NULL", "1|1", "2|1", "2|2", "3|2"],
+    );
+    assert_eq!(dialect.calls("frame_offset"), 2);
+}
+
+/// A function that reads its frame gets the frame's rows, and the arguments of the current row.
+#[test]
+fn typer_runs_window_functions_that_read_the_frame() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_frame_window_functions.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The default frame ends at the last row that ties with the current row.
+    check(
+        "SELECT a, frame_value(a, 1) OVER w, frame_value(a, 3) OVER w FROM t \
+         WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|1|NULL", "1|1|NULL", "2|1|2", "2|1|2", "3|1|2"],
+    );
+    assert_eq!(dialect.calls("nth_value_count"), 10);
+    // This frame ends at the current row.
+    check(
+        "SELECT a, b, frame_value(a, 2) OVER (ORDER BY a, b ROWS UNBOUNDED PRECEDING) FROM t \
+         ORDER BY a, b",
+        &["1|'z'|NULL", "1|'x'|1", "2|NULL|1", "2|'Y'|1", "3|NULL|1"],
+    );
+    // The position comes from the current row. The frame is the whole partition.
+    check(
+        "SELECT a, frame_value(a, a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND \
+         UNBOUNDED FOLLOWING) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|1", "2|1", "3|2"],
+    );
+    check(
+        "SELECT a, frame_value(a, 2) OVER (PARTITION BY a) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|2", "2|2", "3|NULL"],
+    );
+    // An aggregate and a function that reads the partition can share one window.
+    check(
+        "SELECT a, frame_value(a, 4) OVER w, count(*) OVER w, rank() OVER w FROM t \
+         WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|NULL|2|1", "1|NULL|2|1", "2|2|4|3", "2|2|4|3", "3|2|5|5"],
+    );
+}
+
+/// When a row leaves the frame, core takes it out of the aggregate. It does not add up the rest of
+/// the frame again, unless the aggregate cannot take the row out.
+#[test]
+fn typer_takes_rows_out_of_a_moving_aggregate() {
+    let (dialect, _db, conn) = typed_tables_db("typer_takes_rows_out_of_a_moving_aggregate.db");
+    conn.execute("DELETE FROM t").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x'), (4, 'x')")
+        .unwrap();
+    let check = |sql: &str, rows: &[&str], calls: [(&str, usize); 3]| {
+        dialect.reset_calls();
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+        for (name, count) in calls {
+            assert_eq!(dialect.calls(name), count, "{name}: {sql}");
+        }
+    };
+    let to_the_end = "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED \
+                      FOLLOWING) FROM t ORDER BY a";
+    check(
+        to_the_end,
+        &["1|10", "2|9", "3|7", "4|4"],
+        [("sum.start", 1), ("sum.step", 4), ("sum.remove", 3)],
+    );
+    // No row is in two frames, so there is nothing to take out.
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a ROWS CURRENT ROW) FROM t ORDER BY a",
+        &["1|1", "2|2", "3|3", "4|4"],
+        [("sum.start", 4), ("sum.step", 4), ("sum.remove", 0)],
+    );
+    // `list` cannot take out rows. It adds 4, 3, 2 and 1 rows.
+    check(
+        "SELECT a, list(b) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
+         FROM t ORDER BY a",
+        &["1|'x,x,x,x'", "2|'x,x,x'", "3|'x,x'", "4|'x'"],
+        [("list.start", 4), ("list.step", 10), ("list.remove", 0)],
+    );
+    // `sum` cannot take out 100. It starts again with the two rows that are left.
+    conn.execute("UPDATE t SET a = a + 98").unwrap();
+    check(
+        to_the_end,
+        &["99|402", "100|303", "101|203", "102|102"],
+        [("sum.start", 2), ("sum.step", 6), ("sum.remove", 3)],
+    );
+}
+
+/// Each offset is checked once, before the first row. For RANGE, the dialect says which rows are
+/// inside. When the first row of the frame moves, core takes the rows that leave out of the sum.
+#[test]
+fn typer_runs_window_frames_with_offsets() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_window_frames_with_offsets.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, sum(a) OVER (PARTITION BY a ORDER BY a ROWS 1 PRECEDING) FROM t ORDER BY a, 2",
+        &["1|1", "1|2", "2|2", "2|4", "3|3"],
+    );
+    // One offset check for the query, one state for each partition, and one step for each row.
+    for (name, calls) in [("frame_offset", 1), ("sum.start", 3), ("sum.step", 5)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|4", "1|4", "2|5", "2|5", "3|3"],
+    );
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED \
+         FOLLOWING EXCLUDE CURRENT ROW) FROM t ORDER BY a",
+        &["1|8", "1|8", "2|7", "2|7", "3|6"],
+    );
+    // A function that reads its frame gets the right rows.
+    check(
+        "SELECT a, frame_value(a, 1) OVER w, frame_value(a, 2) OVER w FROM t \
+         WINDOW w AS (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) ORDER BY a, 2",
+        &["1|1|2", "1|2|2", "2|2|3", "2|3|NULL", "3|NULL|NULL"],
+    );
+    check(
+        "SELECT a, frame_value(a, 1) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED \
+         FOLLOWING EXCLUDE GROUP) FROM t ORDER BY a",
+        &["1|2", "1|2", "2|3", "2|3", "3|NULL"],
+    );
+    // The dialect says which rows are inside the RANGE.
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|4", "1|4", "2|5", "2|5", "3|3"],
+    );
+    assert_eq!(dialect.calls("frame_offset"), 2);
+    assert!(dialect.calls("range_bound") > 0);
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING), \
+         count(*) OVER (ORDER BY a DESC RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM u \
+         ORDER BY a",
+        &["NULL|1|1", "1|2|1", "3|1|0"],
+    );
+    // A bad offset fails even when there are no rows. We pass -1 as a parameter, because the test
+    // dialect has no negative numbers.
+    for sql in [
+        "SELECT sum(a) OVER (ORDER BY a ROWS ? PRECEDING) FROM t",
+        "SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND ? FOLLOWING) FROM t WHERE a < 0",
+    ] {
+        let mut statement = conn.prepare(sql).unwrap();
+        statement
+            .bind_at(
+                std::num::NonZero::new(1).unwrap(),
+                Value::Numeric(Numeric::Integer(-1)),
+            )
+            .unwrap();
+        match statement.run_collect_rows() {
+            Err(LimboError::Dialect(error)) => {
+                assert_eq!(error.to_string(), "wrong frame offset", "{sql}")
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let sql = "SELECT sum(a) OVER (ORDER BY a, b ROWS (SELECT 1) PRECEDING) FROM t ORDER BY a, b";
+    assert_eq!(typed_rows(&conn, sql), ["1", "2", "3", "4", "5"], "{sql}");
+    let sql = "SELECT sum(a) OVER (ORDER BY a ROWS a PRECEDING) FROM t";
+    let message = typed_error(&conn, sql).to_string();
+    assert!(
+        message.ends_with("an offset of a window frame that reads a column is not supported"),
+        "{sql}: {message}"
+    );
+}
+
+/// The typer gives each parameter a type.
 #[test]
 fn typer_types_parameters() {
     let (dialect, _db, conn) = typing_db("typer_types_parameters.db");
@@ -5942,6 +6594,14 @@ fn typed_error(conn: &Arc<Connection>, sql: &str) -> LimboError {
             .run_collect_rows()
             .expect_err(&format!("{sql} must fail")),
     }
+}
+
+/// The code of `error`, if the code of the test dialect raised it.
+fn dialect_code(error: &LimboError) -> Option<&'static str> {
+    let LimboError::Dialect(error) = error else {
+        return None;
+    };
+    Some(typing::TestError::decode(error).code)
 }
 
 /// Checks that preparing `sql` fails with SQLSTATE 0A000 and a message that has `message`.
@@ -6181,15 +6841,10 @@ fn typer_runs_a_function_as_often_as_its_volatility_says() {
 #[test]
 fn typer_passes_the_errors_of_the_code_on() {
     let (_dialect, _db, conn) = typed_table_db("typer_passes_the_errors_of_the_code_on.db");
-    let check = |sql: &str, code: &str, message: &str| match typed_error(&conn, sql) {
-        LimboError::Dialect(error) => {
-            assert_eq!(
-                (error.code, error.message.as_str()),
-                (code, message),
-                "{sql}"
-            );
-        }
-        other => panic!("{sql}: {other:?}"),
+    let check = |sql: &str, code: &str, message: &str| {
+        let error = typed_error(&conn, sql);
+        assert_eq!(dialect_code(&error), Some(code), "{sql}: {error:?}");
+        assert_eq!(error.to_string(), message, "{sql}");
     };
     check("SELECT fail(a) FROM t", "P0001", "fail(1)");
     check("SELECT a FROM t WHERE fail(a + 1) = 1", "P0001", "fail(2)");
@@ -7086,7 +7741,7 @@ fn typer_tests_the_count_of_limit_and_offset() {
         }
         match statement.run_collect_rows() {
             Err(LimboError::Dialect(error)) => {
-                assert_eq!(error.message, format!("negative {clause}"), "{sql}")
+                assert_eq!(error.to_string(), format!("negative {clause}"), "{sql}")
             }
             other => panic!("{sql}: {other:?}"),
         }
@@ -8070,10 +8725,7 @@ fn typer_passes_the_errors_of_the_comparison_on() {
         "SELECT list(b ORDER BY b) FROM k",
     ] {
         let error = typed_error(&conn, sql);
-        assert!(
-            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-            "{sql}: {error:?}"
-        );
+        assert!(dialect_code(&error) == Some("22000"), "{sql}: {error:?}");
     }
     // The key is compared with no other key.
     assert_eq!(
@@ -8126,10 +8778,7 @@ fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     conn.execute("INSERT INTO big VALUES (600, 600, '!')")
         .unwrap();
     let error = typed_error(&conn, "SELECT n FROM big ORDER BY b");
-    assert!(
-        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-        "{error:?}"
-    );
+    assert!(dialect_code(&error) == Some("22000"), "{error:?}");
 }
 
 /// A type with no order and no equality gets the dialect's error.
@@ -8301,10 +8950,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
         );
         // A comparison function's error is the statement's error.
         let error = typed_error(&conn, "INSERT INTO k VALUES (6, 6, '!')");
-        assert!(
-            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-            "{error:?}"
-        );
+        assert!(dialect_code(&error) == Some("22000"), "{error:?}");
         assert_eq!(
             typed_rows(&conn, "SELECT a, n, b FROM k ORDER BY a"),
             ["2|-2|'c'", "3|NULL|'a'", "4|NULL|'x'", "60|-3|'q'"]
@@ -8525,10 +9171,7 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     );
     // A comparison function's error is the statement's error.
     let error = typed_error(&conn, "SELECT a FROM k WHERE b = '!'");
-    assert!(
-        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
-        "{error:?}"
-    );
+    assert!(dialect_code(&error) == Some("22000"), "{error:?}");
 }
 
 /// An MVCC database keeps a key whose comparison is total, and uses the index as a WAL
@@ -9655,6 +10298,13 @@ impl Dialect for DialectWithAStateTable {
         &CatalogWithAStateTable
     }
 
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl turso_core::dialect::StoredSql for DialectWithAStateTable {
     fn parse_table_sql(
         &self,
         schema: &turso_core::schema::Schema,
@@ -9781,20 +10431,22 @@ struct AssignsNewDialect(typing::TypingDialect);
 impl Dialect for AssignsNewDialect {
     fn compile_trigger_body(
         &self,
+        schema: &turso_core::schema::Schema,
         trigger: &turso_core::schema::Trigger,
         builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        SqliteDialect.compile_trigger_body(trigger, builder)?;
+        SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
         builder.append_new_row_assignment(
             &turso_core::ast::Name::exact("a".to_string()),
-            text_literal_7(),
+            sqlite_expression("'7'"),
         )
     }
 }
 
-/// The expression `'7'`, a text literal.
-fn text_literal_7() -> Expr {
-    let mut parser = turso_parser::parser::Parser::new(b"SELECT '7'");
+/// The expression of the SQLite text `text`, such as `'7'`.
+fn sqlite_expression(text: &str) -> Expr {
+    let sql = format!("SELECT {text}");
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
     let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
         panic!("a SELECT parses to a SELECT");
     };
@@ -9843,6 +10495,219 @@ fn typed_before_update_trigger_sets_new() {
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
+}
+
+/// The SQLite dialect, whose triggers also set `NEW.column` to the value of the SQLite text
+/// `value`: before their commands when `first` is true, else after them. A dialect writes such
+/// an assignment with the builder of the body, as PL/pgSQL `NEW.column := value` does.
+struct AssignsDialect {
+    column: &'static str,
+    value: &'static str,
+    first: bool,
+}
+
+#[turso_macros::delegate(to = SqliteDialect)]
+impl Dialect for AssignsDialect {
+    fn compile_trigger_body(
+        &self,
+        schema: &turso_core::schema::Schema,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let column = turso_core::ast::Name::exact(self.column.to_string());
+        if self.first {
+            builder.append_new_row_assignment(&column, sqlite_expression(self.value))?;
+        }
+        SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
+        if !self.first {
+            builder.append_new_row_assignment(&column, sqlite_expression(self.value))?;
+        }
+        Ok(())
+    }
+}
+
+/// An assignment makes the statement that fires the trigger need a statement journal only
+/// when its value can abort, as a SELECT does. Each part of the body counts, before and after
+/// the commands of the trigger. `t` has no constraints, so the trigger decides.
+#[test]
+fn assignment_decides_statement_journal() {
+    for (value, first, commands, can_abort) in [
+        ("NEW.a * 10", true, "SELECT 1;", false),
+        ("abs(NEW.a)", true, "SELECT 1;", true),
+        ("abs(NEW.a)", false, "SELECT 1;", true),
+        ("1", true, "INSERT INTO log VALUES (NEW.a);", false),
+        ("1", true, "INSERT INTO strict_log VALUES (NEW.a);", true),
+        ("1", false, "INSERT INTO strict_log VALUES (NEW.a);", true),
+        ("abs(NEW.a)", true, "INSERT INTO log VALUES (NEW.a);", true),
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(AssignsDialect {
+                column: "b",
+                value,
+                first,
+            }))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(x);
+             CREATE TABLE strict_log(x NOT NULL);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN {commands} END;"
+        ))
+        .unwrap();
+        assert_eq!(
+            crate::stmt_journal::needs_stmt_journal(&conn, "INSERT INTO t VALUES (1, 2), (3, 4)"),
+            can_abort,
+            "NEW.b := {value}, first: {first}, commands: {commands}"
+        );
+    }
+}
+
+/// The builder refuses an assignment that core cannot run: in an AFTER or a DELETE trigger, to
+/// the rowid, and to a column that the table does not have. The statement that fires the
+/// trigger fails before it changes a row.
+#[test]
+fn trigger_body_refuses_unsupported_assignments() {
+    let not_before = "only a BEFORE INSERT or UPDATE trigger can set NEW.a";
+    let rowid = "a trigger cannot set the rowid NEW.id";
+    for (column, trigger, statement, message) in [
+        (
+            "a",
+            "AFTER INSERT",
+            "INSERT INTO t(a) VALUES (1)",
+            not_before,
+        ),
+        ("a", "AFTER UPDATE", "UPDATE t SET a = 1", not_before),
+        ("a", "BEFORE DELETE", "DELETE FROM t", not_before),
+        ("id", "BEFORE INSERT", "INSERT INTO t(a) VALUES (1)", rowid),
+        ("id", "BEFORE UPDATE", "UPDATE t SET a = 1", rowid),
+        (
+            "nope",
+            "BEFORE INSERT",
+            "INSERT INTO t(a) VALUES (1)",
+            "no such column: NEW.nope",
+        ),
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(AssignsDialect {
+                column,
+                value: "1",
+                first: true,
+            }))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+             INSERT INTO t(a) VALUES (0);
+             CREATE TRIGGER tr {trigger} ON t BEGIN SELECT 1; END;"
+        ))
+        .unwrap();
+        let error = typed_error(&conn, statement).to_string();
+        assert!(error.contains(message), "{trigger}: {statement}: {error}");
+        assert_eq!(
+            typed_rows(&conn, "SELECT id, a FROM t"),
+            ["1|0"],
+            "{trigger}"
+        );
+    }
+}
+
+/// Change data capture records the value that an assignment sets as a change of its column,
+/// also when SET does not change the column.
+#[test]
+fn change_data_capture_records_assigned_column() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(AssignsDialect {
+            column: "b",
+            value: "NEW.a * 10",
+            first: true,
+        }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT 1; END;
+         PRAGMA capture_data_changes_conn('full');
+         UPDATE t SET a = 2;",
+    )
+    .unwrap();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT bin_record_json_object(table_columns_json_array('t'), after), \
+                    bin_record_json_object('[\"a_changed\", \"b_changed\", \"a\", \"b\"]', updates) \
+             FROM turso_cdc WHERE change_type = 0"
+        ),
+        [r#"'{"a":2,"b":20}'|'{"a_changed":1,"b_changed":1,"a":2,"b":20}'"#]
+    );
+}
+
+/// The SQLite dialect, whose triggers run the SQLite statement in the field in place of their
+/// commands.
+struct RunsStatementDialect(&'static str);
+
+#[turso_macros::delegate(to = SqliteDialect)]
+impl Dialect for RunsStatementDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let mut parser = turso_parser::parser::Parser::new(self.0.as_bytes());
+        let Some(Cmd::Stmt(statement)) = parser.next_cmd()? else {
+            panic!("{} is a statement", self.0);
+        };
+        builder.append_statement(Box::new(statement))
+    }
+}
+
+/// A trigger body runs only INSERT, UPDATE, DELETE and SELECT. The grammar of SQLite keeps the
+/// other statements out of a trigger, but a dialect can give one to the body.
+#[test]
+fn trigger_body_runs_only_insert_update_delete_and_select() {
+    for statement in [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "VACUUM",
+        "DROP TRIGGER tr",
+        "CREATE TABLE u(b)",
+        "PRAGMA user_version = 1",
+    ] {
+        let db = crate::common::TempDatabase::builder()
+            .with_dialect(Arc::new(RunsStatementDialect(statement)))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a); CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        let message = conn
+            .execute("INSERT INTO t VALUES (1)")
+            .expect_err(statement)
+            .to_string();
+        assert!(
+            message.contains(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+            "{statement}: {message}"
+        );
+    }
+}
+
+/// A typed statement names each of its result columns. The body of a trigger reads NEW.b in
+/// a subquery as a parameter, and the subquery names its column by the name as written.
+#[test]
+fn typed_trigger_body_names_a_column_that_reads_new() {
+    let conn = assigning_db("names-a-column-of-new.db");
+    conn.execute("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT (SELECT NEW.b); END")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
 }
 
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]
