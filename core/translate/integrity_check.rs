@@ -1,6 +1,6 @@
 use crate::alloc::Arc;
 use crate::ast::{self, TableInternalId};
-use crate::namespace::NamespaceRef;
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Column;
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{emit_stored_column, emit_table_column};
@@ -179,7 +179,9 @@ fn translate_integrity_check_for_schema(
 
     let passive = mv_store.is_some_and(|mv_store| mv_store.uses_passive_checkpoint());
     let mut dropped_roots = Vec::new();
-    for &dropped_root in &schema.dropped_root_pages {
+    let mut sorted_dropped_roots: Vec<i64> = schema.dropped_root_pages.iter().copied().collect();
+    sorted_dropped_roots.sort_unstable();
+    for dropped_root in sorted_dropped_roots {
         if live_root_pages.contains(&dropped_root) {
             continue;
         }
@@ -228,15 +230,7 @@ fn translate_integrity_check_for_schema(
     //    - CHECK constraints
     //    - index membership/uniqueness (integrity_check only)
     //    - index cardinality cross-checks
-    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
-        schema
-            .tables(namespace)
-            .map(move |table| (namespace, table))
-    }) {
-        let Table::BTree(btree_table) = table.as_ref() else {
-            continue;
-        };
-
+    for (namespace, _, btree_table) in ordered_btree_tables(schema, |root| root) {
         if btree_table.root_page <= 0 || !connection_root_pages.contains(&btree_table.root_page) {
             continue;
         }
@@ -639,22 +633,15 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
         }
     };
 
-    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
-        schema
-            .tables(namespace)
-            .map(move |table| (namespace, table))
-    }) {
-        if let Table::BTree(btree_table) = table.as_ref() {
-            let table_root = resolve_root(btree_table.root_page);
-            if table_root < 0 {
-                continue;
-            }
-            root_pages.push(table_root);
-            for index in schema.indices_including_backing(namespace, &btree_table.name.key()) {
-                let index_root = resolve_root(index.root_page);
-                if index_root > 0 {
-                    root_pages.push(index_root);
-                }
+    for (namespace, table_root, btree_table) in ordered_btree_tables(schema, resolve_root) {
+        if table_root < 0 {
+            continue;
+        }
+        root_pages.push(table_root);
+        for index in schema.indices_including_backing(namespace, &btree_table.name.key()) {
+            let index_root = resolve_root(index.root_page);
+            if index_root > 0 {
+                root_pages.push(index_root);
             }
         }
     }
@@ -665,17 +652,39 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
     // recreate" error instead of touching storage this build cannot
     // interpret. Its btree still owns a real page, though, so it must be
     // counted here or the structural pass below reports it as orphaned.
-    for root_page in schema
+    let mut incompatible_view_roots: Vec<i64> = schema
         .namespace_ids()
         .flat_map(|namespace| schema.incompatible_materialized_view_roots(namespace))
-    {
-        let view_root = resolve_root(root_page);
-        if view_root > 0 {
-            root_pages.push(view_root);
-        }
-    }
+        .map(resolve_root)
+        .filter(|&view_root| view_root > 0)
+        .collect();
+    incompatible_view_roots.sort_unstable();
+    root_pages.extend(incompatible_view_roots);
 
     root_pages
+}
+
+/// Returns every B-tree table in `schema` sorted by resolved root page so that
+/// integrity checks visit tables in a deterministic order instead of HashMap order.
+fn ordered_btree_tables(
+    schema: &Schema,
+    resolve_root: impl Fn(i64) -> i64,
+) -> Vec<(NamespaceId, i64, &Arc<BTreeTable>)> {
+    let mut tables = Vec::new();
+    for namespace in schema.namespace_ids() {
+        for table in schema.tables(namespace) {
+            if let Table::BTree(btree_table) = table.as_ref() {
+                tables.push((namespace, resolve_root(btree_table.root_page), btree_table));
+            }
+        }
+    }
+    tables.sort_by(|(ns_a, root_a, tbl_a), (ns_b, root_b, tbl_b)| {
+        root_a
+            .cmp(root_b)
+            .then_with(|| ns_a.cmp(ns_b))
+            .then_with(|| tbl_a.name.key().cmp(&tbl_b.name.key()))
+    });
+    tables
 }
 
 struct Registers {
