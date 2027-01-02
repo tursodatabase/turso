@@ -37,6 +37,7 @@ impl OpenOptions {
         let name = crate::util::fold_ascii_case(name).into_owned();
         let module = Arc::new(crate::ext::VTabImpl {
             module_kind: kind,
+            innocuous: module.innocuous(),
             implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
         });
         self.native_extensions.modules.push((name, module));
@@ -94,6 +95,7 @@ impl OpenOptions {
 fn function_module<M: VirtualTableModule + 'static>(module: M) -> Arc<crate::ext::VTabImpl> {
     Arc::new(crate::ext::VTabImpl {
         module_kind: VTabKind::TableValuedFunction,
+        innocuous: module.innocuous(),
         implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
     })
 }
