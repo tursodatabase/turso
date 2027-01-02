@@ -1497,7 +1497,7 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid, CollationId
 
 /// Port of `contain_vars_of_level(node, 0)`: whether `expr` reads a column of its own query.
 /// A subquery reads it when the subquery or a subquery in it does.
-fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
+pub(super) fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
     match expr {
         Expr::Column { table, .. } if cx.column_level(*table) == 0 => return true,
         Expr::SubqueryResult { subquery_id, .. }

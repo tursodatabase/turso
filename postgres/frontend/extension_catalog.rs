@@ -55,7 +55,7 @@ pub(crate) struct InstalledExtension {
     oid: i64,
     pub(crate) name: String,
     owner: RoleId,
-    namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
 }
 
 /// The extensions that statements installed in a database.

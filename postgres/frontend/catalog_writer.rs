@@ -12,12 +12,12 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, HaltAction,
-    IdxInsertFlags, InsertFlags, Insn, LimboError, Numeric, ProgramBuilder, RegisterOrLiteral,
-    Result, Value, MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, IdxInsertFlags,
+    InsertFlags, Insn, LimboError, Numeric, ProgramBuilder, RegisterOrLiteral, Result, Value,
+    MAIN_DB_ID,
 };
 
-use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_parser::errcodes::{ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNIQUE_VIOLATION};
 
 use crate::catalog_table::Catalog;
 use crate::error::sqlstate_error;
@@ -299,13 +299,7 @@ impl CatalogWriter {
         });
         program.emit_insn(Insn::Goto { target_pc: found });
         program.preassign_label_to_next_insn(not_found);
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: SQLITE_ERROR,
-            description: missing.into(),
-            on_error: HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::SqlError(missing));
         program.preassign_label_to_next_insn(found);
         self.read_row(program)
     }
@@ -402,17 +396,10 @@ impl CatalogWriter {
             flags: CmpInsFlags::default(),
             collation: CollationSeq::for_internal_values(),
         });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: SQLITE_ERROR,
-            description: format!(
-                "cannot insert a row of a built-in object into {}",
-                self.table_name
-            )
-            .into(),
-            on_error: HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::SqlError(format!(
+            "cannot insert a row of a built-in object into {}",
+            self.table_name
+        )));
         program.preassign_label_to_next_insn(allowed);
     }
 
@@ -466,17 +453,14 @@ impl CatalogWriter {
                 record_reg: key_reg,
                 num_regs: index.columns.len(),
             });
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: SQLITE_CONSTRAINT_UNIQUE,
-                description: format!(
+            program.emit_halt_err(sqlstate_error(
+                ERRCODE_UNIQUE_VIOLATION,
+                format!(
                     "duplicate key value violates unique constraint \"{}\"",
                     index.name
-                )
-                .into(),
-                on_error: HaltAction::ABORT,
-                description_reg: None,
-            });
+                ),
+                None,
+            ));
             program.preassign_label_to_next_insn(no_conflict);
         }
         let record_reg = program.alloc_register();

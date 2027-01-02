@@ -4,7 +4,6 @@ use crate::function::AggFunc;
 use crate::schema::ident::Ident;
 use crate::translate::emitter::delete::indexes_written_by_delete;
 use crate::translate::expr_context::ExprContext;
-use compact_str::CompactString;
 
 pub(crate) fn init_distinct(
     program: &mut ProgramBuilder,
@@ -696,13 +695,9 @@ fn emit_percentile_fraction_check(
         collation: CollationSeq::for_internal_values(),
     });
     program.preassign_label_to_next_insn(bad);
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: crate::error::SQLITE_ERROR,
-        description: CompactString::const_new("percentile value is not between 0 and 1"),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-    });
+    program.emit_halt_err(crate::LimboError::SqlError(
+        "percentile value is not between 0 and 1".to_string(),
+    ));
     program.preassign_label_to_next_insn(done);
     agg.fraction_reg = Some(fraction_reg);
     Ok(())

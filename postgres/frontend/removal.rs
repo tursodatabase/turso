@@ -13,7 +13,10 @@ use crate::attributes::AttrNumber;
 use crate::catalog::class_name;
 use crate::classes::RelationClass;
 use crate::constraints::Constraint;
-use crate::depends::{dependent_lines, object_description, object_relation, Address};
+use crate::depends::{
+    ignore_objects_of_removal_scope, object_description, object_relation,
+    refuse_drop_with_dependents, Address,
+};
 use crate::error::{dialect_error, sqlstate_error};
 use crate::schema_state::{schema_state, SchemaState};
 
@@ -91,17 +94,9 @@ fn refuse_drop_of_used_object(
         }
     }
     let mut dependents = state.depends.dependents(&[target]);
-    dependents.normal.retain(|(object, _)| {
-        !object_relation(state, *object).is_some_and(|class| is_removed_too(conn, class))
-    });
-    if dependents.normal.is_empty() {
-        return Ok(());
-    }
+    ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
     // A DROP of several relations turns this error into its own.
-    Err(LimboError::dependent_objects(
-        object_description(conn, state, target)?,
-        dependent_lines(conn, state, &dependents)?,
-    ))
+    refuse_drop_with_dependents(conn, state, &[target], &dependents)
 }
 
 /// Port of `heap_truncate_check_FKs`, which names the referencing table with the lowest oid. A key
