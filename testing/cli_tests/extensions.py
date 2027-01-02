@@ -86,6 +86,18 @@ def null(res):
     return res == ""
 
 
+def check_wrong_argument_count(turso, functions):
+    """Call each function with one argument too few and one too many."""
+    for function, narg in functions.items():
+        for count in (narg - 1, narg + 1):
+            args = ", ".join(["'a'"] * count)
+            turso.run_test_fn(
+                f"SELECT {function}({args});",
+                lambda res, function=function: f"wrong number of arguments to function {function}()" in res,
+                f"{function} rejects {count} arguments",
+            )
+
+
 def test_regexp():
     turso = TestTursoShell(test_data)
     extension_path = f"{DEBUG_DIR}/liblimbo_regexp"
@@ -128,6 +140,7 @@ def test_regexp():
         "select regexp_capture('no digits here', '([0-9]+)');",
         null,
     )
+    check_wrong_argument_count(turso, {"regexp": 2, "regexp_like": 2, "regexp_substr": 2})
     turso.quit()
 
 
@@ -384,6 +397,19 @@ def test_crypto():
         validate_url_decode,
         "url should decode correctly",
     )
+    check_wrong_argument_count(
+        turso,
+        {
+            "crypto_sha256": 1,
+            "crypto_sha512": 1,
+            "crypto_sha384": 1,
+            "crypto_blake3": 1,
+            "crypto_sha1": 1,
+            "crypto_md5": 1,
+            "crypto_encode": 2,
+            "crypto_decode": 2,
+        },
+    )
     turso.quit()
 
 
@@ -447,9 +473,15 @@ def _test_kv(exec_name, ext_path):
         lambda res: "no such module: kv_store" in res,
     )
     turso.execute_dot(f".load {ext_path}")
-    # test_ctx_scalar is only registered by the turso test extension, not the
-    # sqlite3-compat one.
+    # The scalar functions are only registered by the turso test extension, not
+    # the sqlite3-compat one.
     if exec_name is None:
+        turso.run_test_fn(
+            "SELECT test_scalar(1), test_scalar_alias(1);",
+            lambda res: "42|42" == res,
+            "can call #[scalar] extension function by its name and its alias",
+        )
+        check_wrong_argument_count(turso, {"test_scalar": 1, "test_scalar_alias": 1})
         turso.run_test_fn(
             "SELECT test_ctx_scalar(40, 2);",
             lambda res: "142" == res,
@@ -673,6 +705,7 @@ def test_ipaddr():
         lambda res: "2001:db8::1/128" == res,
         "ipnetwork function returns the network for IPv6",
     )
+    check_wrong_argument_count(turso, {"ipcontains": 2, "ipfamily": 1, "iphost": 1, "ipmasklen": 1, "ipnetwork": 1})
     turso.quit()
 
 
@@ -806,67 +839,24 @@ def test_fuzzy():
         validate_fuzzy_script,
         "fuzzy script function works",
     )
-    turso.run_test_fn(
-        "SELECT fuzzy_rsoundex();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy rsoundex function works",
+    check_wrong_argument_count(
+        turso,
+        {
+            "fuzzy_leven": 2,
+            "fuzzy_damlev": 2,
+            "fuzzy_editdist": 2,
+            "fuzzy_hamming": 2,
+            "fuzzy_jarowin": 2,
+            "fuzzy_osadist": 2,
+            "fuzzy_soundex": 1,
+            "fuzzy_phonetic": 1,
+            "fuzzy_caver": 1,
+            "fuzzy_rsoundex": 1,
+            "fuzzy_translit": 1,
+            "fuzzy_script": 1,
+        },
     )
-    turso.run_test_fn(
-        "SELECT fuzzy_leven('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy levenshtein function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_damlev('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy damerau levenshtein1 function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_editdist('abc');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy editdist1 function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_jarowin('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy jarowin function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_osadist('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy osadist function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_phonetic();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy phonetic function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_caver();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy caver function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_soundex();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy soundex function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_hamming('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy hamming function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_translit();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy translit function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_script();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy script function works",
-    )
-
+    turso.quit()
 
 
 def test_vfs():

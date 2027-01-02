@@ -217,6 +217,7 @@ struct CtxMultiply;
 impl ScalarFunc for CtxMultiply {
     type State = MultiplierState;
     const NAME: &'static str = "ctx_multiply";
+    const ARGS: i32 = 1;
 
     fn init() -> Self::State {
         MultiplierState { multiplier: 3 }
@@ -224,10 +225,7 @@ impl ScalarFunc for CtxMultiply {
 
     fn call(state: &Self::State, args: &[ExtValue]) -> ExtValue {
         CTX_CALL_COUNT.fetch_add(1, AtomicOrdering::SeqCst);
-        let n = args
-            .first()
-            .and_then(ExtValue::to_integer)
-            .unwrap_or_default();
+        let n = args[0].to_integer().unwrap_or_default();
         ExtValue::from_integer(n * state.multiplier)
     }
 }
@@ -252,6 +250,13 @@ fn scalar_derive_state_is_shared_across_calls_and_dropped_once(
     assert_eq!(first, vec![(15,)]);
     let second: Vec<(i64,)> = conn.exec_rows("SELECT ctx_multiply(10)");
     assert_eq!(second, vec![(30,)]);
+    // A call with a wrong number of arguments does not reach the function.
+    assert_eq!(
+        conn.execute("SELECT ctx_multiply()")
+            .unwrap_err()
+            .to_string(),
+        "wrong number of arguments to function ctx_multiply()"
+    );
     assert_eq!(CTX_CALL_COUNT.load(AtomicOrdering::SeqCst), 2);
 
     // No destructor has fired while the registration is still live.
@@ -261,6 +266,55 @@ fn scalar_derive_state_is_shared_across_calls_and_dropped_once(
     // destructor exactly once.
     drop(conn);
     assert_eq!(CTX_DROP_COUNT.load(AtomicOrdering::SeqCst), 1);
+    Ok(())
+}
+
+#[turso_macros::test]
+fn scalar_with_wrong_argument_count_is_not_called(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let counters = Arc::new(CallbackCounters::default());
+    register_context_scalar(
+        &conn,
+        "managed_score",
+        1,
+        true,
+        boxed_scalar_context(1, counters.clone()),
+        managed_score,
+        Some(drop_scalar_context),
+        None,
+    )?;
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("CREATE TABLE d(a, b DEFAULT (managed_score()))")?;
+
+    for sql in [
+        "SELECT managed_score()",
+        "SELECT managed_score(*)",
+        "SELECT managed_score(1, 2)",
+        "SELECT managed_score() FILTER (WHERE 1)",
+        "SELECT a FROM t WHERE managed_score()",
+        "SELECT EXISTS (SELECT managed_score())",
+        "INSERT INTO d(a) VALUES (1)",
+        "CREATE TABLE c(a CHECK (managed_score()))",
+        "CREATE INDEX i ON t(managed_score(a, a))",
+        "CREATE TABLE g(a, b AS (managed_score(a, a)))",
+    ] {
+        assert_eq!(
+            conn.execute(sql).unwrap_err().to_string(),
+            "wrong number of arguments to function managed_score()",
+            "{sql}"
+        );
+    }
+    // SQLite also reports OVER before the wrong argument count.
+    assert_eq!(
+        conn.execute("SELECT managed_score() OVER ()")
+            .unwrap_err()
+            .to_string(),
+        "managed_score() may not be used as a window function"
+    );
+    assert_eq!(counters.calls.load(AtomicOrdering::SeqCst), 0);
+
+    let score: Vec<(i64,)> = conn.exec_rows("SELECT managed_score(7)");
+    assert_eq!(score, vec![(7,)]);
     Ok(())
 }
 

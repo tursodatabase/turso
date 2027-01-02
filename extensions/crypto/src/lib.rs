@@ -11,12 +11,8 @@ enum Error {
     InvalidUtf8,
 }
 
-#[scalar(name = "crypto_sha256", alias = "crypto_sha256")]
+#[scalar(name = "crypto_sha256", alias = "crypto_sha256", narg = 1)]
 fn crypto_sha256(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(hash) = sha256(&args[0]) else {
         return Value::error(ResultCode::Error);
     };
@@ -24,12 +20,8 @@ fn crypto_sha256(args: &[Value]) -> Value {
     Value::from_blob(hash)
 }
 
-#[scalar(name = "crypto_sha512", alias = "crypto_sha512")]
+#[scalar(name = "crypto_sha512", alias = "crypto_sha512", narg = 1)]
 fn crypto_sha512(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(hash) = sha512(&args[0]) else {
         return Value::error(ResultCode::Error);
     };
@@ -37,12 +29,8 @@ fn crypto_sha512(args: &[Value]) -> Value {
     Value::from_blob(hash)
 }
 
-#[scalar(name = "crypto_sha384", alias = "crypto_sha384")]
+#[scalar(name = "crypto_sha384", alias = "crypto_sha384", narg = 1)]
 fn crypto_sha384(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(hash) = sha384(&args[0]) else {
         return Value::error(ResultCode::Error);
     };
@@ -50,12 +38,8 @@ fn crypto_sha384(args: &[Value]) -> Value {
     Value::from_blob(hash)
 }
 
-#[scalar(name = "crypto_blake3", alias = "crypto_blake3")]
+#[scalar(name = "crypto_blake3", alias = "crypto_blake3", narg = 1)]
 fn crypto_blake3(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(hash) = blake3(&args[0]) else {
         return Value::error(ResultCode::Error);
     };
@@ -63,12 +47,8 @@ fn crypto_blake3(args: &[Value]) -> Value {
     Value::from_blob(hash)
 }
 
-#[scalar(name = "crypto_sha1", alias = "crypto_sha1")]
+#[scalar(name = "crypto_sha1", alias = "crypto_sha1", narg = 1)]
 fn crypto_sha1(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(hash) = sha1(&args[0]) else {
         return Value::error(ResultCode::Error);
     };
@@ -76,12 +56,8 @@ fn crypto_sha1(args: &[Value]) -> Value {
     Value::from_blob(hash)
 }
 
-#[scalar(name = "crypto_md5", alias = "crypto_md5")]
+#[scalar(name = "crypto_md5", alias = "crypto_md5", narg = 1)]
 fn crypto_md5(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(hash) = md5(&args[0]) else {
         return Value::error(ResultCode::Error);
     };
@@ -89,12 +65,8 @@ fn crypto_md5(args: &[Value]) -> Value {
     Value::from_blob(hash)
 }
 
-#[scalar(name = "crypto_encode", alias = "crypto_encode")]
+#[scalar(name = "crypto_encode", alias = "crypto_encode", narg = 2)]
 fn crypto_encode(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(payload) = encode(&args[0], &args[1]) else {
         return Value::error(ResultCode::Error);
     };
@@ -102,12 +74,8 @@ fn crypto_encode(args: &[Value]) -> Value {
     payload
 }
 
-#[scalar(name = "crypto_decode", alias = "crypto_decode")]
+#[scalar(name = "crypto_decode", alias = "crypto_decode", narg = 2)]
 fn crypto_decode(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::Error);
-    }
-
     let Ok(payload) = decode(&args[0], &args[1]) else {
         return Value::error(ResultCode::Error);
     };

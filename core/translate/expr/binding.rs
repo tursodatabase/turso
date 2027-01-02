@@ -4256,10 +4256,7 @@ fn function_call_error(
             name: name.as_str().to_string(),
             clause,
         }),
-        Ok(None) => Some(LimboError::UndefinedFunction(format!(
-            "no such function: {}",
-            name.as_str()
-        ))),
+        Ok(None) => Some(resolver.catalog.unresolved_function_error(name.as_str())),
         Ok(Some(Func::Scalar(ScalarFunc::Likelihood))) => likelihood_probability_error(&args[1]),
         Ok(Some(_)) => None,
     }
@@ -4311,7 +4308,7 @@ fn check_schema_expr_node(
     not_valid_in_schema(expr, kind, &|name, argc| {
         let func = resolver.catalog.resolve_function(name, argc)?;
         if func.is_none() && !stored_schema {
-            crate::bail_error!(UndefinedFunction, "no such function: {name}");
+            return Err(resolver.catalog.unresolved_function_error(name));
         }
         Ok(func)
     })
@@ -4347,10 +4344,17 @@ fn not_valid_in_schema(
             args,
             distinctness: _distinctness,
             order_by: _order_by,
-            within_group: _within_group,
+            within_group,
             filter_over: _filter_over,
             schema_expr: _schema_expr,
-        } => (name, args.as_slice()),
+        } => {
+            // A call with WITHIN GROUP is an aggregate, which is refused as a
+            // misuse when it is bound.
+            if !within_group.is_empty() {
+                return Ok(());
+            }
+            (name, args.as_slice())
+        }
         Expr::FunctionCallStar {
             name,
             filter_over: _filter_over,
@@ -4366,7 +4370,8 @@ fn not_valid_in_schema(
     // date.c), so resolve.c accepts them here. A call fails only when it reads
     // the clock or the time zone at run time (sqlite3NotPureFunc).
     if deterministic_only
-        && !matches!(func, Func::Agg(_) | Func::Window(_))
+        && !func.is_aggregate()
+        && !matches!(func, Func::Window(_))
         && !func.is_deterministic()
         && !matches!(func, Func::Scalar(scalar) if scalar.is_date_time_function())
     {
@@ -5041,6 +5046,15 @@ pub(crate) fn validate_function_tail(
     };
     match func {
         Some(Func::Agg(_) | Func::Window(_)) => Ok(()),
+        // As above, OVER on an extension scalar function comes first.
+        None if has_over
+            && resolver
+                .symbol_table
+                .function_named(name)
+                .is_some_and(|func| !func.func.is_aggregate()) =>
+        {
+            Err(refused())
+        }
         // A function that does not exist fails later with "no such
         // function", unless the parser already refuses the call.
         None => clause_refused_by_parser(has_over, has_order_by)

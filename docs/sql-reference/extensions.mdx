@@ -16,6 +16,8 @@ SELECT load_extension('extension_name');
 
 Turso supports loading Turso-native extensions. SQLite `.so`/`.dll` loadable extensions are not supported.
 
+The functions of the regexp, crypto, fuzzy and ipaddr extensions fail with `wrong number of arguments to function X()` when a call has the wrong number of arguments.
+
 ## UUID Extension
 
 The UUID extension provides functions for generating and working with UUIDs. UUIDs are stored as 16-byte BLOBs by default.

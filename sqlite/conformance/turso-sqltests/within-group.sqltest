@@ -221,12 +221,72 @@ test mode-requires-within-group {
 expect error {
 }
 
+# Without WITHIN GROUP the value is an argument, so this call has one too few.
+@setup nums
+test percentile-cont-wrong-argument-count {
+    SELECT percentile_cont(0.5) FROM t;
+}
+expect error {
+    wrong number of arguments to function percentile_cont()
+}
+
 # WITHIN GROUP is rejected for ordinary aggregates.
 @setup nums
 test within-group-rejected-for-sum {
     SELECT sum(x) WITHIN GROUP (ORDER BY x) FROM t;
 }
 expect error {
+}
+
+# An expression of the schema cannot call an aggregate, also with WITHIN GROUP.
+@setup nums
+test within-group-rejected-in-check {
+    CREATE TABLE c(x, CHECK (percentile_cont(0.5) WITHIN GROUP (ORDER BY x) > 1));
+}
+expect error {
+    misuse of aggregate function percentile_cont()
+}
+
+@setup nums
+test within-group-rejected-in-index-expression {
+    CREATE INDEX i ON t(percentile_cont(0.5) WITHIN GROUP (ORDER BY x));
+}
+expect error {
+    misuse of aggregate function percentile_cont()
+}
+
+@setup nums
+test within-group-rejected-in-partial-index {
+    CREATE INDEX i ON t(x) WHERE percentile_cont(0.5) WITHIN GROUP (ORDER BY x) > 1;
+}
+expect error {
+    misuse of aggregate function percentile_cont()
+}
+
+@setup nums
+test within-group-rejected-in-generated-column {
+    CREATE TABLE c(x, y AS (percentile_cont(0.5) WITHIN GROUP (ORDER BY x)));
+}
+expect error {
+    misuse of aggregate function percentile_cont()
+}
+
+# A DEFAULT is checked when an INSERT uses it.
+test within-group-rejected-in-default {
+    CREATE TABLE d(a, b DEFAULT (percentile_cont(0.5) WITHIN GROUP (ORDER BY 1)));
+    INSERT INTO d(a) VALUES (1);
+}
+expect error {
+    misuse of aggregate: percentile_cont()
+}
+
+# WITHIN GROUP on a function that is not an aggregate is not ignored.
+test within-group-on-scalar-rejected-in-default {
+    CREATE TABLE d(a, b DEFAULT (abs(1) WITHIN GROUP (ORDER BY 1)));
+    INSERT INTO d(a) VALUES (1);
+}
+expect error {
+    misuse of aggregate: abs()
 }
 
 # A single ORDER BY expression is required.

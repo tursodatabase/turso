@@ -26,6 +26,7 @@ pub fn scalar(attr: TokenStream, input: TokenStream) -> TokenStream {
     let fn_name = &ast.sig.ident;
     let scalar_info = parse_macro_input!(attr as ScalarInfo);
     let name = &scalar_info.name;
+    let narg = scalar_info.narg;
     let register_fn_name = format_ident!("register_{}", fn_name);
     let args_variable_name = argument_name(&ast, 0, "args");
     let fn_body = &ast.block;
@@ -37,7 +38,7 @@ pub fn scalar(attr: TokenStream, input: TokenStream) -> TokenStream {
             (api.register_scalar_function)(
                 api.ctx,
                 alias_c_name.as_ptr(),
-                -1,
+                #narg,
                 false,
                 0,
                 #fn_name,
@@ -64,7 +65,7 @@ pub fn scalar(attr: TokenStream, input: TokenStream) -> TokenStream {
             (api.register_scalar_function)(
                 api.ctx,
                 c_name.as_ptr(),
-                -1,
+                #narg,
                 false,
                 0,
                 #fn_name,
@@ -165,7 +166,7 @@ pub fn derive_scalar(input: TokenStream) -> TokenStream {
             let rc = (api.register_scalar_function)(
                 api.ctx,
                 c_name.as_ptr(),
-                -1,
+                <#struct_name as ::turso_ext::ScalarFunc>::ARGS,
                 false,
                 context,
                 #call_fn_name,
@@ -189,7 +190,7 @@ pub fn derive_scalar(input: TokenStream) -> TokenStream {
                 let alias_rc = (api.register_scalar_function)(
                     api.ctx,
                     alias_c_name.as_ptr(),
-                    -1,
+                    <#struct_name as ::turso_ext::ScalarFunc>::ARGS,
                     false,
                     alias_context,
                     #call_fn_name,

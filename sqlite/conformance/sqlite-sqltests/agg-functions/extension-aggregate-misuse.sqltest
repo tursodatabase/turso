@@ -94,6 +94,46 @@ expect error {
     misuse of aggregate function median()
 }
 
+test extension-aggregate-in-index-expression {
+    CREATE TABLE t(a INTEGER);
+    CREATE INDEX i ON t(median(a));
+}
+expect error {
+    misuse of aggregate function median()
+}
+
+test extension-aggregate-with-two-arguments-in-index-expression {
+    CREATE TABLE t(a INTEGER);
+    CREATE INDEX i ON t(percentile_cont(a, 0.5));
+}
+expect error {
+    misuse of aggregate function percentile_cont()
+}
+
+test extension-aggregate-in-partial-index {
+    CREATE TABLE t(a INTEGER);
+    CREATE INDEX i ON t(a) WHERE median(a) > 1;
+}
+expect error {
+    misuse of aggregate function median()
+}
+
+test extension-window-function-in-index-expression {
+    CREATE TABLE t(a INTEGER);
+    CREATE INDEX i ON t(median(a) OVER ());
+}
+expect error {
+    misuse of window function median()
+}
+
+test extension-aggregate-in-generated-column {
+    CREATE TABLE t(a INTEGER);
+    CREATE TABLE g(a, b AS (median(a)));
+}
+expect error {
+    misuse of aggregate function median()
+}
+
 # The same aggregates still work where SQLite allows them.
 
 test extension-aggregate-in-select-list-and-having {

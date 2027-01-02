@@ -332,6 +332,17 @@ impl<'a> CatalogContext<'a> {
         resolve_function(&*self.dialect, self.symbol_table, func_name, arg_count)
     }
 
+    /// The error for a call of `name` that `resolve_function` does not find:
+    /// an extension function that takes another number of arguments, or no
+    /// function at all.
+    pub(super) fn unresolved_function_error(&self, name: &str) -> LimboError {
+        if self.symbol_table.function_named(name).is_some() {
+            LimboError::ParseError(format!("wrong number of arguments to function {name}()"))
+        } else {
+            LimboError::UndefinedFunction(format!("no such function: {name}"))
+        }
+    }
+
     pub(super) fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
         if let Some(collation) = self.symbol_table.resolve_collation(name) {
             return Ok(collation);

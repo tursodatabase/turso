@@ -96,21 +96,21 @@ use turso_ext::{register_extension, Value, scalar};
 
 /// Annotate each with the scalar macro, specifying the name you would like to call it with
 /// and optionally, an alias.. e.g. SELECT double(4); or SELECT twice(4);
-#[scalar(name = "double", alias = "twice")]
-fn double(&self, args: &[Value]) -> Value {
-    if let Some(arg) = args.first() {
-        match arg.value_type() {
-            ValueType::Float => {
-                let val = arg.to_float().unwrap();
-                Value::from_float(val * 2.0)
-            }
-            ValueType::Integer => {
-                let val = arg.to_integer().unwrap();
-                Value::from_integer(val * 2)
-            }
+/// `narg` is the number of arguments: SELECT double(); fails before the function runs.
+/// Without `narg`, the function takes any number of arguments and must check `args.len()`.
+#[scalar(name = "double", alias = "twice", narg = 1)]
+fn double(args: &[Value]) -> Value {
+    let arg = &args[0];
+    match arg.value_type() {
+        ValueType::Float => {
+            let val = arg.to_float().unwrap();
+            Value::from_float(val * 2.0)
         }
-    } else {
-        Value::null()
+        ValueType::Integer => {
+            let val = arg.to_integer().unwrap();
+            Value::from_integer(val * 2)
+        }
+        _ => Value::null(),
     }
 }
 ```
