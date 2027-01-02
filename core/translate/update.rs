@@ -433,11 +433,7 @@ fn prepare_update_plan(
     let table_name = table.legacy_name_ref();
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let is_update_from = read_scope_tables.joined_tables().len() > 1;
-    let mut before_statement = if set_queries.is_empty()
-        && returning
-            .as_ref()
-            .is_none_or(|(_, returning)| returning.subqueries.is_empty())
-    {
+    let mut before_statement = if is_internal_schema_change {
         None
     } else {
         let changes = RowChanges {
@@ -457,7 +453,17 @@ fn prepare_update_plan(
     let mut set_at_the_write = ColumnMask::default();
     let mut queries_at_the_write = vec![];
     if let Some(before_statement) = &before_statement {
-        if !is_update_from && before_statement.changes_reads_of(&set_queries, target)? {
+        let reads_changed_columns = before_statement.sets_columns_from_changed_columns(
+            assignments
+                .iter()
+                .map(|set| (set.column_index, set.expr.as_ref())),
+            &set_queries,
+            target,
+            &resolver.typing,
+        )?;
+        if !is_update_from
+            && (reads_changed_columns || before_statement.changes_reads_of(&set_queries, target)?)
+        {
             before_statement.refuse_old_keys(
                 assignments
                     .iter()
@@ -479,7 +485,8 @@ fn prepare_update_plan(
                     })
                 })
                 .collect();
-            selects_set_values = before_statement.changes_reads_of(&set_queries, target)?;
+            selects_set_values =
+                reads_changed_columns || before_statement.changes_reads_of(&set_queries, target)?;
         }
     }
     if selects_set_values {

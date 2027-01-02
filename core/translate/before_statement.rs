@@ -30,8 +30,10 @@ use crate::{
             NonFromClauseSubquery, Operation, OutputColumnNames, Plan, QueryDestination,
             ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
         },
+        roles::columns_read_of,
         subquery::{expr_reads_subquery, materialize_shared_cte},
         trigger_exec::{has_triggers_including_temp, FiringEvent, UpdatedColumns},
+        typing::TyperHandle,
     },
     vdbe::builder::ProgramBuilder,
     Connection, LimboError, NamespaceRef, Result,
@@ -194,11 +196,11 @@ impl TablesBeforeStatement {
     /// at the write and reads a column of `target` that a foreign key action of
     /// an earlier row can change. PostgreSQL reads the old value. Example, where
     /// `up` refers to `t (id)` with ON UPDATE CASCADE:
-    /// `INSERT .. ON CONFLICT (id) DO UPDATE SET (id, a) = (SELECT t.id + 10, t.up)`.
+    /// `UPDATE t SET id = id + 10, (up, a) = (SELECT t.up, t.up)`.
     ///
     /// FIXME(pg-ri-triggers): a queue of the actions, which runs after the last
     /// write of the statement, replaces this.
-    pub(super) fn refuse_shared_reads_of_changed_columns<'a, 'q>(
+    fn refuse_shared_reads_of_changed_columns<'a, 'q>(
         &self,
         assignments: impl Iterator<Item = (usize, &'a Expr)> + Clone,
         subqueries: impl IntoIterator<Item = &'q NonFromClauseSubquery>,
@@ -218,6 +220,49 @@ impl TablesBeforeStatement {
             }
         }
         Ok(())
+    }
+
+    /// Whether one of `assignments` needs the value that a column of the updated
+    /// row of `target` had before the statement, and a foreign key action of an
+    /// earlier row can change that column. Example, where `up` refers to `t (id)`
+    /// with ON UPDATE CASCADE: `UPDATE t SET id = id + 10, a = up`.
+    ///
+    /// A column that the actions change does not count, as in `SET up = up`: the
+    /// action gives it the new key also if the old key is written.
+    pub(super) fn sets_columns_from_changed_columns<'a>(
+        &self,
+        assignments: impl Iterator<Item = (usize, &'a Expr)>,
+        subqueries: &[NonFromClauseSubquery],
+        target: &JoinedTable,
+        typing: &TyperHandle,
+    ) -> Result<bool> {
+        let values = assignments
+            .filter(|(column, _)| !self.updated_by_actions.get(*column))
+            .map(|(_, value)| value);
+        self.changes_columns_read_by(values, subqueries, target, typing)
+    }
+
+    /// Whether `exprs` read a column of the updated row of `target` that a
+    /// foreign key action can change, directly or in one of the bound
+    /// `subqueries`. A generated column counts, because its value can depend on
+    /// such a column.
+    pub(super) fn changes_columns_read_by<'a>(
+        &self,
+        exprs: impl IntoIterator<Item = &'a Expr>,
+        subqueries: &[NonFromClauseSubquery],
+        target: &JoinedTable,
+        typing: &TyperHandle,
+    ) -> Result<bool> {
+        if self.updated_by_actions.is_empty() {
+            return Ok(false);
+        }
+        let read = columns_read_of(typing, target.internal_id, exprs, subqueries)?;
+        let columns = target.table.columns();
+        let changes = (0..columns.len()).any(|column| {
+            read.reads_column(column)
+                && (self.updated_by_actions.get(column) || columns[column].is_generated())
+        });
+        Ok(changes)
     }
 
     /// Refuses the SET `assignments` if a subquery can give the old key of a row

@@ -1,5 +1,6 @@
 use crate::dialect::Refusal;
 use crate::translate::collate::CollationSeq;
+use crate::LimboError;
 use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
@@ -354,10 +355,13 @@ impl BoundDoUpdate {
     }
 
     /// Makes the subqueries of the arm read tables as they were before the
-    /// statement.
+    /// statement. `where_clause` is the WHERE of the arm, which this arm bound.
+    /// `several_rows` says whether the INSERT can have more than one row.
     pub(super) fn read_copies(
         &mut self,
         before_statement: &mut TablesBeforeStatement,
+        where_clause: Option<&ast::Expr>,
+        several_rows: bool,
         program: &mut ProgramBuilder,
         resolver: &Resolver,
     ) -> crate::Result<()> {
@@ -367,14 +371,31 @@ impl BoundDoUpdate {
                 .map(|(column, value)| (*column, value.as_ref())),
             &self.subqueries,
         )?;
-        // Every value of DO UPDATE is computed when its row is written.
-        before_statement.refuse_shared_reads_of_changed_columns(
-            self.assignments
-                .iter()
-                .map(|(column, value)| (*column, value.as_ref())),
-            &self.subqueries,
-            &self.tables.joined_tables()[0],
-        )?;
+        // FIXME(pg-ri-triggers): every value of DO UPDATE is computed when its row is
+        // written, after the foreign key actions of the earlier rows. PostgreSQL runs
+        // the actions after the last write, so it reads the old value.
+        let target = &self.tables.joined_tables()[0];
+        if several_rows
+            && (before_statement.sets_columns_from_changed_columns(
+                self.assignments
+                    .iter()
+                    .map(|(column, value)| (*column, value.as_ref())),
+                &self.subqueries,
+                target,
+                &resolver.typing,
+            )? || before_statement.changes_columns_read_by(
+                where_clause,
+                &self.subqueries,
+                target,
+                &resolver.typing,
+            )?)
+        {
+            return Err(LimboError::NotSupported(
+                "ON CONFLICT DO UPDATE of several rows that reads a foreign key column that the \
+                 statement changes is not supported"
+                    .to_string(),
+            ));
+        }
         before_statement.read_copies(&mut self.subqueries, program, resolver)?;
         before_statement.read_copies(&mut self.returning.subqueries, program, resolver)
     }

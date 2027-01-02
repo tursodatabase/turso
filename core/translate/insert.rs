@@ -673,8 +673,19 @@ pub(super) fn compile_insert(
     };
     if let Some(before_statement) = &mut before_statement {
         before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
-        for update in do_updates.iter_mut().flatten() {
-            update.read_copies(before_statement, program, resolver)?;
+        let several_rows = matches!(source, InsertSource::Query(_));
+        for ((_, _, action), update) in upsert_actions.iter().zip(&mut do_updates) {
+            let (UpsertDo::Set { where_clause, .. }, Some(update)) = (&action.do_clause, update)
+            else {
+                continue;
+            };
+            update.read_copies(
+                before_statement,
+                where_clause.as_deref(),
+                several_rows,
+                program,
+                resolver,
+            )?;
         }
     }
     returning.plan(program, &mut table_references, resolver)?;

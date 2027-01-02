@@ -483,7 +483,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    SET of several columns to a subquery that reads a foreign key column that the statement changes is not supported
+    ON CONFLICT DO UPDATE of several rows that reads a foreign key column that the statement changes is not supported
 }
 
 # The cascade changes `up`, and the subquery reads other columns.
@@ -558,4 +558,98 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     SET of several columns to a subquery that reads a foreign key column that the statement changes is not supported
+}
+
+# The cascade of row 1 changes `up` in row 2 before row 2 is written. `a` gets the old value.
+test set-a-column-to-a-foreign-key-that-the-cascade-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    UPDATE t SET id = id + 10, a = up;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|1
+    12|11|1
+}
+
+test set-a-column-to-a-foreign-key-and-the-foreign-key-to-itself {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    UPDATE t SET id = id + 10, up = up, a = up * 2 WHERE up = 1;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|2
+    12|11|2
+}
+
+@compat-gap "syntax:scalar-subquery"
+test on-conflict-set-a-column-to-a-foreign-key-that-the-cascade-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0) ON CONFLICT (id) DO UPDATE SET id = t.id + 10, a = t.up;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|1
+    12|11|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON CONFLICT DO UPDATE of several rows that reads a foreign key column that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+test on-conflict-set-a-column-to-a-subquery-that-reads-a-foreign-key-that-the-cascade-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0) ON CONFLICT (id) DO UPDATE SET id = t.id + 10, a = (SELECT t.up);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|1
+    12|11|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON CONFLICT DO UPDATE of several rows that reads a foreign key column that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+test on-conflict-where-reads-a-foreign-key-that-the-cascade-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0) ON CONFLICT (id) DO UPDATE SET id = t.id + 10 WHERE t.up = 1;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|0
+    12|11|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON CONFLICT DO UPDATE of several rows that reads a foreign key column that the statement changes is not supported
+}
+
+# One row has no earlier row whose cascade can change it.
+test on-conflict-of-one-row-reads-a-foreign-key-that-the-cascade-changes {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    INSERT INTO t VALUES (1, 1, 0) ON CONFLICT (id) DO UPDATE SET id = t.id + 10, a = (SELECT t.up) WHERE t.up = 1;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    2|11|0
+    11|11|1
+}
+
+test on-conflict-set-a-foreign-key-to-itself {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0) ON CONFLICT (id) DO UPDATE SET id = t.id + 10, up = t.up;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|0
+    12|11|0
 }

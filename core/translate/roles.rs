@@ -864,6 +864,11 @@ pub(crate) struct ColumnsRead {
 }
 
 impl ColumnsRead {
+    /// Whether the expressions name the column at position `column`.
+    pub(super) fn reads_column(&self, column: usize) -> bool {
+        self.columns.get(column)
+    }
+
     /// Whether the expressions read any value of the table.
     pub(crate) fn any(&self) -> bool {
         self.whole_table || !self.columns.is_empty()
