@@ -3493,6 +3493,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     }
 
                     let can_commit_tx = !(exclusive_conflict || schema_conflict);
+                    if can_commit_tx && !read_only {
+                        mvcc_store.note_write_commit_timestamp(ts);
+                    }
                     if can_commit_tx || read_only {
                         tx.shared.state.store(TransactionState::Preparing(ts));
                     }
@@ -4837,6 +4840,19 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// deadlock.
     last_global_header_ts: AtomicU64,
     table_id_to_last_rowid: RwLock<HashMap<MVTableId, Arc<RowidAllocator>>>,
+    /// Per-table row count cache: table id -> (count, row_count_epoch).
+    /// A cached count is only used while its epoch matches.
+    pub(super) table_row_counts: RwLock<HashMap<MVTableId, (u64, u64)>>,
+    /// Bumped whenever the visible row set of a table or index can change:
+    /// on version/key mutations, preparing a write transaction, commit
+    /// publication, rollback, and vacuum reset. Cached row counts store the
+    /// epoch they were computed at.
+    row_count_epoch: AtomicU64,
+    /// High-water mark of commit timestamps assigned to transactions with
+    /// writes. A snapshot with begin_ts <= this mark has a different visible
+    /// row set from a newer snapshot in the transaction with that timestamp,
+    /// so cached row counts require begin_ts > this mark.
+    max_write_commit_ts: AtomicU64,
     /// Per-sequence first value not guaranteed safe to read past based only on
     /// durable/current sequence state. Active allocations can lower this.
     sequence_watermarks: Mutex<HashMap<String, i64>>,
@@ -5000,6 +5016,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             last_committed_tx_ts: AtomicU64::new(0),
             last_global_header_ts: AtomicU64::new(0),
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
+            table_row_counts: RwLock::new(HashMap::default()),
+            row_count_epoch: AtomicU64::new(0),
+            max_write_commit_ts: AtomicU64::new(0),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
             live_version_count_approx: AtomicUsize::new(0),
@@ -5272,6 +5291,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         );
         // see the test `test_mvcc_plain_vacuum_active_write_tx_returns_busy`
         self.drop_unused_row_versions();
+        self.table_row_counts.write().clear();
+        self.bump_row_count_epoch();
         let has_table_versions = self
             .rows
             .iter()
@@ -7404,6 +7425,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.release_exclusive_tx(&tx_id);
         }
 
+        self.bump_row_count_epoch();
         // Transfer ownership under the lock so we can drop it before taking
         // row-version-chain locks.
         let write_set = tx.write_set.lock().take();
@@ -7464,6 +7486,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// stays in `index_rows`: open cursors iterate it through `static_iterator_hack!`, which
     /// is only sound while that map lives as long as the store.
     fn drop_created_btree(&self, table_id: MVTableId) {
+        self.bump_row_count_epoch();
         if let Some(index) = self.index_rows.get(&table_id) {
             self.bump_index_rows_epoch();
             for entry in index.value().iter() {
@@ -7571,6 +7594,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // Hold the header lock across the watermark update and header
         // publish so the guard decision and replacement are serialized.
         let mut global_header = self.global_header.write();
+        // Publish the new row visibility to cached counts before the
+        // last-committed watermark, so any snapshot that sees the new
+        // watermark also sees the new epoch.
+        self.bump_row_count_epoch();
         // Since we assign a commit timestamp and then we drive the commit to completion,
         // it is totally possible for so an older transaction can finish after a newer one.
         // In such case, we should not let older commit to set lower value than previous.
@@ -8388,6 +8415,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     #[cfg(feature = "test_helper")]
     pub fn start_commit_for_testing(&self, tx_id: TxID) {
         self.get_commit_timestamp(|ts| {
+            self.note_write_commit_timestamp(ts);
             self.txs
                 .get(&tx_id)
                 .expect("the transaction is active")
@@ -9082,6 +9110,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.load(Ordering::SeqCst)
     }
 
+    /// Current epoch of row-count-relevant mutations.
+    pub(super) fn row_count_epoch(&self) -> u64 {
+        self.row_count_epoch.load(Ordering::Acquire)
+    }
+
+    /// True when `begin_ts` sees every committed write and no write is in a
+    /// state that only some snapshots can see speculatively.
+    pub(super) fn is_latest_committed_snapshot(&self, begin_ts: u64) -> bool {
+        begin_ts >= self.last_committed_tx_ts.load(Ordering::Acquire)
+            && begin_ts > self.max_write_commit_ts.load(Ordering::Acquire)
+    }
+
+    /// Record the commit timestamp of a transaction with writes before its
+    /// `Preparing(ts)` state becomes visible to readers.
+    fn note_write_commit_timestamp(&self, ts: u64) {
+        self.bump_row_count_epoch();
+        self.max_write_commit_ts.fetch_max(ts, Ordering::AcqRel);
+    }
+
+    fn bump_row_count_epoch(&self) {
+        self.row_count_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Returns the IndexInfo of the first key of the index when `is_usable`
     /// accepts it. Each key keeps the IndexInfo of the cursor that inserted
     /// it. Thus a cursor that shares this IndexInfo does not keep a copy alive
@@ -9100,6 +9151,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// An index version was inserted, deleted or rolled back, or a key removed; see field docs.
     fn bump_index_rows_epoch(&self) {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
+        self.bump_row_count_epoch();
         #[cfg(shuttle)]
         crate::thread::yield_now();
     }
@@ -9121,6 +9173,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// A table version was inserted, deleted or rolled back; see field docs.
     fn bump_table_rows_epoch(&self) {
         self.table_rows_epoch.fetch_add(1, Ordering::SeqCst);
+        self.bump_row_count_epoch();
     }
 
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::IndexRowsEntry)]

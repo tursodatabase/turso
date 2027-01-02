@@ -82,6 +82,7 @@ enum SeekState {
 #[derive(Debug, Clone, Copy)]
 enum CountState {
     Rewind,
+    SeedBtree,
     NextBtree { count: usize },
     CheckBtreeKey { count: usize },
 }
@@ -584,6 +585,10 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     state: Option<MvccLazyCursorState>,
     // we keep count_state separate to be able to call other public functions like rewind and next
     count_state: Option<CountState>,
+    /// The row count epoch at the start of an in-progress `count()`. The
+    /// cached count is stamped with it so a concurrent mutation invalidates
+    /// the cache even if the count yields while running.
+    count_epoch: Option<u64>,
     /// The heads of the merge walk. See [`Self::walk`].
     dual_peek: DualCursorPeek<A>,
     /// The direction in which the heads are the entries next to `current_pos`. `None` when
@@ -734,6 +739,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             creating_new_rowid: false,
             state: None,
             count_state: None,
+            count_epoch: None,
             dual_peek: DualCursorPeek::default(),
             heads_dir: None,
             eq_bound: None,
@@ -2520,12 +2526,63 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn count(&mut self) -> IOResultOr<usize> {
+        // The fast paths use a per-table counter of the visible rows at
+        // the latest committed snapshot. The cached count is only valid
+        // at the epoch it was computed at; any mutation of a table or
+        // index version, commit, rollback or vacuum bumps the epoch.
+        //
+        // The row-by-row path is always safe: it uses the MVCC-aware rewind, so
+        // it never reads a synthetic MVCC root page with a negative page index
+        // (which the raw b-tree count would).
+        if self.count_state.is_none() {
+            let epoch = self.db.row_count_epoch();
+            self.count_epoch = Some(epoch);
+            let is_latest = self.db.is_latest_committed_snapshot(self.snapshot.begin_ts);
+            let has_own_writes = self.tx_shared.writes.load(AtomicOrdering::SeqCst) != 0;
+            if is_latest && !has_own_writes {
+                if let Some(&(count, cached_epoch)) =
+                    self.db.table_row_counts.read().get(&self.table_id)
+                {
+                    if cached_epoch == epoch {
+                        self.count_epoch = None;
+                        return Ok(IOResult::Done(count as usize));
+                    }
+                }
+                // No valid cache entry. When there are no MVCC rows and
+                // no un-checkpointed log, the raw b-tree count is exact
+                // and O(1). Otherwise the row-by-row path below counts
+                // the visible rows.
+                if !self.db.has_uncheckpointed_log()
+                    && self.db.rows.is_empty()
+                    && self.db.index_rows.is_empty()
+                    && self.btree_cursor.is_some()
+                {
+                    self.count_state = Some(CountState::SeedBtree);
+                }
+            }
+        }
         loop {
             let state = self.count_state;
             match state {
                 None => {
                     self.count_state.replace(CountState::Rewind);
                     inject_io_yield!(self, CursorYieldPoint::CountProgress);
+                }
+                Some(CountState::SeedBtree) => {
+                    if let Some(ref mut btree_cursor) = self.btree_cursor {
+                        let count = return_if_io!(btree_cursor.count());
+                        let epoch = self
+                            .count_epoch
+                            .unwrap_or_else(|| self.db.row_count_epoch());
+                        self.db
+                            .table_row_counts
+                            .write()
+                            .insert(self.table_id, (count as u64, epoch));
+                        self.count_state = None;
+                        self.count_epoch = None;
+                        return Ok(IOResult::Done(count));
+                    }
+                    self.count_state = Some(CountState::Rewind);
                 }
                 Some(CountState::Rewind) => {
                     return_if_io!(self.rewind());
@@ -2545,6 +2602,24 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         inject_io_yield!(self, CursorYieldPoint::CountProgress);
                     } else {
                         self.count_state = None;
+                        // Seed the per-table count cache when this cursor
+                        // is at the latest snapshot and this transaction
+                        // has no uncommitted writes: the row-by-row count
+                        // is then the latest committed count.
+                        let is_latest =
+                            self.db.is_latest_committed_snapshot(self.snapshot.begin_ts);
+                        let has_own_writes =
+                            self.tx_shared.writes.load(AtomicOrdering::SeqCst) != 0;
+                        if is_latest && !has_own_writes {
+                            let epoch = self
+                                .count_epoch
+                                .unwrap_or_else(|| self.db.row_count_epoch());
+                            self.db
+                                .table_row_counts
+                                .write()
+                                .insert(self.table_id, (count as u64, epoch));
+                        }
+                        self.count_epoch = None;
                         return Ok(IOResult::Done(count));
                     }
                 }
@@ -2590,6 +2665,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         // A seek and a rewind start from these values, as in a new cursor.
         self.state = None;
         self.count_state = None;
+        self.count_epoch = None;
         self.reset_dual_peek();
         self.current_pos = CursorPosition::BeforeFirst;
         self.set_null_flag(false);
