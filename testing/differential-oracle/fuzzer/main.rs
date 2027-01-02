@@ -116,6 +116,20 @@ struct Args {
     #[arg(long)]
     column_stats: bool,
 
+    /// Each hash search of a Turso statement builds its hash table after
+    /// this number of searches, and not when the searches have cost as much
+    /// as the build. With 0, the statement builds the hash table for the
+    /// first search. The optimizer gives a hash search only to a table with
+    /// statistics, so use this option with `--column-stats`.
+    #[arg(long)]
+    hash_search_build_after: Option<u64>,
+
+    /// The memory of the hash table of each hash search of a Turso
+    /// statement, in bytes. A hash table that gets larger stops its build,
+    /// and the statement continues without it.
+    #[arg(long)]
+    hash_search_mem_budget: Option<usize>,
+
     /// The frontend to test. `sqlite` compares Turso with SQLite.
     /// `postgres` compares Turso's PostgreSQL frontend with a PostgreSQL
     /// server (see --pg-dsn); it has no shrinker.
@@ -203,6 +217,8 @@ struct ConfigRecord {
     dialect: String,
     foreign_keys: bool,
     column_stats: bool,
+    hash_search_build_after: Option<u64>,
+    hash_search_mem_budget: Option<usize>,
     avoided_gaps: Vec<KnownGap>,
 }
 
@@ -228,6 +244,8 @@ impl ConfigRecord {
             dialect: format!("{:?}", args.dialect),
             foreign_keys: foreign_keys_enabled(args),
             column_stats: args.column_stats,
+            hash_search_build_after: args.hash_search_build_after,
+            hash_search_mem_budget: args.hash_search_mem_budget,
             avoided_gaps: avoided_gaps(args).iter().collect(),
         }
     }
@@ -423,6 +441,10 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         foreign_keys: foreign_keys_enabled(args),
         require_fk_shapes: args.require_fk_shapes,
         column_stats: args.column_stats,
+        hash_search: differential_fuzzer::HashSearchSettings {
+            build_after: args.hash_search_build_after,
+            mem_budget: args.hash_search_mem_budget,
+        },
         avoided_gaps: avoided_gaps(args),
     };
 
@@ -501,6 +523,14 @@ fn reject_flags_without_postgres_mode(args: &Args) -> Result<()> {
         (
             args.column_stats,
             "--column-stats (the PostgreSQL frontend has no column statistics)",
+        ),
+        (
+            args.hash_search_build_after.is_some(),
+            "--hash-search-build-after (the run of the PostgreSQL frontend does not set it)",
+        ),
+        (
+            args.hash_search_mem_budget.is_some(),
+            "--hash-search-mem-budget (the run of the PostgreSQL frontend does not set it)",
         ),
     ];
     for (set, flag) in flags {

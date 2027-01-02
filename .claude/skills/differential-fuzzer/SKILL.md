@@ -64,6 +64,24 @@ pragma and each `ANALYZE` are lines of `test.sql`, so a replay gives Turso the
 same statistics. The state dumps end with the two statements: their replay has
 the statistics of the state at the failure, not those of the run.
 
+## Hash Search Options
+
+```bash
+cargo run --bin differential_fuzzer -- --seed 12345 --profile joins --column-stats --hash-search-build-after 0
+cargo run --bin differential_fuzzer -- --seed 12345 --profile joins --column-stats --hash-search-build-after 1 --hash-search-mem-budget 100
+```
+
+A hash search reads a table of a join with a hash table after some searches
+with an index. The statement builds the hash table when these searches have
+cost as much as the build, and the small tables of a run rarely reach that
+moment. `--hash-search-build-after N` makes each hash search of a Turso
+statement build its hash table after N searches (0: for the first search).
+`--hash-search-mem-budget BYTES` sets the memory of each of these hash tables:
+a hash table that gets larger stops its build, and the statement continues
+without it. The optimizer gives a hash search only to a table with statistics,
+so use these options with `--column-stats`. A failure reproduces only with the
+same options.
+
 ## Output Files
 
 All output goes to `simulator-output/` directory:

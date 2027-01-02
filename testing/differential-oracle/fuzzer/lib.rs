@@ -15,6 +15,8 @@ pub mod shrink;
 
 pub use generate::{GeneratedStatement, GeneratorKind, SqlGenerator, WeightProfile};
 pub use memory::{MemorySimFile, MemorySimIO, SimIO};
-pub use oracle::{DifferentialOracle, Oracle, OracleResult, check_differential};
+pub use oracle::{
+    DifferentialOracle, HashSearchSettings, Oracle, OracleResult, check_differential,
+};
 pub use runner::{Fuzzer, SimConfig, SimStats, TreeMode};
 pub use schema::SchemaIntrospector;

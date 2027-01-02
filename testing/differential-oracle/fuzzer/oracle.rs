@@ -319,11 +319,54 @@ fn format_invalid_utf8_warning(
     )
 }
 
+/// How each Turso statement of a run builds the hash tables of its hash
+/// searches. A hash search reads a table of a join with a hash table after
+/// some searches with an index. The statement decides at run time when it
+/// builds the hash table. The small tables of a run rarely reach that
+/// moment, so a run can set it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HashSearchSettings {
+    /// The number of searches before the build of each hash table. `None`
+    /// lets each statement decide.
+    pub build_after: Option<u64>,
+    /// The memory of each hash table, in bytes. A hash table that gets
+    /// larger stops its build, and the statement continues without it.
+    /// `None` keeps the memory of Turso.
+    pub mem_budget: Option<usize>,
+}
+
+/// The settings of the run. The functions that execute a Turso statement
+/// are called from many places with no run configuration, and a process
+/// runs with one configuration, so the settings are a global value.
+static HASH_SEARCH_SETTINGS: std::sync::OnceLock<HashSearchSettings> = std::sync::OnceLock::new();
+
+impl HashSearchSettings {
+    /// Makes these settings the settings of each Turso statement that this
+    /// process prepares. The first call decides.
+    pub(crate) fn install(self) {
+        HASH_SEARCH_SETTINGS.get_or_init(|| self);
+    }
+
+    /// Applies the settings of the run to a statement that was prepared.
+    fn apply(statement: &mut turso_core::Statement) {
+        let Some(settings) = HASH_SEARCH_SETTINGS.get() else {
+            return;
+        };
+        if let Some(searches) = settings.build_after {
+            statement.set_hash_search_build_after(searches);
+        }
+        if let Some(bytes) = settings.mem_budget {
+            statement.set_hash_search_mem_budget(bytes);
+        }
+    }
+}
+
 impl DifferentialOracle {
     /// Execute a query on Turso and return the result.
     pub fn execute_turso(conn: &Arc<turso_core::Connection>, sql: &str) -> QueryResult {
         let execute = || {
             let mut stmt = conn.prepare(sql)?;
+            HashSearchSettings::apply(&mut stmt);
             let column_count = stmt.num_columns();
 
             let mut rows = Vec::new();
@@ -1623,6 +1666,7 @@ fn check_reexecution(
             ));
         }
     };
+    HashSearchSettings::apply(&mut prepared);
     let column_count = prepared.num_columns();
     for attempt in 0..2u64 {
         // The number of rows read before the reset is derived from the

@@ -210,6 +210,8 @@ pub struct SimConfig {
     /// then plans the statements with column statistics, which get old
     /// between two runs of `ANALYZE`.
     pub column_stats: bool,
+    /// How each Turso statement builds the hash tables of its hash searches.
+    pub hash_search: crate::oracle::HashSearchSettings,
     /// The known gaps that generation steers around.
     pub avoided_gaps: AvoidedGaps,
 }
@@ -236,6 +238,7 @@ impl Default for SimConfig {
             foreign_keys: false,
             require_fk_shapes: false,
             column_stats: false,
+            hash_search: crate::oracle::HashSearchSettings::default(),
             avoided_gaps: AvoidedGaps::all(),
         }
     }
@@ -396,6 +399,7 @@ impl Fuzzer {
     pub fn new(config: SimConfig) -> Result<Self> {
         let out_dir: PathBuf = "simulator-output".into();
         let rng = ChaCha8Rng::seed_from_u64(config.seed);
+        config.hash_search.install();
 
         if !out_dir.exists() {
             std::fs::create_dir_all(&out_dir)?;
@@ -1464,6 +1468,7 @@ mod tests {
             foreign_keys: false,
             require_fk_shapes: false,
             column_stats: false,
+            hash_search: crate::oracle::HashSearchSettings::default(),
             avoided_gaps: AvoidedGaps::all(),
         };
         let sim = Fuzzer::new(config);
