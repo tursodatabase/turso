@@ -205,7 +205,12 @@ pub(crate) fn check_create<'a>(
             },
         ));
     }
-    let definition = Definition::new(stmt.definition.clone(), argument_types, return_type)?;
+    let definition = Definition::new(
+        stmt.definition.clone(),
+        &stmt.name,
+        argument_types,
+        return_type,
+    )?;
     // PostgreSQL checks the types after the existing-function checks, then the body. The
     // parser compiled the body of a trigger function with the PL/pgSQL compiler of PostgreSQL.
     let has_polymorphic_argument = match definition.sql_body() {
@@ -794,11 +799,13 @@ impl Definition {
         Ok((argument_types, return_type))
     }
 
-    /// Checks the definition `parsed` of a CREATE FUNCTION statement, whose types are those of
-    /// [`Self::signature`], and numbers the parameters that the body of a function in SQL reads
-    /// by name. The body of a trigger function in PL/pgSQL is refused when tursopg cannot run it.
+    /// Checks the definition `parsed` of a CREATE FUNCTION statement of the function `name`,
+    /// whose types are those of [`Self::signature`], and numbers the parameters that the body of
+    /// a function in SQL reads by name. The body of a trigger function in PL/pgSQL is refused when
+    /// tursopg cannot run it.
     fn new(
         parsed: FunctionDefinition,
+        name: &str,
         argument_types: Vec<Oid>,
         return_type: Oid,
     ) -> turso_core::Result<Self> {
@@ -817,6 +824,7 @@ impl Definition {
             hints,
         } = parsed;
         Self::with_body(
+            name,
             parameters
                 .into_iter()
                 .map(|parameter| parameter.name)
@@ -870,6 +878,7 @@ impl Definition {
         // CREATE FUNCTION accepted the function, so only a damaged row has a definition that
         // fails.
         Self::with_body(
+            name,
             parameter_names,
             argument_types,
             return_type,
@@ -884,7 +893,11 @@ impl Definition {
         })
     }
 
+    /// The definition of the function `name` with the body `body`. PL/pgSQL gives the name as
+    /// the label of the outermost block of a trigger function.
+    #[expect(clippy::too_many_arguments)]
     fn with_body(
+        name: &str,
         parameter_names: Vec<Option<String>>,
         argument_types: Vec<Oid>,
         return_type: Oid,
@@ -905,7 +918,7 @@ impl Definition {
                     return_type == TRIGGEROID && parameter_names.is_empty(),
                     "only a trigger function is in PL/pgSQL"
                 );
-                Body::Trigger(crate::plpgsql::compile_trigger_function(&function)?)
+                Body::Trigger(crate::plpgsql::compile_trigger_function(&function, name)?)
             }
             FunctionBody::PlpgsqlDoesNotCompile { .. } => {
                 unreachable!("check_create refuses a body that does not compile")

@@ -652,6 +652,27 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.table
     }
 
+    /// The table `name`, which the body finds as PostgreSQL finds a relation:
+    /// on the search path, where the first relation of any kind with the name
+    /// hides the later ones, and with the USAGE checks of the role that fires
+    /// the trigger. The body reads no row of the table, so the role needs no
+    /// privilege on it, as for the type of a column in PL/pgSQL (`t.c%TYPE`).
+    /// None when that relation is not a table, such as an index, a view or a
+    /// sequence. Fails with [LimboError::UndefinedTable] when no relation has
+    /// the name.
+    pub fn find_table(&self, name: &ast::QualifiedName) -> Result<Option<Arc<BTreeTable>>> {
+        let catalog = &self.resolver.catalog;
+        let table_name = name.name.as_str();
+        let Some(namespace) = catalog.find_existing_relation(name)? else {
+            return Err(LimboError::UndefinedTable(format!(
+                "no such table: {table_name}"
+            )));
+        };
+        Ok(catalog.with_schema(namespace.database_id, |schema| {
+            schema.get_btree_table(namespace.id, table_name)
+        }))
+    }
+
     /// The conflict resolution that the statements of the body take in place
     /// of their own, if any. An UPSERT that updates a row sets it.
     pub fn conflict_override(&self) -> Option<ast::ResolveType> {

@@ -476,7 +476,10 @@ An expression can read the TG_ variables, which describe the trigger:
 `TG_RELNAME`, `TG_TABLE_SCHEMA`, `TG_NARGS` and `TG_ARGV`. They have the
 types and the values of PostgreSQL: `TG_ARGV` is the `text[]` of the
 arguments of the trigger, with the first index 0, and `NULL` without
-arguments. A table that `ALTER TABLE` renames gives its new name.
+arguments. A table that `ALTER TABLE` renames gives its new name. An
+assignment such as `TG_OP := 'X'` changes a TG_ variable, and the reads
+after it give the new value. The name of the function is the label of the
+TG_ variables, as in `my_function.TG_OP`.
 
 `CASE selector WHEN value, ... THEN ... ELSE ... END CASE` computes the
 selector one time, and runs the statements of the first `WHEN` part with a
@@ -503,6 +506,15 @@ when the statement that fires the trigger is prepared. PostgreSQL finds it
 one time in a session, when it first compiles the function, so after a
 change of `search_path` tursopg can give the variable another type than
 PostgreSQL. A key word, such as `int`, names a type of `pg_catalog`.
+`x t.c%TYPE` gives `x` the type of the column `c` of the table `t`, with
+its type modifier, and `y x%TYPE` the type of the variable `x`. As in
+PostgreSQL, `b.x%TYPE` names the variable `x` of the block with the label
+`b`, or the TG_ variable `x` when `b` is the name of the function, before
+the column `x` of the table `b`. `new.a%TYPE` names the table `new`, and
+`found%TYPE` is `boolean`. The table of `%TYPE` is found on the search
+path, and the role needs no privilege on it. tursopg finds the table and
+the column when it prepares the statement that fires the trigger, where
+PostgreSQL finds them when `CREATE FUNCTION` runs.
 
 A statement that fires the trigger fails with `0A000` when it is prepared
 for these assignments, for these conditions of `IF` and `CASE`, for these
@@ -539,9 +551,13 @@ These are errors with SQLSTATE `0A000`:
   and `RETURN NULL`.
 - A declaration that libpg_query does not keep whole: `ALIAS FOR`, a type
   with a modifier, such as `varchar(3)`, `numeric(5,2)` or `char`, which is
-  `char(1)`, and `COLLATE`. Also a variable of a type written with `%TYPE`,
-  of `record` or of a type that is not built in, such as a domain, a
-  cursor, and a variable named `new` or `old`.
+  `char(1)`, and `COLLATE`. Also a variable of `record`, of a row type,
+  such as `t%ROWTYPE`, or of a type that is not built in, such as a domain,
+  a cursor, and a variable named `new` or `old`.
+- A `%TYPE` of a name in quotes with a dot, such as `"a.b".c%TYPE`, of a
+  system column, such as `t.ctid%TYPE`, or of a column of a relation that
+  is not a table, such as an index, a sequence or `pg_class`, and an array
+  of a `%TYPE`, such as `t.a%TYPE[]`.
 - A `RAISE` of another level, such as `RAISE NOTICE`, because the server
   cannot send the notice. A `RAISE` of the name of a condition, such as
   `RAISE unique_violation`, because tursopg does not have the names of the
@@ -550,8 +566,7 @@ These are errors with SQLSTATE `0A000`:
   a format, which PostgreSQL refuses with `42601` when the `RAISE` runs. A
   bare `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
-  array, to a field of a field or to a TG_ variable, such as `TG_OP`.
-  PostgreSQL accepts an assignment to a TG_ variable.
+  array, such as `TG_ARGV[0]`, or to a field of a field.
 - A variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
   TG_OP)`, where a column of a table of the query can have the same name.
 - A value of an assignment, a condition of an `IF` or a `CASE`, a selector

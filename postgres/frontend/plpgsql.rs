@@ -19,9 +19,10 @@ use turso_core::schema::{BTreeTable, Column, Trigger};
 use turso_core::trigger_body::{is_row_qualifier, BodyVariable, TriggerBodyBuilder};
 use turso_core::{DialectError, DialectErrorTemplate, LimboError, Register, Result};
 use turso_pg_parser::errcodes::{
-    ERRCODE_CASE_NOT_FOUND, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_NULL_VALUE_NOT_ALLOWED,
-    ERRCODE_RAISE_EXCEPTION, ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
-    ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_CASE_NOT_FOUND, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_SCHEMA_NAME,
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_RAISE_EXCEPTION,
+    ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE,
 };
 use turso_pg_parser::pg_query::protobuf::node::Node;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
@@ -29,7 +30,7 @@ use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as StatementNode;
 use turso_pg_parser::pg_query::protobuf::{
     Node as Tree, PLpgSqlCaseWhen, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
     PLpgSqlRaiseOptionType, PLpgSqlStmt, PLpgSqlStmtAssign, PLpgSqlStmtBlock, PLpgSqlStmtCase,
-    PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
+    PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn, PLpgSqlVar,
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
 use turso_pg_parser::SqlState;
@@ -129,13 +130,24 @@ struct Variable {
     /// compiler. An expression or an assignment names the variable with it.
     dno: i32,
     name: String,
-    /// A NULL of the type of the variable, as a cast writes it, such as
-    /// `NULL::date` or `NULL::pg_catalog.int4[]`. The typer finds a type name
-    /// without a schema on the search path, as PostgreSQL does.
-    null: ast::Expr,
+    ty: VariableType,
     /// Whether the variable is declared NOT NULL. PL/pgSQL accepts such a
     /// variable only with a default.
     not_null: bool,
+}
+
+/// The type of a variable that a block declares.
+#[derive(Debug, Clone)]
+enum VariableType {
+    /// A NULL of the type, as a cast writes it, such as `NULL::date` or
+    /// `NULL::pg_catalog.int4[]`. The typer finds a type name without a
+    /// schema on the search path, as PostgreSQL does.
+    Named(ast::Expr),
+    /// `x%TYPE`: the type of the variable with this datum.
+    OfVariable(i32),
+    /// `t.c%TYPE`: the type of the column `column` of the table `table`,
+    /// whose name can have a schema.
+    OfColumn { table: Vec<String>, column: String },
 }
 
 /// An IF statement, with its ELSIF and ELSE parts.
@@ -402,14 +414,97 @@ fn write_block(
 ) -> Result<()> {
     let mut scope = scope.clone();
     for variable in &block.variables {
-        let ty = builder
-            .value_type(variable.null.clone())?
-            .expect("the PostgreSQL frontend types each value");
+        let ty = match &variable.ty {
+            VariableType::Named(null) => builder.value_type(null.clone())?,
+            VariableType::OfVariable(dno) => builder.value_type(scope.variable(*dno).1.clone())?,
+            VariableType::OfColumn { table, column } => Some(column_type(table, column, builder)?),
+        }
+        .expect("the PostgreSQL frontend types each value");
         let body_variable = builder.declare_variable(&variable.name, ty);
         let read = builder.variable(body_variable);
         scope.variables.push((variable.dno, body_variable, read));
     }
     write_statements(&block.body, &scope, builder)
+}
+
+/// The type of the column `column` of the table `table`, whose name can have
+/// a schema. As in PostgreSQL, the body finds the table as a statement does,
+/// on the search path, and needs no privilege on it.
+fn column_type(
+    table: &[String],
+    column: &str,
+    builder: &TriggerBodyBuilder<'_>,
+) -> Result<ast::ValueType> {
+    // FIXME(pg-catalog): PostgreSQL finds the column in pg_attribute, which
+    // also has the system columns, such as ctid, and the columns of the
+    // catalog relations, such as pg_class. tursopg finds the column in a
+    // table of the schema whose columns have types of the frontend, and
+    // refuses the other columns. A lookup in pg_attribute replaces these
+    // refusals.
+    if is_system_column(column) {
+        return Err(not_supported(format!(
+            "the type of the system column {column} with %TYPE in a PL/pgSQL function"
+        )));
+    }
+    let Some(relation) = table.last() else {
+        unreachable!("type_of gives a table for a column")
+    };
+    let refused = || {
+        not_supported(format!(
+            "the type of a column of {relation} with %TYPE in a PL/pgSQL function"
+        ))
+    };
+    if let [schema, _] = table {
+        if schema == "pg_catalog" || schema == "information_schema" {
+            return Err(refused());
+        }
+    }
+    let written = table.join(".");
+    let name = match table {
+        [name] => ast::QualifiedName::single(ast::Name::exact(name.clone())),
+        [schema, name] => ast::QualifiedName::fullname(
+            ast::Name::exact(schema.clone()),
+            ast::Name::exact(name.clone()),
+        ),
+        _ => unreachable!("type_of gives a table of one or two names"),
+    };
+    let found = builder.find_table(&name).map_err(|error| match error {
+        LimboError::UndefinedTable(_) => sqlstate_error(
+            ERRCODE_UNDEFINED_TABLE,
+            format!("relation \"{written}\" does not exist"),
+            None,
+        ),
+        LimboError::UndefinedDatabase { name } => sqlstate_error(
+            ERRCODE_INVALID_SCHEMA_NAME,
+            format!("schema \"{name}\" does not exist"),
+            None,
+        ),
+        error => error,
+    })?;
+    // A catalog relation, such as pg_class, is a virtual table, or a table
+    // whose columns have no type of the frontend. A relation that is not a
+    // table, such as an index or a sequence, has no table.
+    let typed = found.filter(|found| {
+        found
+            .columns()
+            .iter()
+            .all(|column| column.value_type().is_some())
+    });
+    let Some(found) = typed else {
+        return Err(refused());
+    };
+    found
+        .columns()
+        .iter()
+        .find(|found| found.name == column)
+        .and_then(|found| found.value_type())
+        .ok_or_else(|| {
+            sqlstate_error(
+                ERRCODE_UNDEFINED_COLUMN,
+                format!("column \"{column}\" of relation \"{relation}\" does not exist"),
+                None,
+            )
+        })
 }
 
 /// Writes `case`, a CASE statement of a trigger body in `scope`, into
@@ -660,22 +755,90 @@ fn keep_old_row(builder: &mut TriggerBodyBuilder<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Compiles the trigger function whose tree of the PL/pgSQL compiler is
-/// `function`. Refuses a function whose body tursopg cannot run. The parser
-/// checks the parts of the CREATE FUNCTION statement around the body.
-pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<TriggerFunction> {
+/// Compiles the trigger function `name` whose tree of the PL/pgSQL compiler
+/// is `function`. Refuses a function whose body tursopg cannot run. The
+/// parser checks the parts of the CREATE FUNCTION statement around the body.
+pub(crate) fn compile_trigger_function(
+    function: &PLpgSqlFunction,
+    name: &str,
+) -> Result<TriggerFunction> {
     let block = function
         .action
         .as_ref()
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL function without a body".into()))?;
-    let scope = Scope {
+    let mut scope = Scope {
         function,
+        name,
         variables: Vec::new(),
     };
-    let block = compile_block(&scope, block)?;
+    // PL/pgSQL keeps each TG_ variable in a variable of the outermost block,
+    // which an assignment can change. A block around the body declares each
+    // TG_ variable that the body assigns, with the value of the TG_ variable
+    // as its default. The other TG_ variables stay constants.
+    let mut variables = Vec::new();
+    let mut body = Vec::new();
+    for variable in assigned_trigger_variables(function, block)? {
+        // PL/pgSQL gives a TG_ variable a built-in type, by its oid.
+        let null = variable
+            .datatype
+            .as_ref()
+            .map(|datatype| null_of_builtin_type(&datatype.typname))
+            .ok_or_else(|| LimboError::InternalError("a TG_ variable without a type".into()))?;
+        let declared = Variable {
+            dno: variable.dno,
+            name: variable.refname.clone(),
+            ty: VariableType::Named(null),
+            not_null: false,
+        };
+        // The default reads the constant value of the TG_ variable.
+        let id = ast::Expr::Id(ast::Name::exact(variable.refname.clone()));
+        let read = (
+            vec![variable.refname.clone()],
+            VariableRead::Trigger(variable.promise()),
+        );
+        body.push(Statement::AssignVariable {
+            variable: declared.clone(),
+            value: Expression::new(id, Vec::new(), false, vec![read]),
+        });
+        variables.push(declared.clone());
+        scope.variables.push((name, declared));
+    }
+    body.push(Statement::Block(compile_block(&scope, block)?));
     Ok(TriggerFunction {
-        body: vec![Statement::Block(block)],
+        body: vec![Statement::Block(Block { variables, body })],
     })
+}
+
+/// The TG_ variables that the statements of `block`, the body of `function`,
+/// assign, in the order of their datums.
+fn assigned_trigger_variables<'a>(
+    function: &'a PLpgSqlFunction,
+    block: &PLpgSqlStmtBlock,
+) -> Result<Vec<&'a PLpgSqlVar>> {
+    // An assignment can be in a statement of any kind, so the walk reads the
+    // tree as JSON.
+    let tree = serde_json::to_value(block).map_err(|error| {
+        LimboError::InternalError(format!("a PL/pgSQL block does not serialize: {error}"))
+    })?;
+    let mut targets = Vec::new();
+    for_each_field(&tree, &mut |name, field| {
+        if name == "StmtAssign" {
+            targets.extend(field["varno"].as_i64());
+        }
+    });
+    Ok(function
+        .datums
+        .iter()
+        .filter_map(|datum| match datum.node.as_ref()? {
+            Datum::Var(variable)
+                if variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone
+                    && targets.contains(&i64::from(variable.dno)) =>
+            {
+                Some(variable)
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// The variables that an expression of a trigger function can read at a
@@ -685,6 +848,9 @@ pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<Tri
 #[derive(Clone)]
 struct Scope<'a> {
     function: &'a PLpgSqlFunction,
+    /// The name of the function. PL/pgSQL gives it as the label of the
+    /// outermost block, which has the TG_ variables.
+    name: &'a str,
     /// The variables that the blocks around the place declare before it, from
     /// the outermost block, each with the label of its block.
     variables: Vec<(&'a str, Variable)>,
@@ -694,7 +860,8 @@ impl Scope<'_> {
     /// What the name `names` of an expression reads, when it reads a
     /// variable: `x` reads the variable x of the innermost block that
     /// declares one, else the TG_ variable x, and `b.x` reads the variable x
-    /// of the innermost block with the label b that declares one.
+    /// of the innermost block with the label b that declares one. The label
+    /// of the TG_ variables is the name of the function.
     fn read(&self, names: &[String]) -> Option<VariableRead> {
         let (label, name) = match names {
             [name] => (None, name),
@@ -707,7 +874,7 @@ impl Scope<'_> {
         if let Some((_, variable)) = declared {
             return Some(VariableRead::Declared(variable.dno));
         }
-        if label.is_some() {
+        if label.is_some_and(|label| label != self.name) {
             return None;
         }
         self.function
@@ -752,8 +919,8 @@ fn compile_block(scope: &Scope<'_>, block: &PLpgSqlStmtBlock) -> Result<Block> {
 /// `scope`: the variable, and its default, which is NULL when the
 /// declaration has none. Refuses a variable of a type that the PL/pgSQL
 /// compiler of libpg_query does not know, such as a type of a table or a
-/// domain, which it gives as a record, a variable of a %TYPE type, a cursor,
-/// and a variable named new or old.
+/// domain, which it gives as a record, a cursor, and a variable named new or
+/// old.
 fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<(Variable, Expression)> {
     let not_supported = |what: &str| not_supported(format!("{what} in a PL/pgSQL function"));
     let datum = usize::try_from(dno)
@@ -777,13 +944,25 @@ fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<(Variable, Expression
         .datatype
         .as_ref()
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL variable without a type".into()))?;
-    // The compiler gives a %TYPE type, such as `t.a%TYPE`, only as text.
-    if datatype.typoid == 0 {
-        return Err(not_supported("a variable whose type is written with %TYPE"));
-    }
     if variable.cursor_explicit_expr.is_some() || datatype.typname == "refcursor" {
         return Err(not_supported("a cursor"));
     }
+    let ty = if datatype.typoid == 0 {
+        // The compiler gives a %TYPE type, such as `t.a%TYPE`, only as the
+        // text of its names.
+        type_of(scope, &datatype.typname)?
+    } else {
+        // The compiler of libpg_query gives the built-in type of the name of
+        // the type, so the frontend reads the name, which the typer finds on
+        // the search path.
+        let type_name = datatype
+            .origtypname
+            .as_ref()
+            .ok_or_else(|| not_supported("a variable whose type tursopg cannot read"))?;
+        let null =
+            turso_pg_parser::plpgsql::null_of_declared_type(type_name).map_err(sql_parse_error)?;
+        VariableType::Named(null)
+    };
     let default = match &variable.default_val {
         // PL/pgSQL computes a default as `SELECT default`, which gives an
         // untyped literal as text, and then converts the text to the type of
@@ -798,22 +977,88 @@ fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<(Variable, Expression
             Vec::new(),
         ),
     };
-    // The compiler of libpg_query gives the built-in type of the name of the
-    // type, so the frontend reads the name, which the typer finds on the
-    // search path.
-    let type_name = datatype
-        .origtypname
-        .as_ref()
-        .ok_or_else(|| not_supported("a variable whose type tursopg cannot read"))?;
-    let null =
-        turso_pg_parser::plpgsql::null_of_declared_type(type_name).map_err(sql_parse_error)?;
     let variable = Variable {
         dno,
         name: variable.refname.clone(),
-        null,
+        ty,
         not_null: variable.notnull,
     };
     Ok((variable, default))
+}
+
+/// The type that `text`, a type written with %TYPE such as `x%TYPE` or
+/// `t.c%TYPE`, names in `scope`. As in PL/pgSQL, one name, or two names
+/// that start with the label of a block or the name of the function, name a
+/// variable. Else two or three names name a column of a table, whose name
+/// can have a schema.
+fn type_of(scope: &Scope<'_>, text: &str) -> Result<VariableType> {
+    let refused = || not_supported(format!("the type {text} in a PL/pgSQL function"));
+    // The compiler joins the names with dots. CREATE FUNCTION refuses a name
+    // in quotes with a dot, so each dot here is between two names.
+    let names: Vec<String> = text
+        .strip_suffix("%TYPE")
+        .ok_or_else(refused)?
+        .split('.')
+        .map(str::to_string)
+        .collect();
+    match scope.read(&names) {
+        Some(VariableRead::Declared(dno)) => return Ok(VariableType::OfVariable(dno)),
+        Some(VariableRead::Trigger(promise)) => {
+            let null =
+                scope
+                    .function
+                    .datums
+                    .iter()
+                    .find_map(|datum| match datum.node.as_ref()? {
+                        Datum::Var(variable) if variable.promise() == promise => {
+                            Some(null_of_builtin_type(&variable.datatype.as_ref()?.typname))
+                        }
+                        _ => None,
+                    });
+            return null
+                .map(VariableType::Named)
+                .ok_or_else(|| LimboError::InternalError("a TG_ variable without a type".into()));
+        }
+        None => {}
+    }
+    // FOUND is a variable of the outermost block, as the TG_ variables are,
+    // after the variables of the blocks.
+    let is_found = match names.as_slice() {
+        [name] => name == "found",
+        [label, name] => label == scope.name && name == "found",
+        _ => false,
+    };
+    if is_found {
+        return Ok(VariableType::Named(null_of_builtin_type("bool")));
+    }
+    match names.as_slice() {
+        [name] => Err(sqlstate_error(
+            ERRCODE_UNDEFINED_OBJECT,
+            format!("variable \"{name}\" does not exist"),
+            None,
+        )),
+        [table @ .., column] if table.len() <= 2 => Ok(VariableType::OfColumn {
+            table: table.to_vec(),
+            column: column.clone(),
+        }),
+        _ => Err(refused()),
+    }
+}
+
+/// A NULL of the type `name` of pg_catalog, as a cast writes it, such as
+/// `NULL::pg_catalog.text`. PL/pgSQL gives a TG_ variable its built-in type by
+/// its oid, whatever the search path.
+fn null_of_builtin_type(name: &str) -> ast::Expr {
+    let ty = ast::Type {
+        namespace: Some("pg_catalog".to_string()),
+        name: name.to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    ast::Expr::Cast {
+        expr: Box::new(ast::Expr::Literal(ast::Literal::Null)),
+        type_name: Some(ty),
+    }
 }
 
 /// Compiles `statements`, a list of statements in `scope`. Leaves out the
@@ -1531,11 +1776,9 @@ mod expression {
     pub(super) enum VariableRead {
         /// A variable that a block declares, with the number of its datum.
         Declared(i32),
-        /// The TG_ variable with this promise, whose value is a constant.
-        // FIXME(pg-plpgsql-variables): PostgreSQL keeps each TG_ variable in
-        // a variable of the function, which an assignment can change, and
-        // tursopg refuses such an assignment. Variables of the body of a
-        // trigger replace these constants.
+        /// The TG_ variable with this promise, whose value is a constant. A
+        /// TG_ variable that the body assigns is a variable that a block
+        /// around the body declares.
         Trigger(PLpgSqlPromiseType),
     }
 

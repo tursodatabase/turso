@@ -15,9 +15,10 @@ use crate::ParseError;
 /// The parse tree that the PL/pgSQL compiler of PostgreSQL gives for the
 /// function of the CREATE FUNCTION statement `sql`.
 // FIXME(pg-plpgsql-tree): the tree of the PL/pgSQL compiler in libpg_query
-// keeps no type modifier, no alias and no collation of a declaration. So the
-// copy of libpg_query refuses them with 0A000 (see pg_query/VENDORED.md). A
-// tree that keeps them replaces these errors.
+// keeps no type modifier, no alias and no collation of a declaration, and
+// gives the names of %TYPE joined with dots. So the copy of libpg_query
+// refuses them with 0A000 (see pg_query/VENDORED.md). A tree that keeps them
+// replaces these errors.
 pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
     let result = pg_query::parse_plpgsql_protobuf(sql).map_err(crate::parse_error)?;
     let mut functions = result.functions.into_iter();
@@ -215,11 +216,13 @@ mod tests {
     /// The texts of the errors with which the copy of libpg_query refuses a
     /// declaration that its tree does not keep whole (see
     /// `pg_query/VENDORED.md`): a type with a modifier, such as varchar(3),
-    /// ALIAS FOR and COLLATE.
-    const REFUSED_DECLARATIONS: [&str; 3] = [
+    /// ALIAS FOR, COLLATE, and a %TYPE of a name with a dot, which the tree
+    /// joins with the other names.
+    const REFUSED_DECLARATIONS: [&str; 4] = [
         "a type modifier in a PL/pgSQL declaration is not supported",
         "ALIAS FOR in a PL/pgSQL function is not supported",
         "COLLATE in a PL/pgSQL declaration is not supported",
+        "a name in quotes with a dot before %TYPE in a PL/pgSQL function is not supported",
     ];
 
     #[test]
@@ -241,6 +244,8 @@ mod tests {
             "DECLARE cursor varchar(3) := NEW.cursor; BEGIN END",
             "BEGIN NEW.s := NEW.declare collate \"C\"; BEGIN DECLARE collate varchar(3) := 'abcd'; BEGIN NULL; END; END; END",
             "DECLARE x numeric(7 % 4); BEGIN END",
+            "DECLARE x \"a.b\".c%TYPE; BEGIN END",
+            "DECLARE x \"a.b\"%TYPE; BEGIN END",
         ] {
             let Err(ParseError::Sqlstate {
                 sqlstate, message, ..
@@ -257,6 +262,7 @@ mod tests {
             "DECLARE x timestamp with time zone; y bpchar; z varchar = 'b'; BEGIN END",
             "BEGIN NEW.s := (SELECT a FROM q ORDER BY declare, a COLLATE \"C\"); END",
             "BEGIN NEW.s := substring(NEW.alias FOR 2); END",
+            "DECLARE x \"T\".\"A\"%TYPE; y \"x\"%TYPE; BEGIN END",
         ] {
             assert!(compile_body(body).is_ok(), "{body}");
         }

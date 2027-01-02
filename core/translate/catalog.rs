@@ -697,6 +697,41 @@ impl<'a> CatalogContext<'a> {
         ))
     }
 
+    /// The namespace of the relation named `qualified_name`, of any kind: a
+    /// table, a view, a materialized view, a sequence or an index. These kinds
+    /// share the names of a namespace in PostgreSQL, so a name without a
+    /// qualifier finds the first namespace of the search path that has a
+    /// relation of any of these kinds with the name. None when no namespace
+    /// has one.
+    pub(super) fn find_existing_relation(
+        &self,
+        qualified_name: &ast::QualifiedName,
+    ) -> Result<Option<NamespaceRef>> {
+        let name = qualified_name.name.as_str();
+        let has_relation = |schema: &Schema, namespace: NamespaceId, name: &str| {
+            Self::namespace_has_table_like_object(schema, namespace, name)
+                || Self::namespace_has_index(schema, namespace, name)
+        };
+        let namespace = match &qualified_name.namespace {
+            Some(_) => Some(self.resolve_namespace(qualified_name)?),
+            None => {
+                let search_order = if self.dialect.is_catalog_relation(name) {
+                    &self.search_order
+                } else {
+                    &self.search_order_without_catalog
+                };
+                self.find_unqualified_existing(name, search_order, has_relation)
+            }
+        };
+        // The search gives the first namespace of the search path when none
+        // has the name.
+        Ok(namespace.filter(|namespace| {
+            self.with_schema(namespace.database_id, |schema| {
+                has_relation(schema, namespace.id, name)
+            })
+        }))
+    }
+
     fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
         schema.get_index_by_name(namespace, index_name).is_some()
     }
