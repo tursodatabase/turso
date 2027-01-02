@@ -216,13 +216,13 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "number of columns does not match number of values",
             None,
         ),
-        // FIXME(pg-storage-names): core reserves the prefixes sqlite_ and __turso_.
-        // PostgreSQL accepts `CREATE TABLE sqlite_x (a int)`.
         Refusal::RepeatedTableColumn { column } => sqlstate_error(
             ERRCODE_DUPLICATE_COLUMN,
             format!("column \"{column}\" specified more than once"),
             None,
         ),
+        // FIXME(pg-storage-names): core reserves the prefixes sqlite_ and __turso_.
+        // PostgreSQL accepts `CREATE TABLE sqlite_x (a int)`.
         Refusal::ReservedObjectName { name } => sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(

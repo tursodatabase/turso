@@ -968,6 +968,11 @@ fn derive_ctas_schema(
             resolver.schema().ident_rules(),
             &mut names,
         );
+    } else {
+        // A subquery in FROM has renamed its repeated columns already.
+        for (name, column) in names.iter_mut().zip(result_columns) {
+            *name = crate::translate::plan::output_column_name_in_query(name, column, table_refs);
+        }
     }
 
     // Typed result columns come from the typer. Without a typer they are None.

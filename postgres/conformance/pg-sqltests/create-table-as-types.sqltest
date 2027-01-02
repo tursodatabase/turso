@@ -148,3 +148,19 @@ expect {
     1|x
     2|y
 }
+
+test create-table-as-of-a-subquery-over-unnest-of-several-arrays {
+    CREATE TABLE c AS SELECT * FROM (SELECT * FROM unnest(ARRAY[1], ARRAY[2])) s;
+}
+@sqlstate 42701
+expect error {
+    column "unnest" specified more than once
+}
+
+test create-table-as-of-a-cte-with-a-repeated-column-name {
+    CREATE TABLE c AS WITH w AS (SELECT 1 AS a, 2 AS a) SELECT * FROM (SELECT * FROM w) s;
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
+}

@@ -3757,10 +3757,7 @@ fn subquery_output_columns(
 }
 
 /// The name that the query `plan` gave each of its output columns, which
-/// `columns` are before their names are made unique. A column that reads a
-/// renamed column of a subquery under its new name, as `SELECT *` does, has
-/// the name that the subquery gave it: the new name is not a name of the
-/// query.
+/// `columns` are before their names are made unique.
 fn output_column_names_in_query(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
@@ -3775,24 +3772,28 @@ fn output_column_names_in_query(
             if explicit_columns.is_some_and(|names| index < names.len()) {
                 return column.name.clone();
             }
-            let Expr::Column {
-                table,
-                column: source_index,
-                ..
-            } = &result_column.expr
-            else {
-                return column.name.clone();
-            };
-            let Some((_, source)) = table_references.find_table_by_internal_id(*table) else {
-                return column.name.clone();
-            };
-            if source.columns()[*source_index].name == column.name {
-                source.column_name_in_query(*source_index).to_string()
-            } else {
-                column.name.clone()
-            }
+            output_column_name_in_query(&column.name, result_column, table_references)
         })
         .collect()
+}
+
+/// The name that the query gave `result_column`, whose output name is `name`. A
+/// column that reads a renamed column of a subquery under its new name, as
+/// `SELECT *` does, has the name that the subquery gave it: the new name is not
+/// a name of the query.
+pub(super) fn output_column_name_in_query(
+    name: &str,
+    result_column: &ResultSetColumn,
+    table_references: &TableReferences,
+) -> String {
+    if let Expr::Column { table, column, .. } = &result_column.expr {
+        if let Some((_, source)) = table_references.find_table_by_internal_id(*table) {
+            if source.columns()[*column].name == name {
+                return source.column_name_in_query(*column).to_string();
+            }
+        }
+    }
+    name.to_string()
 }
 
 /// The name of a result column without a name whose bound expression `expr` is the row of a
