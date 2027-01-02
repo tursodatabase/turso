@@ -334,6 +334,51 @@ fn dot_open_handles_quoted_path_with_spaces() {
     assert!(stdout.contains("open succeeded"), "stdout: {stdout}");
 }
 
+/// `.open` releases the current database before it opens the new one. A
+/// read-only shell can then open the same file read-write and write to it,
+/// as in sqlite3.
+#[test]
+fn dot_open_reopens_a_read_only_database_read_write() {
+    let temp_dir = tempfile::Builder::new()
+        .prefix("turso-dot-open-")
+        .tempdir()
+        .expect("failed to create temp dir");
+    let db_path = temp_dir.path().join("reopen.db");
+    let setup = Command::new(env!("CARGO_BIN_EXE_tursodb"))
+        .arg(&db_path)
+        .arg("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+        .output()
+        .expect("failed to run tursodb");
+    assert_eq!(setup.status.code(), Some(0), "{setup:?}");
+
+    let script = format!(
+        ".open \"{}\"\nINSERT INTO t VALUES (2);\nSELECT 'rows=' || count(*) FROM t;\n",
+        db_path.display()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tursodb"))
+        .arg("--readonly")
+        .arg(&db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run tursodb");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin must be available")
+        .write_all(script.as_bytes())
+        .expect("failed to write CLI input");
+    let output = child.wait_with_output().expect("failed to wait");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        stdout.contains("rows=2"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
 /// `.open` reads a database URI the same way as the database argument of
 /// tursodb: the query selects the cipher and the key, and it is not a part
 /// of the file name. In the `path?key=value` form, a `#` or `%` before the
