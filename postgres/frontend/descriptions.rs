@@ -351,10 +351,8 @@ fn lookup_relation<'a>(
             let class = classes?
                 .get_by_relname(namespace.id, name)
                 .map(NamedRelation::Class);
-            // A view of information_schema has no class row.
             class.or_else(|| {
-                schema
-                    .has_table(namespace.id, name)
+                crate::catalog::is_information_schema_view(schema, namespace.id, name)
                     .then_some(NamedRelation::Catalog)
             })
         }))

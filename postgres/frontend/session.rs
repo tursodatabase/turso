@@ -2737,12 +2737,13 @@ fn reject_drop_of_other_relation_kind(
     let Some(namespace) = namespace_with_relation(conn, schema, name) else {
         return Ok(());
     };
-    let is_information_schema_view = is_information_schema_view(conn, &namespace, name);
     let kind = conn.with_schema(namespace.database_id(), |schema| {
         let ns = namespace.target.id;
         if schema.is_materialized_view(ns, name) {
             "materialized view"
-        } else if schema.get_view(ns, name).is_some() || is_information_schema_view {
+        } else if schema.get_view(ns, name).is_some()
+            || catalog::is_information_schema_view(schema, ns, name)
+        {
             "view"
         } else {
             "table"
@@ -2752,17 +2753,6 @@ fn reject_drop_of_other_relation_kind(
         return Err(crate::error::wrong_relation_kind(name, expected_kind, kind));
     }
     Ok(())
-}
-
-/// Whether the relation `name` of `namespace` is a view of information_schema.
-/// They are the only virtual tables outside the root namespace.
-fn is_information_schema_view(conn: &Connection, namespace: &Qualifier, name: &str) -> bool {
-    !namespace.target.id.is_root()
-        && conn.with_schema(namespace.database_id(), |schema| {
-            schema
-                .get_table(namespace.target.id, name)
-                .is_some_and(|table| matches!(table.as_ref(), Table::Virtual(_)))
-        })
 }
 
 /// The namespaces that a relation is looked up in, in order. A relation
@@ -2856,7 +2846,11 @@ fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
         table.namespace.as_ref().map(|name| name.as_str()),
         table_name,
     )
-    .is_some_and(|namespace| is_information_schema_view(conn, &namespace, table_name));
+    .is_some_and(|namespace| {
+        conn.with_schema(namespace.database_id(), |schema| {
+            catalog::is_information_schema_view(schema, namespace.target.id, table_name)
+        })
+    });
     let names_catalog = match &table.namespace {
         // The parser writes pg_catalog as `main`.
         Some(namespace) => {

@@ -2867,6 +2867,19 @@ const SEQUENCES_CYCLE: usize = 8;
 const SEQUENCES_CACHE_SIZE: usize = 9;
 const SEQUENCES_LAST_VALUE: usize = 10;
 
+/// Whether the relation `name` of `namespace` is a view of information_schema. The views are
+/// the only virtual tables outside the root namespace. They have no class row.
+pub(crate) fn is_information_schema_view(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> bool {
+    !namespace.is_root()
+        && schema
+            .get_table(namespace, name)
+            .is_some_and(|table| matches!(table.as_ref(), Table::Virtual(_)))
+}
+
 fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_snapshot_catalogs(options);
     let information_schema = builtin_schemas()
