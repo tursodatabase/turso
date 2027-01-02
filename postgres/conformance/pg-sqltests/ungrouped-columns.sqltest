@@ -513,6 +513,35 @@ expect error {
     column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
 }
 
+# Binding drops the operand that does not run before the check sees it.
+@compat-gap "syntax:constant-folding"
+@setup t_and_u
+test error-ungrouped-column-in-an-operand-that-does-not-run {
+    SELECT false AND v.a = 1, count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+expect @tursopg {
+    f|3
+}
+
+# Binding replaces the call with the body of the function before the check sees its argument.
+@compat-gap "syntax:create-function"
+@setup t_and_u
+test error-ungrouped-column-in-an-argument-that-the-function-does-not-read {
+    CREATE FUNCTION ungrouped_seven(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 7';
+    SELECT ungrouped_seven(v.a), count(*) FROM u v;
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+expect @tursopg {
+    7|3
+}
+
 # PostgreSQL compares DISTINCT with ORDER BY before it looks for ungrouped columns.
 @setup t_and_u
 test error-order-by-of-distinct-comes-before-the-ungrouped-column {
