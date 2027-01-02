@@ -7,7 +7,8 @@ scripts/lint/rules/ must match nothing. A rule here can match the code that
 exists, but a branch must not add matches. When a branch removes matches, the
 lower number is the limit for the next branch. No file holds the number.
 
-To freeze a workaround, add a rule file. Its `message` says what to do instead.
+To freeze a workaround, add a rule file with the name of the rule. Its
+`message` says what to do instead.
 Delete the file when nothing matches it.
 
 The rules come from the base, so a branch cannot weaken a rule and use the
@@ -16,7 +17,7 @@ workaround too. `ast-grep-ignore` comments have no effect here.
 Usage: scripts/lint/frozen.py --base <commit>
 Compares the files of the working tree with the commit where the branch left
 the base. To try a new rule, run `ast-grep scan --rule <file>`. Exits with 1 if
-the branch adds matches, and with 2 if ast-grep cannot read the rules.
+the branch adds matches, and with 2 if a rule does not work.
 """
 
 import argparse
@@ -46,13 +47,16 @@ def main():
         archive = git("archive", "--format=tar", commit, "--", "*.rs", LINT, cwd=root)
         subprocess.run(["tar", "-x", "-C", base], input=archive, check=True)
         copy_working_tree(root, head)
-        # The rules of the branch apply only after the merge, but a rule that
-        # ast-grep cannot read must fail here.
-        empty = pathlib.Path(work, "empty")
-        empty.mkdir()
-        matches(root, empty)
         before = matches(base, base)
         after = matches(base, head)
+        # The rules of the branch apply only after the merge, but a rule that
+        # does not work must fail here. A rule without matches does not work:
+        # for example, the code that it freezes has a new name.
+        used = matches(root, head)
+        for rule in (root / RULES).glob("*.yml"):
+            if rule.stem not in used:
+                print(f"frozen: no code matches the rule {rule.stem}. Correct or delete {rule.name}.")
+                return 2
     failed = False
     for rule in sorted(after):
         added = len(after[rule]) - len(before[rule])
@@ -72,7 +76,7 @@ def copy_working_tree(root, to):
 
 
 def matches(rules_root, tree):
-    """The matches in `tree` of each rule of `rules_root`, as (file, line, text of the line)."""
+    """The matches in `tree` of each rule of `rules_root`, as (file, line, text of the line, message)."""
     found = collections.defaultdict(list)
     if not any((rules_root / RULES).glob("*.yml")):
         return found
@@ -94,18 +98,17 @@ def matches(rules_root, tree):
     # Not splitlines, which also splits at U+2028 in a matched line.
     for line in filter(None, scan.stdout.split("\n")):
         hit = json.loads(line)
-        found[hit["ruleId"], hit["message"]].append(
-            (hit["file"], hit["range"]["start"]["line"] + 1, hit["lines"].strip())
+        found[hit["ruleId"]].append(
+            (hit["file"], hit["range"]["start"]["line"] + 1, hit["lines"].strip(), hit["message"])
         )
     return found
 
 
-def report(rule, added, before, after):
-    (rule_id, message) = rule
+def report(rule_id, added, before, after):
     print(f"error[{rule_id}]: this branch adds {added} use(s) of a frozen workaround.")
-    print(f"  {message}")
-    old = collections.Counter((file, text) for file, _, text in before)
-    for file, line, text in after:
+    print(f"  {after[0][3]}")
+    old = collections.Counter((file, text) for file, _, text, _ in before)
+    for file, line, text, _ in after:
         if old[file, text] > 0:
             old[file, text] -= 1
         else:

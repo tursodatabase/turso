@@ -1,0 +1,20 @@
+# Shared matcher: a node in a `mod tests`, or in a `use` that does not give it
+# another name. The calls through `use a as b` do not show the name `a`.
+id: import-or-test
+language: rust
+rule:
+  any:
+    - inside:
+        stopBy: end
+        kind: mod_item
+        has:
+          field: name
+          regex: ^tests$
+    - all:
+        - inside:
+            stopBy: end
+            kind: use_declaration
+        - not:
+            inside:
+              kind: use_as_clause
+              stopBy: end

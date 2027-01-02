@@ -15,11 +15,4 @@ rule:
         - kind: field_identifier
       regex: '^(is_catalog_relation_name|is_catalog_table_name|is_catalog_view_name|finds_catalog_relation)$'
     - not:
-        inside:
-          stopBy: end
-          any:
-            - kind: use_declaration
-            - kind: mod_item
-              has:
-                field: name
-                regex: ^tests$
+        matches: import-or-test
