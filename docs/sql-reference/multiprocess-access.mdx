@@ -152,6 +152,7 @@ Read-only opens are advisory: if `multiprocess_wal` is requested on a read-only 
 - The `.tshm` file format is versioned and may change in future releases. A format bump invalidates existing `.tshm` files — Turso recreates them on open; it does not attempt cross-version migration.
 - Attached databases (via [ATTACH DATABASE](/docs/sql-reference/statements/attach-database)) inherit the multi-process setting of the main connection.
 - The feature is not yet supported under MVCC (`BEGIN CONCURRENT`). Use either MVCC within a single process or multi-process WAL with the default isolation model, not both.
+- A process that opens an empty database file keeps the page size that it chose for that file. If another process then creates the database with a different page size (for example with `PRAGMA page_size`), reads and checkpoints in the first process fail with an error that asks you to open the database again.
 - The concurrent-simulator and stress tests for multi-process mode run only on 64-bit Unix targets. Windows, WASM, and 32-bit builds silently ignore the flag.
 
 ## See Also

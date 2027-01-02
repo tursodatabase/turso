@@ -1062,6 +1062,7 @@ impl Database {
                 init_page_1,
                 encryption_cipher_mode.unwrap_or(CipherMode::None),
                 encryption.as_ref().map(|(_, key)| key),
+                opts.enable_multiprocess_wal,
             )?),
             registry_key: OnceLock::new(),
 
