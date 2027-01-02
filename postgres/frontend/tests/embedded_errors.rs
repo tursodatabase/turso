@@ -2028,7 +2028,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.set_query_timeout_override(Some(Some(std::time::Duration::from_nanos(1))));
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to statement timeout")
     );
 
@@ -2036,7 +2036,7 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
     stmt.interrupt();
     let error = stmt.run_ignore_rows().unwrap_err();
     assert_eq!(
-        (error.sqlstate, error.message.as_str()),
+        (error.sqlstate.as_str(), error.message.as_str()),
         ("57014", "canceling statement due to user request")
     );
 }
@@ -2056,7 +2056,7 @@ fn a_write_in_a_read_only_transaction_names_its_command() {
         conn.execute("BEGIN READ ONLY").unwrap();
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (
                 "25006",
                 format!("cannot execute {command} in a read-only transaction").as_str()
@@ -3900,6 +3900,109 @@ fn removal_of_what_a_foreign_key_needs_reports_postgres_message_detail_and_hint(
     );
 }
 
+/// The DETAIL names the keys in the order in which the statements made them.
+#[test]
+fn drop_index_names_each_foreign_key_that_depends_on_the_index() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE p (id int, code int)",
+        "CREATE UNIQUE INDEX p_code_uq ON p (code)",
+        "CREATE TABLE c1 (code int REFERENCES p (code))",
+        "CREATE TABLE c0 (code int)",
+        "CREATE TABLE c2 (code int REFERENCES p (code))",
+        "ALTER TABLE c0 ADD CONSTRAINT late FOREIGN KEY (code) REFERENCES p (code)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DROP INDEX p_code_uq");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c1_code_fkey on table c1 depends on index p_code_uq\n\
+             constraint c2_code_fkey on table c2 depends on index p_code_uq\n\
+             constraint late on table c0 depends on index p_code_uq"
+        )
+    );
+}
+
+/// The error comes from the check of the key, before the foreign key reads the columns of the key.
+/// tursopg has no system columns.
+#[test]
+fn foreign_key_to_a_key_of_its_own_table_with_a_missing_column_fails_for_the_key() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (ctid))",
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (a, ctid))",
+        "CREATE TABLE t (a int, b int REFERENCES t (a), UNIQUE (ctid))",
+        "CREATE TABLE t (a int REFERENCES t, PRIMARY KEY (zz))",
+        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (zz) REFERENCES t)",
+        "CREATE TABLE t (a int PRIMARY KEY, FOREIGN KEY (ctid) REFERENCES t)",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "42703", "{sql}");
+    }
+}
+
+/// PostgreSQL drops both keys with the column. tursopg cannot drop a key.
+#[test]
+fn drop_column_names_each_foreign_key_that_has_the_column_on_both_sides() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE s (t int, id int, up int, down int, UNIQUE (t, id), \
+         CONSTRAINT z FOREIGN KEY (t, up) REFERENCES s (t, id))",
+        "ALTER TABLE s ADD CONSTRAINT a FOREIGN KEY (t, down) REFERENCES s (t, id)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "ALTER TABLE s DROP COLUMN t");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint z on table s depends on column t\n\
+             constraint a on table s depends on column t"
+        )
+    );
+}
+
+/// The DETAIL has the keys in the order in which they were made, not in the order of their tables.
+#[test]
+fn drop_index_names_each_foreign_key_that_only_the_index_checks() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE p (a int, b int)",
+        "CREATE UNIQUE INDEX u1 ON p (b, a)",
+        "CREATE UNIQUE INDEX u2 ON p (a, b)",
+        "CREATE TABLE c0 (x int, y int)",
+        "CREATE TABLE c1 (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b))",
+        "ALTER TABLE c0 ADD CONSTRAINT late FOREIGN KEY (x, y) REFERENCES p (a, b)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DROP INDEX u2");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c1_x_y_fkey on table c1 is checked with index u2\n\
+             constraint late on table c0 is checked with index u2"
+        )
+    );
+}
+
+/// A view of information_schema has no pg_class row. The search for foreign keys must not need one.
+#[test]
+fn truncate_of_a_view_of_information_schema_is_refused() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    for sql in [
+        "TRUNCATE information_schema.tables",
+        "TRUNCATE t, information_schema.tables",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
+    }
+}
+
 /// A DROP INDEX prepared before a foreign key uses the index compiles again
 /// when it runs. It must refuse, because without the index each later write
 /// to the child table fails with "foreign key mismatch".
@@ -3967,8 +4070,38 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     ] {
         let error = exec_err(&conn, sql);
         assert_eq!(
-            (error.sqlstate, error.message.as_str()),
+            (error.sqlstate.as_str(), error.message.as_str()),
             (sqlstate, message),
+            "{sql}"
+        );
+    }
+}
+
+/// A parse error keeps the HINT of PostgreSQL (PG 18.7).
+#[test]
+fn parse_errors_have_the_hint_of_postgres() {
+    let (_io, conn) = pg_connection();
+    for (sql, sqlstate, hint) in [
+        (
+            r"SELECT U&'\zz'",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+        (
+            r"SELECT E'\u12'",
+            "22025",
+            r"Unicode escapes must be \uXXXX or \UXXXXXXXX.",
+        ),
+        (
+            r"CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM U&'\zz'; RETURN NEW; END $$",
+            "42601",
+            r"Unicode escapes must be \XXXX or \+XXXXXX.",
+        ),
+    ] {
+        let error = exec_err(&conn, sql);
+        assert_eq!(
+            (error.sqlstate.as_str(), error.hint.as_deref()),
+            (sqlstate, Some(hint)),
             "{sql}"
         );
     }

@@ -201,6 +201,9 @@ returns the validated value without changing the next statement's settings.
 
 `application_name` stores text per connection (default: empty).
 `check_function_bodies` stores a boolean per connection (default: `on`). When it
+is on, `CREATE FUNCTION` of a PL/pgSQL trigger function gets the error of the
+compiler for a body that does not compile, with the SQLSTATE of PostgreSQL, or
+`0A000` if the body has the word `DECLARE`. When it
 is off, `CREATE FUNCTION` of a PL/pgSQL function fails with `0A000` for a body
 that does not compile, where PostgreSQL accepts the function: tursopg needs the
 compiled body to define it. A function in SQL gets the errors of its body also

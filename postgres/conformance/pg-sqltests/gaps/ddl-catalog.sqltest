@@ -620,7 +620,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function record_eq\(record, record\) is not supported
+    a row value as a value is not supported
 }
 
 # E-40: COMMENT ON TABLE + obj_description
@@ -843,14 +843,11 @@ expect {
 }
 
 # E-62: CREATE TYPE composite
-@compat-gap "syntax:create-type"
 test create-type-composite {
     CREATE TYPE pair AS (a int, b text);
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-63: CREATE MATERIALIZED VIEW then select
 @compat-gap "syntax:create-materialized-view"

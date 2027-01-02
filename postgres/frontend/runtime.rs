@@ -171,30 +171,53 @@ impl CatalogLookup for ConnectionSession<'_> {
     fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
         self.connection
             .with_schema(turso_core::MAIN_DB_ID, |schema| {
-                let table = crate::classes::class_catalog(schema)
-                    .and_then(|classes| classes.get_by_oid(i64::from(relid)))
-                    .and_then(|class| {
-                        let name = class.engine_name.as_deref()?;
-                        schema.get_btree_table(class.relnamespace, name)
-                    });
+                let class = crate::classes::class_catalog(schema)
+                    .and_then(|classes| classes.get_by_oid(i64::from(relid)));
+                if let Some(fields) = class.and_then(|class| class.composite_fields()) {
+                    return Ok(fields
+                        .iter()
+                        .map(crate::attributes::Attribute::lookup_attribute)
+                        .collect());
+                }
+                let table = class.and_then(|class| {
+                    let name = class.engine_name.as_deref()?;
+                    schema.get_btree_table(class.relnamespace, name)
+                });
                 let Some(table) = table else {
-                    // FIXME(pg-composite): relation_open opens a view and a composite type too.
-                    // The schema of the engine has the typed columns of a table only. A catalog
-                    // that holds the pg_attribute rows of each relation replaces this refusal.
+                    // FIXME(pg-composite): relation_open opens a view too. The schema of the
+                    // engine has the typed columns of a table only. A catalog that holds the
+                    // pg_attribute rows of each relation replaces this refusal.
                     return Err(ereport(
                         ERRCODE_INTERNAL_ERROR,
                         format!("could not open relation with OID {relid}"),
                     ));
                 };
                 Ok(crate::attributes::table_attributes(&table)?
-                    .into_iter()
-                    .map(|attribute| Attribute {
-                        attname: attribute.name,
-                        atttypid: attribute.ty.ty.id.0,
-                        attisdropped: false,
-                    })
+                    .iter()
+                    .map(crate::attributes::Attribute::lookup_attribute)
                     .collect())
             })
+    }
+
+    // The names of the columns of a table are in the schema of the engine.
+    fn get_attname(&self, relid: Oid, attnum: i16) -> Result<Option<String>> {
+        let schema = self.connection.current_schema();
+        let class = crate::classes::class_catalog(&schema)
+            .and_then(|classes| classes.get_by_oid(i64::from(relid)));
+        let number = crate::attributes::AttrNumber::from_stored(i64::from(attnum));
+        Ok(class.zip(number).and_then(|(class, number)| {
+            crate::depends::column_name(self.connection, class, number)
+        }))
+    }
+
+    // The printer reads the names of the columns in the schema of the engine.
+    fn deparse_trigger_qual(
+        &self,
+        relid: Oid,
+        tgqual: &crate::node_tree::NodeTree,
+        pretty: bool,
+    ) -> Result<String> {
+        crate::trigger_when::when_text(self.connection, i64::from(relid), tgqual, pretty)
     }
 
     fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
@@ -332,9 +355,10 @@ fn port_fits(row: &PgProc, port: &PortFn) -> bool {
     match port {
         PortFn::Set(_) => row.proretset,
         PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
-        PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
-            !row.proretset && !returns_record
-        }
+        // `record_in` is a scalar that returns a record. A record that comes from OUT arguments
+        // is a row.
+        PortFn::Scalar(_) => !row.proretset && (!returns_record || row.proargmodes.is_none()),
+        PortFn::Backend(_) | PortFn::Sequence(_) => !row.proretset && !returns_record,
     }
 }
 
@@ -1665,6 +1689,8 @@ impl DialectScalarFunc for RowConstructor {
                     .map(|(name, column)| Attribute {
                         attname: name.clone(),
                         atttypid: column.ty.id.0,
+                        attcollation: column.collation.0,
+                        atttypmod: column.ty.modifier.0,
                         attisdropped: false,
                     })
                     .collect();
@@ -1922,6 +1948,7 @@ fn type_of_node(typer: &PgTyper, oid: Oid) -> crate::typing::TypeRow {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::PgError;
     use std::cmp::Ordering;
 
     use super::*;
@@ -1969,9 +1996,7 @@ mod tests {
             ast::FunctionId(TIMESTAMP_CMP_TIMESTAMPTZ),
         )
         .unwrap_err();
-        let LimboError::Dialect(error) = error else {
-            panic!("{error:?} is not a dialect error");
-        };
+        let error = PgError::expect(&error);
         assert_eq!(error.code, "0A000");
     }
 }

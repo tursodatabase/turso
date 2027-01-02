@@ -1,7 +1,7 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{
-    self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerEvent,
-    TriggerTime, Upsert, UpsertDo, With,
+    self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerTime,
+    Upsert, UpsertDo, With,
 };
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -800,7 +800,7 @@ pub(super) fn compile_insert(
     let firing = FiringStatement {
         table: &btree_table,
         namespace,
-        event: FiringEvent::Insert,
+        event: FiringEvent::INSERT,
         conflict_override: program
             .trigger_conflict_override
             .or(ctx.statement_on_conflict),
@@ -2664,8 +2664,7 @@ fn init_source_emission<'a>(
     let has_insert_triggers = has_triggers_including_temp(
         resolver,
         namespace,
-        TriggerEvent::Insert,
-        None,
+        &FiringEvent::INSERT,
         ctx.table.as_ref(),
         connection,
     );

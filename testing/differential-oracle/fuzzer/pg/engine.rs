@@ -204,6 +204,26 @@ impl PostgresEngine {
     pub(super) fn database(&self) -> &str {
         &self.database
     }
+
+    /// Make the database empty again, as [`Self::create`] left it: end the
+    /// transaction, reset the session, and drop every schema of the fuzzer
+    /// with all that is in it. This is much faster than a new database,
+    /// and the shrinker runs thousands of scripts.
+    pub(super) fn reset(&mut self) -> Result<()> {
+        let schemas = super::introspect::SCHEMAS.join(", ");
+        for sql in [
+            "ROLLBACK".to_string(),
+            "DISCARD ALL".to_string(),
+            format!("DROP SCHEMA IF EXISTS {schemas} CASCADE"),
+            format!("CREATE SCHEMA {}", super::introspect::DEFAULT_SCHEMA),
+        ] {
+            let result = self.run(&sql)?;
+            if let Outcome::Error { sqlstate, message } = result.outcome {
+                anyhow::bail!("`{sql}` failed on PostgreSQL: {sqlstate} {message}");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PostgresEngine {

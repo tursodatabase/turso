@@ -76,6 +76,15 @@ pub struct NameFacts {
     /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
     /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
     pub checks_window_clause: bool,
+
+    /// Whether the body of a trigger looks up a table as a statement of the session does: a name
+    /// without a qualifier by the search path, and each name with the USAGE checks of the role
+    /// that fires the trigger. If not, the body finds a table without a qualifier in the database
+    /// of the trigger, and checks no USAGE, as the body of a stored view. Example: a trigger on
+    /// `s.t` whose function reads `u` reads `public.u` in PostgreSQL with the default search
+    /// path, and reads `p.u` only when the role has USAGE on `p`. In SQLite, a trigger of an
+    /// attached database reads the `u` of that database.
+    pub trigger_body_looks_up_tables_as_statement: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -164,9 +173,8 @@ pub struct ForeignKeyFacts {
     /// as DELETE does. Example: with a key that has ON DELETE CASCADE, `DROP TABLE parent`
     /// deletes the child rows in SQLite. PostgreSQL refuses the statement.
     ///
-    /// A dialect can say false only if [crate::dialect::Dialect::relation_dependents] lists the
-    /// foreign keys of other tables that reference the table, and
-    /// [crate::dialect::DialectChecks::check_truncate] refuses them. Then no immediate violation
+    /// A dialect can say false only if [crate::dialect::DialectChecks::check_removal] refuses to
+    /// drop or truncate a table that foreign keys of other tables reference. Then no immediate violation
     /// can remain. The removal does not count rows for deferred keys: a violation that the
     /// transaction counted for a removed row stays counted, and COMMIT fails.
     pub table_removal_runs_actions: bool,
@@ -288,6 +296,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
         checks_window_clause: false,
+        trigger_body_looks_up_tables_as_statement: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,

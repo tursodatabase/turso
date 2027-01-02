@@ -231,6 +231,9 @@ pub enum AssignKind {
     Default,
     /// The expression of a generated column.
     Generated,
+    /// A value that the body of a trigger assigns to a column of the NEW row, such as the
+    /// value of `NEW.b := 1` in PL/pgSQL.
+    NewRow,
 }
 
 /// What [StatementTyper::unify] unifies. The error names it.
@@ -266,13 +269,21 @@ pub struct FunctionProperties {
     /// Returns NULL when an argument is NULL. The engine then skips the call.
     pub strict: bool,
     pub volatility: FunctionVolatility,
-    /// Never fails for any argument (pg_proc.proleakproof), so the planner can run it early.
-    pub leakproof: bool,
     /// The declared result type. The call node can have another type.
     /// Example: the cast `x::varchar(5)` has the type varchar(5), but its function returns varchar.
     pub result: DialectType,
     /// Set for a sequence function that the engine runs itself.
     pub sequence: Option<SequenceFunction>,
+}
+
+/// What the planner needs to know about a typed node, apart from its sub-expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeProperties {
+    /// The volatility of the functions that the node runs.
+    pub volatility: FunctionVolatility,
+    /// The node can fail for some values. Example: `a / b` fails when `b` is 0. The planner must
+    /// not run it for a row that the original plan does not run it for.
+    pub can_fail: bool,
 }
 
 /// A sequence function that the engine runs itself, because sequence state is in engine storage.
@@ -285,8 +296,9 @@ pub enum SequenceFunction {
     SetVal,
 }
 
-/// How long a call with the same arguments gives the same value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long a call with the same arguments gives the same value. An expression is as volatile as
+/// its most volatile call, which is the greatest value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FunctionVolatility {
     /// Always. Example: `lower('A')`.
     Immutable,
@@ -810,7 +822,8 @@ impl Typed {
         }
     }
 
-    /// The functions that the node calls. Example: `int4lt` for `a < 5`.
+    /// The functions that the node names and calls. Example: `int4lt` for `a < 5`. A
+    /// [Typed::CoerceViaIo] names types, and the dialect finds its two functions.
     pub fn functions(&self) -> &[FunctionId] {
         match self {
             Typed::Func { function, .. }

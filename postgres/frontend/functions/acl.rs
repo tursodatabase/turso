@@ -612,10 +612,9 @@ fn convert_aclright_to_string(aclright: AclMode) -> &'static str {
 mod tests {
     use super::*;
     use crate::functions::session::{FixedCatalog, FixedCatalogSession};
-    use crate::functions::tests::row_of;
     use crate::functions::tests::set_port;
+    use crate::functions::tests::{row_of, Raised};
     use crate::functions::{oid_function_call, FixedSession, Site};
-    use turso_core::LimboError;
 
     /// The roles of the reference server: `create role "Mixed Case"` got
     /// the oid 21854.
@@ -655,11 +654,8 @@ mod tests {
         datum::get_text(&call("array_out", &[value.clone()]).unwrap()).to_string()
     }
 
-    fn error(result: Result<Value>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn error(result: Result<Value>) -> Raised {
+        result.unwrap_err().into()
     }
 
     #[test]

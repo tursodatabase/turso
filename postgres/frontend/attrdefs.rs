@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use turso_core::ast;
-use turso_core::schema::{BTreeTable, Column, GeneratedType, RelationKind, Schema};
+use turso_core::schema::{BTreeTable, Column, GeneratedType, Schema};
 use turso_core::{
     CatalogApply, CmdContext, Insn, LimboError, NamespaceId, Numeric, ProgramBuilder, Result, Value,
 };
@@ -48,6 +48,7 @@ use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::classes::ClassCatalog;
+use crate::classes::ClassKind;
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid};
 use crate::node_tree::NodeTree;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
@@ -382,7 +383,7 @@ pub(crate) fn default_table(
     table_oid: i64,
 ) -> Option<Arc<BTreeTable>> {
     let class = classes.get_by_oid(table_oid)?;
-    if class.relkind != RelationKind::Table || class.oid < FIRST_NORMAL_OBJECT_ID {
+    if class.relkind != ClassKind::Table || class.oid < FIRST_NORMAL_OBJECT_ID {
         return None;
     }
     schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)

@@ -706,7 +706,7 @@ pub(crate) fn emit_drop_schema_functions(
     depends::refuse_drop_with_dependents(
         ctx.connection,
         state,
-        &format!("schema {}", schema.name),
+        &[format!("schema {}", schema.name)],
         &dependents,
     )?;
     // An extension of the schema is an object that depends on the schema.

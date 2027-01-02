@@ -4,15 +4,16 @@
 //! Many tests use `oidvector[]`, because the ports of the two vector types
 //! were the first element functions that the array functions could call.
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
 
 use super::*;
+use crate::error::PgError;
 use crate::functions::call::Site;
 use crate::functions::lsyscache::{INT2OID, INT2VECTOROID, INT4OID, OIDOID, OIDVECTOROID, TEXTOID};
 use crate::functions::oid_function_call;
 use crate::functions::session::FixedSession;
-use crate::functions::tests::{call, i, row_of, run, run_set};
+use crate::functions::tests::{call, i, row_of, run, run_set, Raised};
 
 const BYTEAOID: Oid = 17;
 const POINTOID: Oid = 600;
@@ -63,20 +64,16 @@ pub(in crate::functions) fn out_or_null(array: Value) -> Option<String> {
 }
 
 /// The SQLSTATE, the message and the DETAIL of an error.
-pub(in crate::functions) fn report(
-    result: Result<Value>,
-) -> (&'static str, String, Option<String>) {
-    match result.unwrap_err() {
-        LimboError::Dialect(error) => (error.code, error.message, error.detail),
-        other => panic!("{other:?}"),
-    }
+pub(in crate::functions) fn report(result: Result<Value>) -> (String, String, Option<String>) {
+    let error = PgError::expect(&result.unwrap_err()).clone();
+    (error.code.to_string(), error.message, error.detail)
 }
 
 /// The SQLSTATE and the message of an error that has no DETAIL.
-pub(in crate::functions) fn error(result: Result<Value>) -> (&'static str, String) {
-    let (code, message, detail) = report(result);
-    assert_eq!(detail, None, "{message}");
-    (code, message)
+pub(in crate::functions) fn error(result: Result<Value>) -> Raised {
+    let error = result.unwrap_err();
+    assert_eq!(PgError::expect(&error).detail, None, "{error}");
+    error.into()
 }
 
 /// Whether an array has a null bitmap. The second word of `array_send` on
@@ -222,7 +219,7 @@ fn array_in_refuses_a_malformed_literal() {
         assert_eq!(
             report(try_array(text, INT4OID)),
             (
-                "22P02",
+                "22P02".to_string(),
                 format!("malformed array literal: \"{text}\""),
                 Some(detail.to_string())
             ),
@@ -751,7 +748,7 @@ fn array_fill() {
     assert!(!hasnull(&fill4(&[i(7), ints("{2}")]).unwrap()));
 
     let null_array = (
-        "22004",
+        "22004".to_string(),
         "dimension array or low bound array cannot be null".to_string(),
         None,
     );
@@ -759,7 +756,7 @@ fn array_fill() {
     assert_eq!(report(fill4(&[i(7), ints("{1}"), Value::Null])), null_array);
     let wrong_number = |detail: &str| {
         (
-            "2202E",
+            "2202E".to_string(),
             "wrong number of array subscripts".to_string(),
             Some(detail.to_string()),
         )

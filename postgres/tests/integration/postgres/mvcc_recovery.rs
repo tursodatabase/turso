@@ -378,7 +378,7 @@ fn check_reopen(
         for (sql, sqlstate, message) in errors {
             let error = conn.execute(sql).unwrap_err();
             assert_eq!(
-                (error.sqlstate, error.message.as_str()),
+                (error.sqlstate.as_str(), error.message.as_str()),
                 (*sqlstate, *message),
                 "{when}: {sql}"
             );
