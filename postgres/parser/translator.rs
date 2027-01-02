@@ -2306,6 +2306,8 @@ impl PostgreSQLTranslator {
         })
     }
 
+    // FIXME(pg-views): when CREATE VIEW or CREATE MATERIALIZED VIEW works, add it to
+    // [created_relation], so that no view is made in pg_catalog.
     fn translate_create_view(&self) -> Result<ast::Stmt, ParseError> {
         Err(ParseError::not_supported("CREATE VIEW")
             .with_hint("Write the query out where you would use the view."))
@@ -7570,21 +7572,36 @@ fn last_access_mode_option(options: &[pg_query::protobuf::Node]) -> Option<bool>
         .next_back()
 }
 
-/// The byte offset of the table name in a CREATE TABLE statement that names
-/// its table without a schema. None for temporary tables and for other
-/// statements.
-pub fn unqualified_create_table_name_location(parse_result: &ParseResult) -> Option<usize> {
+/// The name of a table or sequence that a statement creates, as the statement writes it.
+pub struct CreatedRelation<'a> {
+    /// The schema that the statement names.
+    pub schema: Option<&'a str>,
+    pub name: &'a str,
+    /// The byte offset of the name, or of its schema.
+    pub location: usize,
+    pub if_not_exists: bool,
+}
+
+/// The table or sequence that a CREATE TABLE, CREATE TABLE AS, SELECT INTO or CREATE SEQUENCE
+/// statement creates. None for a temporary one and for other statements.
+pub fn created_relation(parse_result: &ParseResult) -> Option<CreatedRelation<'_>> {
     use pg_query::NodeRef;
 
-    let nodes = parse_result.protobuf.nodes();
-    let NodeRef::CreateStmt(create) = &nodes.first()?.0 else {
-        return None;
+    let (relation, if_not_exists) = match parse_result.protobuf.nodes().first()?.0 {
+        NodeRef::CreateStmt(create) => (create.relation.as_ref()?, create.if_not_exists),
+        NodeRef::CreateTableAsStmt(create) => {
+            (create.into.as_ref()?.rel.as_ref()?, create.if_not_exists)
+        }
+        NodeRef::SelectStmt(select) => (select.into_clause.as_ref()?.rel.as_ref()?, false),
+        NodeRef::CreateSeqStmt(create) => (create.sequence.as_ref()?, create.if_not_exists),
+        _ => return None,
     };
-    let relation = create.relation.as_ref()?;
-    if !relation.schemaname.is_empty() || relation.relpersistence == "t" {
-        return None;
-    }
-    Some(relation.location as usize)
+    (relation.relpersistence != "t").then(|| CreatedRelation {
+        schema: (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str()),
+        name: &relation.relname,
+        location: relation.location as usize,
+        if_not_exists,
+    })
 }
 
 /// The name that the translation gives the table of a CREATE TABLE IF NOT

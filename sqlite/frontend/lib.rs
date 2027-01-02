@@ -479,6 +479,15 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_cte_column_names(&self, cte: &str, names: usize, columns: usize) -> Result<()> {
+        if names != columns {
+            return Err(LimboError::ParseError(format!(
+                "table {cte} has {columns} values for {names} columns"
+            )));
+        }
+        Ok(())
+    }
+
     fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
         Err(refusal.sqlite_error())
     }

@@ -455,6 +455,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_cte_column_names(&self, _cte: &str, _names: usize, _columns: usize) -> Result<()> {
+        cannot_parse()
+    }
+
     fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
         Err(refusal.sqlite_error())
     }
