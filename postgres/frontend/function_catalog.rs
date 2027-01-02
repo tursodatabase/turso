@@ -687,7 +687,8 @@ pub(crate) fn emit_drop_schema_functions(
         .map(Function::oid)
         .collect();
     let namespace = namespace_oid(schema.id);
-    let mut dropped = vec![Address::whole(i64::from(PgNamespace::OID), namespace)];
+    let schema_address = Address::whole(i64::from(PgNamespace::OID), namespace);
+    let mut dropped = vec![schema_address];
     // The frontend sets a removal scope only for CASCADE.
     let cascade = ctx.connection.removal_scope().is_some();
     if cascade {
@@ -703,12 +704,7 @@ pub(crate) fn emit_drop_schema_functions(
             .normal
             .retain(|(object, _)| object.catalog_oid != i64::from(PgTrigger::OID));
     }
-    depends::refuse_drop_with_dependents(
-        ctx.connection,
-        state,
-        &[format!("schema {}", schema.name)],
-        &dependents,
-    )?;
+    depends::refuse_drop_with_dependents(ctx.connection, state, &[schema_address], &dependents)?;
     // An extension of the schema is an object that depends on the schema.
     assert!(
         state

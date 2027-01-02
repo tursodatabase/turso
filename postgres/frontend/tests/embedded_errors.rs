@@ -4209,6 +4209,33 @@ fn a_type_that_an_index_converts_to_is_not_dropped() {
     }
 }
 
+/// DROP SCHEMA ... CASCADE cannot drop a column of another schema. Its error names the
+/// schema, and its DETAIL lists each object that depends on a type of the schema.
+#[test]
+fn drop_schema_cascade_lists_the_objects_that_use_its_types() {
+    let (_io, conn) = pg_connection();
+    for statement in [
+        "CREATE SCHEMA s",
+        "CREATE DOMAIN s.a AS int",
+        "CREATE DOMAIN s.b AS int",
+        "CREATE TABLE t (x s.a)",
+    ] {
+        conn.execute(statement).unwrap();
+    }
+    let e = exec_err(&conn, "DROP SCHEMA s CASCADE");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.message,
+        "DROP SCHEMA \"s\" CASCADE is not supported when an object of another schema depends \
+         on an object of the schema"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("column x of table t depends on type s.a")
+    );
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+}
+
 /// DROP TYPE lists each object that uses the type, in PostgreSQL's order: the
 /// uses of the array type first, and an object that uses another dependent
 /// after that dependent.
