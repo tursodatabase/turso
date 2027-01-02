@@ -1354,7 +1354,10 @@ pub(in crate::translate) fn emit_replace_delete(
         is_part_of_update: true,
     });
 
-    // Only SQLite has REPLACE, and it runs the steps of each row directly.
+    turso_assert!(
+        !resolver.facts().foreign_keys.runs_actions_after_last_row,
+        "only SQLite has REPLACE, and it runs the steps of each row directly"
+    );
     for step in &prepared_fk_actions {
         step.run(program, resolver, connection, namespace.database_id)?;
     }
