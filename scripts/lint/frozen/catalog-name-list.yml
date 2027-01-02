@@ -1,0 +1,18 @@
+# These functions decide from a hand-written list of names what is a relation of
+# pg_catalog. The list does not have all catalogs, and a caller must know which
+# schema the name is in.
+id: catalog-name-list
+language: rust
+severity: warning
+message: "Look the relation up in its namespace (NamespaceRef), and do not decide from its name."
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+      regex: '^(is_catalog_relation_name|is_catalog_table_name|is_catalog_view_name|finds_catalog_relation)$'
+    - not:
+        matches: import-or-test

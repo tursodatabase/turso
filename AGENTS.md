@@ -95,6 +95,10 @@ A release build takes several times longer than a debug build and doubles the si
 - If a rule can be checked on the syntax tree, write an ast-grep rule in `scripts/lint/rules/`
   instead of a rule in this file. Put shared matchers in `scripts/lint/utils/`. Use dylint only
   when the rule needs type information. Run the rules with `scripts/lint/run.sh`.
+- If code must stay for now but new code must not use it, freeze it with a rule in
+  `scripts/lint/frozen/`. CI then fails a pull request that uses it in more places than its
+  base. Check with `scripts/lint/frozen.py --base origin/main`. Do not add the label that
+  allows an exception. Ask a maintainer.
 - In a file, place each function below the functions that call it.
 - Give each item and field that you add, or whose declaration you change, the lowest
   visibility that its uses need: private, `pub(super)`, `pub(crate)` or `pub`. A module
