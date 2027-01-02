@@ -203,18 +203,54 @@ fn hash_table_larger_than_its_memory_gives_the_same_rows() {
     let (_database, connection) = small_tables();
     for sql in STATEMENTS {
         let without_build = run(&connection, sql, Some(u64::MAX), None);
-        // No entry fits 64 bytes. Some entries fit 2,000 bytes.
+        // No entry fits 64 bytes. Some entries fit 2,000 bytes, but not
+        // each row of a table. The build applies the LIKE of one statement,
+        // and the 11 rows that pass it fit 2,000 bytes.
         for mem_budget in [64, 2_000] {
+            let fits = mem_budget == 2_000 && sql.contains("LIKE");
             for searches in [0, 3] {
                 let over_budget = run(&connection, sql, Some(searches), Some(mem_budget));
                 assert!(
                     over_budget.rows == without_build.rows,
                     "different rows with a memory of {mem_budget} bytes and a build after {searches} searches: {sql}"
                 );
-                assert_eq!(over_budget.hash_table_searches, 0, "{sql}");
+                assert_eq!(over_budget.hash_table_searches > 0, fits, "{sql}");
             }
         }
     }
+}
+
+/// The build applies a LIKE with a literal pattern, so the hash table has
+/// only the rows that pass. A LIKE with ESCAPE can fail, so it stays in the
+/// loop of the table, and the hash table has each row of the table.
+#[test]
+fn like_with_a_literal_pattern_runs_in_the_build() {
+    let (_database, connection) = small_tables();
+    // The memory is sufficient for the 11 rows of `t` that pass the LIKE,
+    // and not for its 251 rows.
+    let mem_budget = 8_000;
+    // With a LEFT JOIN, `t` is the second table of the plan.
+    let in_the_build = "SELECT a.id, t.id FROM a LEFT JOIN t ON t.k = a.k AND t.y LIKE 'y24%'";
+    let in_the_loop =
+        "SELECT a.id, t.id FROM a LEFT JOIN t ON t.k = a.k AND t.y LIKE 'y24%' ESCAPE '!'";
+    let expected = run(&connection, in_the_build, Some(u64::MAX), None);
+    assert!(expected.hash_searches > 0);
+    assert!(!expected.rows.is_empty());
+
+    let filtered = run(&connection, in_the_build, Some(0), Some(mem_budget));
+    assert!(filtered.rows == expected.rows);
+    assert!(
+        filtered.hash_table_searches > 0,
+        "the hash table of the rows that pass the LIKE fits its memory"
+    );
+
+    let complete = run(&connection, in_the_loop, Some(0), Some(mem_budget));
+    assert!(complete.hash_searches > 0);
+    assert!(complete.rows == expected.rows);
+    assert_eq!(
+        complete.hash_table_searches, 0,
+        "the hash table of each row of the table does not fit its memory"
+    );
 }
 
 /// A search of a partial index has no hash search. The loop of the table

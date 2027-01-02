@@ -202,7 +202,12 @@ A table gets a hash search only when these conditions are true:
 - `ANALYZE` stored its number of rows, and the estimate of the hash table is not larger than its memory budget (`DEFAULT_MEM_BUDGET`). If the build finds that the hash table is larger, the statement removes it and continues with the other access.
 - The other access gives the rows of one search in the order of the rowid: a search of the rowid, a search with an equality for each column of an index, or a scan of the table. The build reads the table in the order of the rowid, so the hash table gives the rows of one search in that order too. Thus the statement returns the same rows in the same order for each moment of the build, and a plan can use the order of the other access.
 - The index of the other access is not a partial index, and it has no expression column. The loop of the table does not test the condition of a partial index, and a hash table of the complete table would need that test on each of its rows.
-- The key terms and the conditions of the build cannot fail for a row that no search finds.
+- The key terms cannot fail for a row that no search finds.
+
+The build applies a condition of the table only if the condition cannot fail for a row that no search finds, and is not volatile.
+Another condition stays in the loop of the table, and the hash table then has each row that the conditions of the build keep.
+A function call can fail.
+A `LIKE` or `GLOB` with a literal pattern and no `ESCAPE` cannot fail (`expression_can_fail_on_input`).
 
 ### Rows of a join
 

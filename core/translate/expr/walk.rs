@@ -1,5 +1,6 @@
 use super::*;
 use crate::function::Deterministic;
+use crate::vdbe::value::MAX_LIKE_PATTERN_LENGTH;
 
 pub enum WalkControl {
     Continue,     // Visit children
@@ -485,8 +486,8 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 
 /// Return whether evaluating an expression may fail for a particular input.
 ///
-/// This is deliberately conservative. Extension functions can fail, `LIKE`
-/// can call a user-defined function, JSON or array operators can reject
+/// This is deliberately conservative. Extension functions can fail, `REGEXP`
+/// calls the function of an extension, JSON or array operators can reject
 /// their input, and a CAST can reject its operand, such as `'abc'::int` in
 /// PostgreSQL. Callers use this when an optimization would evaluate an
 /// expression for other rows than the original plan: more rows, or fewer
@@ -506,14 +507,14 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, ctx: &ExprContext) 
             expr,
             ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
-                | ast::Expr::Like { .. }
                 | ast::Expr::Raise(_, _)
                 | ast::Expr::Binary(
                     _,
                     ast::Operator::ArrowRight | ast::Operator::ArrowRightShift,
                     _
                 )
-        ) {
+        ) || like_can_fail(expr)
+        {
             can_fail = true;
         }
         Ok(if can_fail {
@@ -524,6 +525,32 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, ctx: &ExprContext) 
     })
     .expect("walking an expression cannot fail");
     can_fail
+}
+
+/// Whether `expr` is a LIKE, GLOB, REGEXP or MATCH that can fail by itself.
+/// The walk checks its operands separately.
+///
+/// LIKE and GLOB run the built-in functions (`translate_like_base`). These
+/// fail only for a pattern of more than [MAX_LIKE_PATTERN_LENGTH] bytes and
+/// for an ESCAPE value that is not one character. The matched value cannot
+/// make them fail. Thus a LIKE or GLOB without ESCAPE whose pattern is a
+/// string literal of at most that length cannot fail.
+fn like_can_fail(expr: &ast::Expr) -> bool {
+    let ast::Expr::Like {
+        op, rhs, escape, ..
+    } = expr
+    else {
+        return false;
+    };
+    let runs_built_in_function = matches!(op, ast::LikeOperator::Like | ast::LikeOperator::Glob);
+    // The text of the literal has its quotes, so it is not shorter than the
+    // pattern.
+    let pattern_is_valid = matches!(
+        rhs.as_ref(),
+        ast::Expr::Literal(ast::Literal::String(pattern))
+            if pattern.len() <= MAX_LIKE_PATTERN_LENGTH
+    );
+    !(runs_built_in_function && pattern_is_valid && escape.is_none())
 }
 
 /// Return whether reading a column can fail. A virtual generated column

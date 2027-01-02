@@ -174,6 +174,23 @@ expect {
     14798|119574000|11998
 }
 
+# The build of the hash table applies a LIKE, a NOT LIKE and a GLOB with a
+# literal pattern, because these cannot fail for a row. A LIKE with ESCAPE
+# stays in the loop of the table.
+@setup large_table
+test like-conditions-on-the-table-of-the-hash-table {
+    SELECT count(*), sum(big.v) FROM random JOIN big ON big.k = random.k WHERE big.pad LIKE '%3';
+    SELECT count(*), sum(big.v) FROM random JOIN big ON big.k = random.k WHERE big.pad NOT LIKE '%3' AND big.z < 20;
+    SELECT count(*), sum(big.v) FROM random JOIN big ON big.k = random.k WHERE big.pad LIKE '%!%3' ESCAPE '!';
+    SELECT count(*), sum(big.v) FROM random JOIN big ON big.k = random.k WHERE big.pad GLOB '*13';
+}
+expect {
+    4000|39992000
+    7198|71709600
+    0|
+    400|3985200
+}
+
 @setup large_table
 test searches-for-keys-in-the-order-of-the-index {
     SELECT count(*), sum(big.v) FROM ascending JOIN big ON big.k = ascending.k WHERE big.z = 3;
