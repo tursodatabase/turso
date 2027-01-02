@@ -776,7 +776,7 @@ expect error {
     column "os\.f" must appear in the GROUP BY clause or be used in an aggregate function
 }
 
-# PostgreSQL runs the statements below. tursopg fails on them with 0A000.
+# These statements work in PostgreSQL. tursopg refuses them with 0A000.
 
 @setup rows
 @compat-gap "function:percentile_disc"

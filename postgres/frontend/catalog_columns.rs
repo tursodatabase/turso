@@ -18,9 +18,9 @@ use crate::environment::input_function_call;
 use crate::runtime::ConnectionSession;
 use crate::typer::PgTyper;
 
-/// `CREATE TABLE` for a virtual table with the columns of the catalog or system
-/// view `name`. Each column gets its PostgreSQL type, and each column of the primary key is marked
-/// with PRIMARY KEY. With `tableoid`, a hidden `tableoid` column follows them.
+/// Returns the `CREATE TABLE` text of the virtual table for the catalog or system view `name`. Each
+/// column has its PostgreSQL type, and the columns of the primary key are marked PRIMARY KEY. If
+/// `tableoid` is true, the last column is a hidden `tableoid`.
 pub(crate) fn typed_schema(name: &str, tableoid: bool) -> String {
     let key = primary_key_of_catalog(name);
     let mut columns: Vec<String> = (1..)
@@ -40,8 +40,8 @@ pub(crate) fn typed_schema(name: &str, tableoid: bool) -> String {
     format!("CREATE TABLE {name} ({})", columns.join(", "))
 }
 
-/// The `attnum` of each primary key column of the catalog `name`. Empty for a view and for a catalog
-/// without a primary key, such as `pg_depend`.
+/// Returns the `attnum` of each primary key column of the catalog `name`. Empty for a view, and for
+/// a catalog without a primary key, such as `pg_depend`.
 fn primary_key_of_catalog(name: &str) -> &'static [i16] {
     turso_pg_catalog::BUILTIN_CATALOGS
         .iter()

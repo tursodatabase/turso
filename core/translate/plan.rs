@@ -1374,7 +1374,8 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
-    /// The result columns that the query wrote, also where NULL took their place in an EXISTS.
+    /// The result columns that the query wrote. An EXISTS query replaces some of them with NULL.
+    /// This returns the ones from before that.
     pub(super) fn written_result_columns(&self) -> &[ResultSetColumn] {
         match self.bound_clauses.as_deref() {
             Some(clauses) if !clauses.unevaluated_columns.is_empty() => {
@@ -1384,7 +1385,7 @@ impl SelectPlan {
         }
     }
 
-    /// The keys of DISTINCT ON, until planning consumes them.
+    /// The keys of DISTINCT ON. Empty after the query is planned.
     pub(super) fn distinct_on(&self) -> &[Box<ast::Expr>] {
         match self
             .bound_clauses
@@ -3937,8 +3938,8 @@ pub(super) fn default_column_name(index: usize) -> String {
 }
 
 impl JoinedTable {
-    /// The arguments of the function that a bound FROM clause calls. Empty for any other table.
-    /// Example: `1` and `t.a` for the scan of `generate_series(1, t.a)`.
+    /// The arguments of a table function in FROM. Empty for any other table.
+    /// Example: `1` and `t.a` for `generate_series(1, t.a)`.
     pub(super) fn bound_function_arguments(&self) -> &[Expr] {
         match &self.op {
             Operation::Scan(Scan::VirtualTable {
@@ -5154,7 +5155,7 @@ pub struct NamedWindowDef {
 }
 
 impl NamedWindowDef {
-    /// The keys of the window.
+    /// The keys of PARTITION BY and ORDER BY.
     pub(super) fn exprs(&self) -> impl Iterator<Item = &Expr> {
         self.bound.iter().flat_map(|keys| {
             keys.partition_by

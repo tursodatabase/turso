@@ -1,7 +1,7 @@
-//! Compares two bound queries, as PostgreSQL's equal() compares two Query trees.
+//! Checks whether two bound subqueries are equal, as PostgreSQL's equal() does for two Query trees.
 //!
-//! Each copy of a subquery has table IDs of its own. The two copies of `(SELECT max(u.a) FROM u)` in
-//! `SELECT (SELECT max(u.a) FROM u) FROM t GROUP BY (SELECT max(u.a) FROM u)` are equal.
+//! Example: `SELECT (SELECT max(u.a) FROM u) FROM t GROUP BY (SELECT max(u.a) FROM u)` is valid,
+//! because the two subqueries are equal. Their table IDs differ, so the IDs are matched in pairs.
 
 use crate::ast::{Expr, NullsOrder, SortOrder, SubqueryType, TableInternalId, Typed, Unresolved};
 use crate::schema::Table;
@@ -16,7 +16,7 @@ use crate::vtab::VirtualTableType;
 use rustc_hash::FxHashMap as HashMap;
 use std::mem::discriminant;
 
-/// Whether two expressions are equal. `subqueries` has the subqueries that they read.
+/// Whether two expressions are equal. `subqueries` has the plans of the subqueries in them.
 pub(super) fn exprs_with_subqueries_match(
     left: &Expr,
     right: &Expr,
@@ -29,17 +29,17 @@ pub(super) fn exprs_with_subqueries_match(
     .expr(left, right)
 }
 
-/// The plan of each subquery that a query, a query in it, or a query around it has.
+/// The plans of all subqueries in a query, and in the queries around it, by subquery ID.
 ///
-/// The query that computes an aggregate has the subqueries in its arguments. In `SELECT (SELECT
-/// max((SELECT v.a)) FROM u GROUP BY u.a) FROM u v` that is the outer query for `(SELECT v.a)`, but
-/// the grouped query in it reads that subquery too.
+/// The queries around it are needed for an aggregate that one of them computes. That query keeps
+/// the subqueries in the arguments of the aggregate. Example: in `SELECT (SELECT max((SELECT v.a))
+/// FROM u GROUP BY u.a) FROM u v`, the outer query computes `max`, so it keeps `(SELECT v.a)`.
 pub(super) struct BoundSubqueries<'a> {
     plans: HashMap<TableInternalId, &'a Plan>,
 }
 
 impl<'a> BoundSubqueries<'a> {
-    /// `of_each_query` has the subqueries of the query, and of each query around it.
+    /// `of_each_query` has the subqueries of the query and of each query around it.
     pub(super) fn new(
         of_each_query: impl IntoIterator<Item = &'a [NonFromClauseSubquery]>,
     ) -> Self {
@@ -71,7 +71,7 @@ impl<'a> BoundSubqueries<'a> {
     fn add_plan(&mut self, plan: &'a Plan) {
         match plan {
             Plan::Select(select) => self.add_select(select),
-            // The last arm has the subqueries of LIMIT and OFFSET.
+            // LIMIT and OFFSET can have subqueries too. They are in the list of the last arm.
             Plan::CompoundSelect {
                 left, right_most, ..
             } => {
@@ -98,11 +98,11 @@ impl<'a> BoundSubqueries<'a> {
     }
 }
 
-/// A method that compares two structs lists all fields of the left one, so a new field does not
-/// compile until someone decides here whether it is part of the query's text.
+/// Compares two plans. Each method lists all fields of the left struct, without `..`. So if you add
+/// a field, this does not compile until you decide whether to compare it.
 struct PlanComparison<'a> {
     subqueries: &'a BoundSubqueries<'a>,
-    /// The left ID of each table and subquery of the right query that is compared so far.
+    /// Maps the ID of each table and subquery on the right side to the ID of its pair on the left.
     left_ids: HashMap<TableInternalId, TableInternalId>,
 }
 
@@ -165,12 +165,12 @@ impl PlanComparison<'_> {
         let SelectPlan {
             table_references,
             join_order: _,
-            // [SelectPlan::written_result_columns] has them.
+            // Compared below, through [SelectPlan::written_result_columns].
             result_columns: _,
             where_clause,
             group_by,
             order_by,
-            // The aggregates and window calls are in the clauses that call them.
+            // The clauses that call the aggregates and window functions are compared.
             aggregates: _,
             limit,
             offset,
@@ -180,7 +180,7 @@ impl PlanComparison<'_> {
             values,
             window: _,
             constant_frame_offsets: _,
-            // [BoundSubqueries] has them.
+            // Compared where an expression reads them.
             non_from_clause_subqueries: _,
             input_cardinality_hint: _,
             estimated_output_rows: _,
@@ -258,7 +258,7 @@ impl PlanComparison<'_> {
 
     fn table(&mut self, left: &JoinedTable, right: &JoinedTable) -> bool {
         let JoinedTable {
-            // Compared below: it has the arguments of a function.
+            // Compared below: only the arguments of a table function matter.
             op: _,
             unmatched_right_rows_plan: _,
             table,
@@ -272,7 +272,7 @@ impl PlanComparison<'_> {
             namespace,
             indexed: _,
             plan_estimate: _,
-            // The row security policies come from the table, and the tables are compared.
+            // The policies belong to the table, which is compared.
             row_filter: _,
             permissions: _,
         } = left;
@@ -343,14 +343,14 @@ impl PlanComparison<'_> {
         let BoundSelectClauses {
             sequence: _,
             remaining_query_depth: _,
-            // [Self::distinct_on] compares the keys of DISTINCT ON.
+            // The keys of DISTINCT ON are compared in [Self::distinct_on].
             distinctness,
             order_by_errors: _,
             order_by_codegen_error: _,
             windows,
             columns_never_evaluated: _,
             exists_query: _,
-            // [SelectPlan::written_result_columns] has them.
+            // Compared in [Self::select], through [SelectPlan::written_result_columns].
             unevaluated_columns: _,
         } = left;
         distinctness.as_ref().map(discriminant) == right.distinctness.as_ref().map(discriminant)
@@ -370,7 +370,7 @@ impl PlanComparison<'_> {
             frame,
             functions,
         } = left;
-        // As in PostgreSQL, `OVER (ORDER BY a)` and `OVER w` differ, also when `w` is that window.
+        // As in PostgreSQL, `OVER (ORDER BY a)` and `OVER w` differ, even if `w` is `(ORDER BY a)`.
         *name == right.name
             && same_frame(frame, &right.frame)
             && self.keys(partition_by, &right.partition_by)
@@ -387,8 +387,8 @@ impl PlanComparison<'_> {
             && functions.len() == right.functions.len()
     }
 
-    /// Compares DISTINCT ON. As in PostgreSQL, the keys that ORDER BY has are in its order:
-    /// `DISTINCT ON (a, b) .. ORDER BY b, a` is `DISTINCT ON (b, a) .. ORDER BY b, a`.
+    /// Compares the keys of DISTINCT ON. As in PostgreSQL, ORDER BY decides their order, so these
+    /// are equal: `DISTINCT ON (a, b) .. ORDER BY b, a` and `DISTINCT ON (b, a) .. ORDER BY b, a`.
     fn distinct_on(&mut self, left: &SelectPlan, right: &SelectPlan) -> bool {
         let left = self.distinct_on_keys(left);
         let right = self.distinct_on_keys(right);
@@ -407,15 +407,15 @@ impl PlanComparison<'_> {
         })
     }
 
-    /// Compares the keys of GROUP BY or PARTITION BY.
+    /// Compares the keys of GROUP BY or PARTITION BY. A repeated key has no effect.
     fn keys(&mut self, left: &[Expr], right: &[Expr]) -> bool {
         let left = without_repeated_keys(left, |first, key| self.is_same_key(first, key));
         let right = without_repeated_keys(right, |first, key| self.is_same_key(first, key));
         self.exprs(left, right)
     }
 
-    /// Compares the keys of ORDER BY. A repeated key has no effect, also when its direction differs:
-    /// `ORDER BY a, a DESC` is `ORDER BY a`.
+    /// Compares the keys of ORDER BY. A repeated key has no effect, even with another direction:
+    /// `ORDER BY a, a DESC` equals `ORDER BY a`.
     fn sort_keys<'p>(
         &mut self,
         left: impl Iterator<Item = SortKey<'p>>,
@@ -430,12 +430,12 @@ impl PlanComparison<'_> {
             && self.exprs(left.iter().map(|key| key.0), right.iter().map(|key| key.0))
     }
 
-    /// Whether two keys of one clause are equal.
+    /// Whether `left` and `right`, two keys of the same clause, are equal.
     fn is_same_key(&self, left: &Expr, right: &Expr) -> bool {
         exprs_with_subqueries_match(left, right, self.subqueries)
     }
 
-    /// Whether two conditions are both in WHERE, or both in ON or USING of the same join.
+    /// Whether both conditions are in WHERE, or both are in the ON or USING of the same join.
     fn same_join(&self, left: WhereTermOrigin, right: WhereTermOrigin) -> bool {
         match (left.join_origin(), right.join_origin()) {
             (Some(left), Some(right)) => {
@@ -495,8 +495,8 @@ impl PlanComparison<'_> {
 /// A key of ORDER BY.
 type SortKey<'a> = (&'a Expr, SortOrder, Option<NullsOrder>);
 
-/// Compares the ORDER BY of two set operations, whose keys are columns. The second of two keys for
-/// one column has no effect.
+/// Compares the ORDER BY of two set operations. Each key is a column. A repeated column has no
+/// effect.
 fn same_column_keys(
     left: Option<&[CompoundOrderByKey]>,
     right: Option<&[CompoundOrderByKey]>,
@@ -526,7 +526,7 @@ fn subqueries_of_expr(expr: &Expr) -> Vec<(TableInternalId, &SubqueryType)> {
     found
 }
 
-/// Whether the frames are equal apart from their offsets, which [Window::exprs] has.
+/// Compares two frames without their offsets. [PlanComparison::window] compares the offsets.
 fn same_frame(left: &Frame, right: &Frame) -> bool {
     let Frame {
         mode,
@@ -565,10 +565,9 @@ fn for_each_table_id_mut(expr: &mut Expr, visit: &mut dyn FnMut(&mut TableIntern
     .expect("the visitor does not fail");
 }
 
-/// Returns the ID of the table or subquery that the node `expr` itself reads, and not a node in it.
+/// Returns the table or subquery ID in the node `expr`. Does not look at the children of the node.
 pub(super) fn table_id_of_node(expr: &Expr) -> Option<TableInternalId> {
-    // Do not add a `_` arm. A new kind of node must not compile until this match says whether
-    // it has an ID.
+    // Do not add a `_` arm. If you add a kind of node, decide here whether it has an ID.
     match expr {
         Expr::Column {
             database: _database,

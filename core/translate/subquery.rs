@@ -3004,9 +3004,9 @@ fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
                         .find_joined_table_by_internal_id(*table)
                         .is_some() =>
                 {
-                    // Example: `SELECT (SELECT 1 WINDOW w AS (ORDER BY percentile_cont(v.a)
-                    // WITHIN GROUP (ORDER BY v.a))) FROM u v`. The check of ungrouped columns does
-                    // not read a window that no call uses.
+                    // The check of ungrouped columns does not see a window that no call uses.
+                    // Example: `SELECT (SELECT 1 WINDOW w AS (ORDER BY percentile_cont(v.a) WITHIN
+                    // GROUP (ORDER BY v.a))) FROM u v`.
                     if plan.group_by.is_none() {
                         return Err(crate::LimboError::NotSupported(
                             "a direct argument of an ordered-set aggregate that reads a column \
@@ -3014,8 +3014,8 @@ fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
                                 .to_string(),
                         ));
                     }
-                    // PostgreSQL accepts a column that depends on a grouped primary key. Each row
-                    // of the group has the same value.
+                    // The query groups by the primary key of the table, so the column has the same
+                    // value in each row of the group.
                     saved.push(e.clone());
                     Ok(WalkControl::SkipChildren)
                 }

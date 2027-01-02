@@ -1,9 +1,9 @@
-//! The DETAIL of the error for an ungrouped column, which a .sqltest file cannot express. The
+//! Checks the DETAIL of the error for an ungrouped column, which a .sqltest file cannot do. The
 //! other tests are in `conformance/pg-sqltests/ungrouped-columns.sqltest`.
 
 use crate::common::TempDatabase;
 
-/// PostgreSQL gives the DETAIL only for a direct argument that reads the column outside a subquery.
+/// The error has a DETAIL only if a direct argument reads the column, and not in a subquery.
 #[turso_macros::test]
 fn ungrouped_direct_argument_has_a_detail(db: TempDatabase) {
     let conn = db.connect_postgres();

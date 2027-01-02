@@ -1174,7 +1174,7 @@ fn bind_select_clauses(
             }
         }
 
-        // PostgreSQL compares DISTINCT with ORDER BY before it reads LIMIT and before it looks for
+        // PostgreSQL checks DISTINCT against ORDER BY before it binds LIMIT and before it looks for
         // ungrouped columns. Example: `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b`.
         match &distinctness {
             Some(ast::SelectDistinctness::Distinct) => {
@@ -1220,15 +1220,15 @@ fn bind_select_clauses(
                 Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
                 _ => &[],
             };
-            // The error names the first column found, so read the clauses in PostgreSQL's order:
-            // the sort and window expressions are at the end of the select list, then HAVING.
+            // The error names the first ungrouped column, so check in PostgreSQL's order: the
+            // select list, then the sort and window expressions, then HAVING.
             resolver
                 .catalog
                 .dialect
                 .checks()
                 .check_ungrouped_columns(&|| {
-                    // The expressions of GROUP BY have collations, and those of the result columns
-                    // get them when the list is complete. So compare copies that have them.
+                    // The expressions of GROUP BY already have their collations. The result columns
+                    // get them later, so give them to a copy, and compare the copy.
                     let mut columns: Vec<Expr> = plan
                         .result_columns
                         .iter()
@@ -1246,7 +1246,7 @@ fn bind_select_clauses(
                         .map(|query| query.subqueries.borrow())
                         .collect();
                     let aggregates = query.aggregates.borrow();
-                    // The second list also has the windows that no call uses.
+                    // `named_windows` also has the windows that no call uses.
                     let query_windows = query.windows.borrow();
                     let (windows, named_windows) = &*query_windows;
                     let grouped_query = GroupedQuery {
@@ -1330,8 +1330,8 @@ pub(super) struct BoundSelectClauses {
     pub(super) windows: Vec<crate::translate::plan::Window>,
     pub(super) columns_never_evaluated: bool,
     pub(super) exists_query: ExistsQuery,
-    /// The result columns that an EXISTS query of a typed dialect wrote, when NULL took their
-    /// place because nothing computes them. Example: `a` in `EXISTS (SELECT a FROM t)`.
+    /// The result columns of an EXISTS query before they were replaced with NULL, because nothing
+    /// computes them. Example: `a` in `EXISTS (SELECT a FROM t)`. Empty without a typer.
     pub(super) unevaluated_columns: Vec<ResultSetColumn>,
 }
 
@@ -2502,8 +2502,8 @@ pub(super) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::
     }
 }
 
-/// Checks that the ORDER BY terms start with the DISTINCT ON expressions, in any order. The query
-/// can have fewer terms than expressions.
+/// Checks that ORDER BY starts with the DISTINCT ON expressions, in any order. ORDER BY can have
+/// fewer terms than DISTINCT ON.
 #[allow(clippy::vec_box)]
 fn check_order_by_starts_with_distinct_on(
     distinct_on: &[Box<ast::Expr>],
@@ -2524,9 +2524,9 @@ fn check_order_by_starts_with_distinct_on(
     Ok(())
 }
 
-/// Makes the bound DISTINCT ON expressions the first ORDER BY terms and returns how many there are.
-/// [check_order_by_starts_with_distinct_on] accepted the terms that the query wrote, so they keep
-/// their place.
+/// Puts the DISTINCT ON expressions at the start of ORDER BY, and returns how many there are. Terms
+/// that are already in ORDER BY stay where they are: [check_order_by_starts_with_distinct_on]
+/// checked that they are at the start.
 #[allow(clippy::vec_box)]
 fn sort_by_distinct_on_exprs(
     distinct_on: Vec<Box<ast::Expr>>,
@@ -2545,7 +2545,7 @@ fn sort_by_distinct_on_exprs(
     distinct_exprs.len()
 }
 
-/// `exprs` with only the first of each group of equal expressions.
+/// Returns `exprs` without repeated expressions. The first one stays.
 fn without_repeated_exprs<'a>(exprs: impl Iterator<Item = &'a ast::Expr>) -> Vec<&'a ast::Expr> {
     let mut unique: Vec<&ast::Expr> = Vec::new();
     for expr in exprs {

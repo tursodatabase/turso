@@ -888,8 +888,8 @@ pub(crate) struct FunctionScan {
 }
 
 impl FunctionScan {
-    /// Whether both scans call the same function and give the same columns. The arguments can
-    /// differ.
+    /// Whether both scans call the same function and return the same columns. Does not compare the
+    /// arguments.
     pub(crate) fn has_same_columns(&self, other: &Self) -> bool {
         let Self {
             site,
