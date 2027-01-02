@@ -29,6 +29,13 @@ CONDITIONS = ["true", "$1 IS NULL", "t.a = $1", "t.b = $1", "concat($1, 'x') <> 
 VALUES = ["1", "$1", "concat($1, 'x')", "$1 + 1", "$1::int", "$1 IS NULL"]
 SCALARS = VALUES[:5]
 TEXTS = ["'x'", "$1", "concat($1, 'x')"]
+# Operands that PostgreSQL makes boolean before it reads the next operand.
+OPERANDS = ["true", "$1", "concat($1, 'x') = 'tx'", "t.a = $1"]
+INTEGERS = ["1", "$1", "length(concat($1, 'x'))"]
+KEYS = ["t.b", "concat($1, 'x')", "t.a = $1"]
+
+# PostgreSQL's error names AND here. tursopg's error has the same SQLSTATE and names JOIN/ON.
+SKIPPED = {"SELECT 1 FROM t JOIN u ON t.a = $1 AND $1 WHERE true AND true"}
 
 TEMPLATES = [
     ("SELECT {v} FROM t JOIN u ON {on} WHERE {w}", dict(v=VALUES, on=CONDITIONS, w=CONDITIONS)),
@@ -70,6 +77,33 @@ TEMPLATES = [
           r=["true", "$1 = 1", "$1 IS NULL"])),
     ("SELECT coalesce({p}, {q}), ARRAY[{r}, {q}]", dict(p=SCALARS, q=SCALARS, r=SCALARS)),
     ("SELECT CASE WHEN {p} THEN {q} ELSE {r} END FROM t", dict(p=CONDITIONS, q=SCALARS, r=SCALARS)),
+    ("SELECT {p} AND {q} AND {r} FROM t", dict(p=OPERANDS, q=OPERANDS, r=OPERANDS)),
+    ("SELECT {p} OR {q} FROM t", dict(p=OPERANDS, q=OPERANDS)),
+    ("SELECT (NOT {p}) AND {q}, {r} FROM t", dict(p=OPERANDS, q=OPERANDS, r=TEXTS)),
+    ("SELECT CASE WHEN {p} THEN {q} WHEN {r} THEN {x} ELSE {y} END FROM t",
+     dict(p=OPERANDS, q=TEXTS, r=OPERANDS, x=TEXTS, y=TEXTS)),
+    ("SELECT CASE {p} WHEN {q} THEN {r} WHEN {x} THEN {y} END FROM t",
+     dict(p=TEXTS, q=TEXTS, r=TEXTS, x=TEXTS, y=TEXTS)),
+    ("SELECT count(*) FILTER (WHERE {p} AND {q}), {r} FROM t",
+     dict(p=OPERANDS, q=OPERANDS, r=TEXTS)),
+    ("SELECT string_agg({p}, {q} ORDER BY {o}) FILTER (WHERE {w}) FROM t",
+     dict(p=TEXTS, q=TEXTS, o=TEXTS, w=OPERANDS)),
+    ("SELECT t.a FROM t WHERE {w} GROUP BY t.a HAVING {p} AND {q}",
+     dict(w=OPERANDS, p=OPERANDS, q=OPERANDS)),
+    ("SELECT 1 FROM t JOIN u ON {p} AND {q} WHERE {w} AND {x}",
+     dict(p=OPERANDS, q=OPERANDS, w=OPERANDS, x=OPERANDS)),
+    ("SELECT {p} FROM t LIMIT {q} OFFSET {r}", dict(p=TEXTS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT DISTINCT {p} FROM t LIMIT {q} OFFSET {r}", dict(p=TEXTS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT {v}, count(*) OVER (PARTITION BY {p} ORDER BY {o}) FROM t WHERE {w} "
+     "ORDER BY {k} LIMIT {l}",
+     dict(v=TEXTS, p=KEYS, o=KEYS, w=["true", "t.a = $1"], k=KEYS, l=["1", "$1"])),
+    ("SELECT {v}, count(*) OVER w FROM t WHERE {x} WINDOW w AS "
+     "(PARTITION BY {p} ORDER BY {o} ROWS BETWEEN {q} PRECEDING AND {r} FOLLOWING)",
+     dict(v=TEXTS, x=["true", "t.a = $1"], p=KEYS, o=KEYS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT {p} BETWEEN {q} AND {r}", dict(p=INTEGERS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT {p} NOT BETWEEN SYMMETRIC {q} AND {r}", dict(p=INTEGERS, q=INTEGERS, r=INTEGERS)),
+    ("SELECT (ARRAY[[1, 2], [3, 4]])[{p}][{q}], (ARRAY[1, 2])[{r}:{x}]",
+     dict(p=INTEGERS, q=INTEGERS, r=INTEGERS, x=INTEGERS)),
 ]
 
 OTHERS = """
@@ -78,6 +112,10 @@ SELECT ARRAY[$1, $1]::int[]
 SELECT ($1, 2) = (1, 2)
 SELECT $1 COLLATE "C"
 SELECT $1 COLLATE "C", $1
+SELECT EXISTS (SELECT $1 COLLATE "C")
+SELECT EXISTS (SELECT $1 COLLATE "C"), $1 + 1
+SELECT EXISTS (SELECT count(*) OVER (), $1, 'a')
+SELECT EXISTS (SELECT 1 / 0, $1)
 SELECT t.b = $1 COLLATE "C" FROM t
 SELECT $1 COLLATE "C" = t.b FROM t
 SELECT ($1) IS NULL, (($1)) + 1
@@ -92,6 +130,22 @@ SELECT a FROM t WHERE ($1 IS NULL AND b = 'z') OR a = $1
 SELECT a FROM t WHERE $1::int IS NULL OR a = $1
 SELECT concat($1, 'x') FROM generate_series(1, $1) g
 SELECT concat($1, 'x') FROM t JOIN u ON t.a = $1 JOIN (SELECT concat($1, 'y')) s ON true
+SELECT 1 FROM t JOIN u ON concat($1, 'x') <> 'q' JOIN (SELECT $1::int AS x) s ON true
+SELECT 1 FROM t JOIN u ON t.a = $1, (SELECT concat($1, 'y') AS x) s
+SELECT 1 FROM t JOIN u ON t.a = $1 JOIN generate_series(1, $1) g ON true
+SELECT 1 FROM (t JOIN u ON t.a = $1) JOIN (SELECT concat($1, 'y') AS x) s ON true
+SELECT 1 FROM t JOIN u ON t.a = (SELECT count(*) FROM u WHERE a = $1) JOIN (SELECT concat($1, 'y') AS x) s ON true
+UPDATE t SET b = 'q' FROM u JOIN t t2 ON t2.a = $1 JOIN (SELECT concat($1, 'y') AS x) s ON true WHERE t.a = u.a
+WITH c AS (SELECT a FROM t WHERE a = $1) SELECT concat($1, 'x')
+WITH c AS (SELECT $1 IS NULL) SELECT $1 + 1
+WITH c AS (SELECT a FROM t WHERE a = $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c), (SELECT max(a) FROM c)
+WITH c AS (SELECT a FROM t WHERE a = $1), d AS (SELECT c.a FROM c, c c2) SELECT concat($1, 'x'), (SELECT count(*) FROM d, d d2)
+WITH RECURSIVE a AS (SELECT concat($1, 'x'), (SELECT x FROM b)), b AS (SELECT $1::int AS x) SELECT count(*) FROM a
+WITH RECURSIVE a AS (SELECT $1::int AS x FROM b), b AS (SELECT concat($1, 'x')) SELECT count(*) FROM a
+SELECT t.a, (WITH c AS (SELECT t.a + $1 AS x) SELECT max(p.x + q.x) FROM c p, c q) FROM t
+INSERT INTO t WITH c AS (SELECT a + 10 AS a FROM t WHERE a = $1) SELECT a, concat($1, 'x') FROM c
+INSERT INTO t WITH c AS (SELECT a + 10 AS a FROM t WHERE a = $1) VALUES ((SELECT a FROM c), concat($1, 'x'))
+INSERT INTO t WITH c AS (SELECT a + 10 AS a FROM t WHERE a = $1) VALUES ((SELECT a FROM c), concat($1, 'x')), (9, 'y')
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < $1) SELECT concat($1, 'x'), (SELECT count(*) FROM c)
 WITH RECURSIVE c(n) AS (SELECT $1::int UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT count(*), $1 FROM c GROUP BY $1
 WITH d AS (WITH c AS (SELECT a FROM t WHERE a = $1) SELECT a FROM c) SELECT concat($1, 'x'), (SELECT count(*) FROM d)
@@ -133,7 +187,7 @@ def statements():
                 texts = {name: uses[0] for name, uses in slots.items()}
                 texts.update({first: a, second: b})
                 statement = template.format(**texts)
-                if statement.count("$1") >= 2:
+                if statement.count("$1") >= 2 and statement not in SKIPPED:
                     found[statement] = None
     found.update(dict.fromkeys(OTHERS))
     return list(found)

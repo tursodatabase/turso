@@ -18,7 +18,7 @@ use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, bind_typed_window_clause,
+    bind_and_rewrite_expr, bind_names_and_subqueries, bind_window_definitions,
     column_reference_name, contains_over_clause, expr_is_volatile, expr_vector_size,
     skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, QueryBindContext, WalkControl,
 };
@@ -898,7 +898,7 @@ fn bind_expanded_select(
         limit,
         order_by,
         query_destination,
-        query,
+        mut query,
     } = *head;
     let result_columns = Vec::with_capacity(columns.len());
     let mut plan = SelectPlan {
@@ -965,29 +965,18 @@ fn bind_expanded_select(
             .catalog
             .dialect
             .exists_drops_result_columns(&exists_query);
-    query.windows.borrow_mut().1 =
-        bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
+    if resolver.facts().names.checks_window_clause {
+        query.set_window_clause(window_clause, resolver);
+    } else {
+        query.windows.borrow_mut().1 =
+            bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
+    }
     let outer_scope = scope;
     let scope = &BindScope {
         query: Some(&query),
         allows_aggregates: true,
         ..*outer_scope
     };
-
-    if resolver.facts().names.checks_window_clause {
-        bind_typed_window_clause(
-            &mut plan.table_references,
-            &query,
-            &BindScope {
-                clause: SubqueryOrigin::SelectList,
-                computes_aggregates: true,
-                ..*scope
-            },
-            resolver,
-            binder,
-            connection,
-        )?;
-    }
 
     bind_result_columns(
         columns,
@@ -1144,38 +1133,38 @@ fn bind_select_clauses(
             connection,
         )?;
 
-        if let Some(having) = group_by
+        if let Some(mut having) = group_by
             .as_mut()
             .and_then(|group_by| group_by.having.take())
         {
+            let names = clause_visibility(
+                resolver,
+                ClauseKind::Having,
+                bare_name(&having).is_some(),
+                &plan.result_columns,
+            );
+            bind_names_and_subqueries(
+                &mut having,
+                Some(&mut plan.table_references),
+                &BindScope {
+                    clause: SubqueryOrigin::SelectHaving,
+                    completion: crate::translate::expr::FinishMode::Place(
+                        crate::dialect::ExprClauseKind::Condition { clause: "HAVING" },
+                    ),
+                    allows_aggregates,
+                    computes_aggregates: true,
+                    aliases: names.aliases,
+                    hides_enclosing_queries: names.hides_enclosing_queries,
+                    ..*scope
+                },
+                resolver,
+                binder,
+                connection,
+            )?;
+            // Split HAVING at AND only after it is bound, as for WHERE. AND has its own type
+            // rule, and the error for `HAVING 1 AND true` names AND.
             let mut predicates = vec![];
             break_predicate_at_and_boundaries(*having, &mut predicates);
-            for expr in predicates.iter_mut() {
-                let names = clause_visibility(
-                    resolver,
-                    ClauseKind::Having,
-                    bare_name(expr).is_some(),
-                    &plan.result_columns,
-                );
-                bind_names_and_subqueries(
-                    expr,
-                    Some(&mut plan.table_references),
-                    &BindScope {
-                        clause: SubqueryOrigin::SelectHaving,
-                        completion: crate::translate::expr::FinishMode::Place(
-                            crate::dialect::ExprClauseKind::Condition { clause: "HAVING" },
-                        ),
-                        allows_aggregates,
-                        computes_aggregates: true,
-                        aliases: names.aliases,
-                        hides_enclosing_queries: names.hides_enclosing_queries,
-                        ..*scope
-                    },
-                    resolver,
-                    binder,
-                    connection,
-                )?;
-            }
             having_predicates = Some(predicates);
         }
         // Like SQLite's sqlite3Select, only an aggregate query computes the
@@ -1229,7 +1218,8 @@ fn bind_select_clauses(
         }
 
         // DISTINCT compares the columns, so PostgreSQL makes a column without a type text here,
-        // before it binds LIMIT. So `INSERT INTO t (int_col) SELECT DISTINCT '9'` is an error.
+        // before it binds LIMIT. So `$1` is text in `SELECT DISTINCT $1 LIMIT length(concat($1,
+        // 'x'))`.
         if matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
             && !columns_never_evaluated
         {
@@ -1242,9 +1232,9 @@ fn bind_select_clauses(
             }
         }
 
-        // PostgreSQL checks DISTINCT before it looks for ungrouped columns and before it binds
-        // LIMIT. So `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b` reports that `b` is not in the
-        // select list, and not that `b` is ungrouped.
+        // PostgreSQL checks DISTINCT before it looks for ungrouped columns and before it binds LIMIT.
+        // So `SELECT DISTINCT a FROM t GROUP BY a ORDER BY b` reports that `b` is not in the select
+        // list, and not that `b` is ungrouped.
         match &distinctness {
             Some(ast::SelectDistinctness::Distinct) => {
                 check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
@@ -1268,6 +1258,19 @@ fn bind_select_clauses(
                 connection,
             )
         })?;
+
+        let window_definitions = bind_window_definitions(
+            &mut plan.table_references,
+            &query,
+            &BindScope {
+                clause: SubqueryOrigin::SelectList,
+                computes_aggregates: true,
+                ..*scope
+            },
+            resolver,
+            binder,
+            connection,
+        )?;
 
         // FIXME(pg-project-set): PostgreSQL runs set-returning calls in the select list after
         // grouping, aggregates and windows. Our call scan is a join table that runs before them.
@@ -1315,9 +1318,6 @@ fn bind_select_clauses(
                         .map(|query| query.subqueries.borrow())
                         .collect();
                     let aggregates = query.aggregates.borrow();
-                    // `named_windows` also has the windows that no call uses.
-                    let query_windows = query.windows.borrow();
-                    let (windows, named_windows) = &*query_windows;
                     let grouped_query = GroupedQuery {
                         tables: &plan.table_references,
                         subqueries: BoundSubqueries::new(
@@ -1331,8 +1331,7 @@ fn bind_select_clauses(
                             .iter()
                             .chain(key.iter().map(|(expr, _, _)| &**expr))
                             .chain(distinct_on.iter().map(|expr| &**expr))
-                            .chain(windows.iter().flat_map(|window| window.exprs()))
-                            .chain(named_windows.iter().flat_map(|window| window.exprs()))
+                            .chain(window_definitions.iter().flat_map(|window| window.exprs()))
                             .chain(having_predicates.iter().flatten()),
                     ))
                 })?;
@@ -1939,13 +1938,13 @@ fn bind_result_columns(
     }
     Ok(())
 }
-/// The named windows of `window_clause` that a result column or an ORDER BY
-/// term of the query uses, with their bases resolved. All of them for a dialect
-/// that checks the whole clause ([bind_typed_window_clause]).
+/// Returns the windows of `window_clause` that a result column or an ORDER BY
+/// term of the query uses. A window that builds on another one has the keys of
+/// both. A dialect with [crate::dialect::NameFacts::checks_window_clause] uses
+/// [bind_window_definitions] instead.
 ///
-/// [bind_expanded_select] is on the stack one time for each level of nested
-/// subquery. This function is not inlined, so that its values are not in that
-/// frame while the nested subqueries are bound.
+/// This function is not inlined, to keep the stack small when subqueries are
+/// nested in [bind_expanded_select].
 #[inline(never)]
 fn bind_window_clause(
     window_clause: &[ast::WindowDef],
@@ -1976,22 +1975,15 @@ fn bind_window_clause(
                 )
             })
             .collect();
-        let checks_clause = resolver.facts().names.checks_window_clause;
-        if checks_clause && named_windows.iter().any(|def| def.name == name) {
-            return Err(resolver
-                .catalog
-                .dialect
-                .refusal_error(Refusal::DuplicateWindow { name: &name }));
-        }
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar
         // only chains within the WINDOW clause, so:
         // - only EARLIER definitions are candidates, and
         // - the first definition is never chained — its base
         //   name (or a forward reference) is silently ignored,
-        //   not an error. PostgreSQL has no such exception.
+        //   not an error.
         if let Some(base) = &window_def.window.base {
-            if checks_clause || !named_windows.is_empty() {
+            if !named_windows.is_empty() {
                 let base_def = find_named_window(base, &named_windows, resolver)?;
                 let base_bound = base_def
                     .bound
@@ -2019,9 +2011,6 @@ fn bind_window_clause(
             }),
             names_bound: false,
         });
-    }
-    if resolver.facts().names.checks_window_clause {
-        return Ok(named_windows);
     }
     // SQLite resolves the names in a named window only when a call uses
     // the window: sqlite3WindowUpdate copies the window into the call,

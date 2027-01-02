@@ -568,3 +568,28 @@ expect {
     |3|f|t|f|t|t|f
     ||||||t|f
 }
+
+# PostgreSQL binds the subquery before the left side.
+test error-in-the-subquery-comes-before-the-left-side {
+    SELECT nosuch1 < ANY (SELECT nosuch2);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch2" does not exist
+}
+
+test error-in-the-subquery-of-in-comes-before-the-left-side {
+    SELECT nosuch1 IN (SELECT nosuch2);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch2" does not exist
+}
+
+test parameter-gets-its-type-in-the-subquery-first {
+    PREPARE p AS SELECT ($1 + 1) < ANY (SELECT $1);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text \+ integer
+}

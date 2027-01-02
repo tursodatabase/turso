@@ -818,3 +818,100 @@ test untyped-parameter-in-a-group-by-term {
 expect error {
     could not determine data type of parameter \$1
 }
+
+# PostgreSQL makes each operand of AND and OR boolean before it types the next one.
+test parameter-typed-by-an-operand-of-and {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    PREPARE p AS SELECT a, $1 OR concat($1, 'x') = 'tx' FROM pt WHERE $1 AND concat($1, 'x') = 'tx' ORDER BY a;
+    EXECUTE p(true);
+    EXECUTE p(false);
+}
+expect {
+    1|t
+    3|t
+}
+
+test untyped-parameter-before-an-operand-of-and-that-types-it {
+    PREPARE p AS SELECT concat($1, 'x') = 'tx' AND $1;
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+test parameter-typed-by-an-operand-of-and-does-not-fit-the-next-one {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    PREPARE p AS SELECT 1 FROM pt WHERE $1 AND pt.a = $1;
+    SELECT 1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer = boolean
+}
+
+test parameter-typed-by-a-when {
+    PREPARE p AS SELECT CASE WHEN $1 THEN concat($1, 'x') WHEN concat($1, 'x') = 'fx' THEN 'no' END;
+    EXECUTE p(true);
+    EXECUTE p(false);
+}
+expect {
+    tx
+    no
+}
+
+test parameter-typed-by-the-test-value-of-a-case {
+    PREPARE p AS SELECT CASE $1 WHEN concat($1, '') THEN concat($1, 'x') END;
+    EXECUTE p('a');
+}
+expect {
+    ax
+}
+
+test parameter-typed-by-the-low-bound-of-between {
+    PREPARE p AS SELECT $1 BETWEEN 1 AND length(concat($1, 'x')), $1 NOT BETWEEN SYMMETRIC 5 AND length(concat($1, 'x'));
+    EXECUTE p(2);
+    EXECUTE p(7);
+}
+expect {
+    t|f
+    f|t
+}
+
+test parameter-typed-by-an-array-subscript {
+    PREPARE p AS SELECT (ARRAY[[1, 2], [3, 4]])[$1][length(concat($1, ''))];
+    EXECUTE p(2);
+}
+expect {
+    3
+}
+
+# PostgreSQL converts the arguments of an aggregate before it types its ORDER BY.
+test parameter-typed-by-an-aggregate-argument-before-order-by {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    INSERT INTO pt VALUES (1, 'z'), (3, 'y');
+    PREPARE p AS SELECT string_agg(b, $1 ORDER BY concat($1, b)) FROM pt;
+    EXECUTE p('-');
+}
+expect {
+    y-z
+}
+
+test error-in-aggregate-filter-comes-before-order-by {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    SELECT sum(a ORDER BY nope) FILTER (WHERE missing) FROM pt;
+}
+@sqlstate 42703
+expect error {
+    column "missing" does not exist
+}
+
+test having-names-and-in-its-type-error {
+    CREATE TABLE pt (a int4 PRIMARY KEY, b text);
+    SELECT count(*) FROM pt HAVING count(*) AND true;
+}
+@sqlstate 42804
+expect error {
+    argument of AND must be type boolean, not type bigint
+}

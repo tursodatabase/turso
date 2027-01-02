@@ -276,3 +276,46 @@ test scalar-subquery-limit-negative-is-an-error {
 expect error {
     LIMIT must not be negative
 }
+
+# PostgreSQL binds OFFSET before LIMIT. So an error in OFFSET comes first, and OFFSET has the first
+# use of a parameter.
+test offset-is-read-before-limit {
+    SELECT 1 LIMIT nope1 OFFSET nope2;
+}
+@sqlstate 42703
+expect error {
+    column "nope2" does not exist
+}
+
+test set-operation-offset-is-read-before-limit {
+    SELECT 1 UNION SELECT 2 LIMIT nope1 OFFSET nope2;
+}
+@sqlstate 42703
+expect error {
+    column "nope2" does not exist
+}
+
+test limit-parameter-with-an-untyped-use-in-offset {
+    PREPARE p AS SELECT 1 LIMIT $1 OFFSET length(concat($1, 'x')) - 2;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+
+# DISTINCT compares the result columns, so one without a type is text before LIMIT is bound.
+test distinct-types-a-parameter-before-limit {
+    PREPARE p AS SELECT DISTINCT $1 LIMIT length(concat($1, 'x'));
+    EXECUTE p('a');
+}
+expect {
+    a
+}
+
+test distinct-parameter-is-text-in-limit {
+    PREPARE p AS SELECT DISTINCT $1 LIMIT $1;
+}
+@sqlstate 42804
+expect error {
+    argument of LIMIT must be type bigint, not type text
+}

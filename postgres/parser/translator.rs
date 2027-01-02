@@ -4176,7 +4176,9 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// Translates `x [NOT] BETWEEN [SYMMETRIC] a AND b`.
+    /// Port of `transformAExprBetween`: `x BETWEEN a AND b` becomes `x >= a AND x <= b`, and `x NOT
+    /// BETWEEN a AND b` becomes `x < a OR x > b`. SYMMETRIC also tests with `a` and `b` swapped.
+    /// PostgreSQL types and computes each copy of `x` on its own.
     fn translate_between_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -4199,21 +4201,30 @@ impl PostgreSQLTranslator {
         let lhs = self.translate_operand(lhs)?;
         let start = self.translate_operand(start)?;
         let end = self.translate_operand(end)?;
-        Ok(if symmetric {
-            unresolved(ast::Unresolved::BetweenSymmetric {
-                lhs,
-                not,
-                start,
-                end,
-            })
+        let (inner, outer, low_name, high_name) = if not {
+            (ast::Operator::Or, ast::Operator::And, "<", ">")
         } else {
-            ast::Expr::Between {
-                lhs: Box::new(lhs),
-                not,
-                start: Box::new(start),
-                end: Box::new(end),
-            }
-        })
+            (ast::Operator::And, ast::Operator::Or, ">=", "<=")
+        };
+        let compare = |name: &str, bound: &ast::Expr| {
+            Box::new(as_operand(unresolved(ast::Unresolved::Operator {
+                name: ast::OperatorName::unqualified(name),
+                left: Some(lhs.clone()),
+                right: bound.clone(),
+            })))
+        };
+        let test_range = |low: &ast::Expr, high: &ast::Expr| {
+            ast::Expr::Binary(compare(low_name, low), inner, compare(high_name, high))
+        };
+        let result = test_range(&start, &end);
+        if !symmetric {
+            return Ok(result);
+        }
+        Ok(ast::Expr::Binary(
+            Box::new(as_operand(result)),
+            outer,
+            Box::new(as_operand(test_range(&end, &start))),
+        ))
     }
 
     /// Translates the body of an SQL function that is one SELECT of one expression.
@@ -5289,34 +5300,8 @@ impl PostgreSQLTranslator {
         }
     }
 
-    /// An operand of an operator or test, in parentheses when it is itself an operator or test.
-    /// Without them, `(1+2)*3` in a stored DEFAULT would print as `1 + 2 * 3`.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
-        let expr = self.translate_expr(node)?;
-        let is_written_without_brackets = match &expr {
-            ast::Expr::Binary(..)
-            | ast::Expr::Unary(..)
-            | ast::Expr::Between { .. }
-            | ast::Expr::IsNull(_)
-            | ast::Expr::NotNull(_)
-            | ast::Expr::InList { .. }
-            | ast::Expr::InSelect { .. }
-            | ast::Expr::Collate(..) => true,
-            ast::Expr::Unresolved(unresolved) => matches!(
-                **unresolved,
-                ast::Unresolved::Operator { .. }
-                    | ast::Unresolved::Quantified { .. }
-                    | ast::Unresolved::QuantifiedSubLink { .. }
-                    | ast::Unresolved::BooleanTest { .. }
-                    | ast::Unresolved::BetweenSymmetric { .. }
-            ),
-            _ => false,
-        };
-        Ok(if is_written_without_brackets {
-            ast::Expr::Parenthesized(vec![Box::new(expr)])
-        } else {
-            expr
-        })
+        self.translate_expr(node).map(as_operand)
     }
 
     fn translate_create_sequence(
@@ -9741,6 +9726,33 @@ fn subscripted(base: ast::Expr, indices: Vec<ast::SubscriptIndex>) -> ast::Expr 
     unresolved(ast::Unresolved::Subscript { base, indices })
 }
 
+/// Puts `expr` in parentheses if it is an operator or a test. Without them, `(1+2)*3` in a stored
+/// DEFAULT prints as `1 + 2 * 3`.
+fn as_operand(expr: ast::Expr) -> ast::Expr {
+    let is_written_without_brackets = match &expr {
+        ast::Expr::Binary(..)
+        | ast::Expr::Unary(..)
+        | ast::Expr::IsNull(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::InList { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::Collate(..) => true,
+        ast::Expr::Unresolved(unresolved) => matches!(
+            **unresolved,
+            ast::Unresolved::Operator { .. }
+                | ast::Unresolved::Quantified { .. }
+                | ast::Unresolved::QuantifiedSubLink { .. }
+                | ast::Unresolved::BooleanTest { .. }
+        ),
+        _ => false,
+    };
+    if is_written_without_brackets {
+        ast::Expr::Parenthesized(vec![Box::new(expr)])
+    } else {
+        expr
+    }
+}
+
 /// Whether a call has VARIADIC, `*`, DISTINCT, ORDER BY, WITHIN GROUP, FILTER or OVER.
 fn function_call_is_decorated(func_call: &pg_query::protobuf::FuncCall) -> bool {
     func_call.func_variadic
@@ -10953,41 +10965,6 @@ mod tests {
                 )))),
             })
         );
-    }
-
-    #[test]
-    fn test_between_translation() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "SELECT * FROM users WHERE age BETWEEN 18 AND 65";
-        let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
-
-        if let ast::Stmt::Select(select) = translated {
-            if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
-                let w = where_clause.as_ref().expect("should have WHERE");
-                assert!(
-                    matches!(&**w, ast::Expr::Between { not: false, .. }),
-                    "Expected BETWEEN expression, got: {w:?}"
-                );
-            } else {
-                panic!("Expected Select variant");
-            }
-        }
-    }
-
-    #[test]
-    fn test_not_between_translation() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "SELECT * FROM t WHERE x NOT BETWEEN 1 AND 10";
-        let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
-
-        if let ast::Stmt::Select(select) = translated {
-            if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
-                let w = where_clause.as_ref().unwrap();
-                assert!(matches!(&**w, ast::Expr::Between { not: true, .. }));
-            }
-        }
     }
 
     #[test]

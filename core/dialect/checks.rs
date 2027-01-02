@@ -130,14 +130,13 @@ pub trait DialectChecks {
     /// an index with the column twice.
     fn check_key_columns(&self, new_table: Option<&BTreeTable>, key: &UniqueSet) -> Result<()>;
 
-    /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
-    /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
-    /// name there.
-    /// - `clauses`: the names of the clauses that name an unknown column, in the order of
-    ///   the query.
-    /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
-    ///   column it names. It returns the error of the bind when the expression names no
-    ///   column. It counts the row id of a table as a column of that table.
+    /// Checks a LIMIT or OFFSET that names a column. Example: `SELECT (SELECT 1 LIMIT t.a) FROM t`.
+    /// SQLite refuses every column there. PostgreSQL accepts a column of an outer query, but our
+    /// PostgreSQL frontend does not support it yet (0A000).
+    /// - `clauses`: the clauses that name a column, such as `["OFFSET", "LIMIT"]`, in the order in
+    /// which they are bound ([crate::dialect::QueryFacts::binds_offset_before_limit]). - `column`:
+    /// binds the expression of `clauses[i]`, and says which query has the column. Returns an error
+    /// if no query has it. The row id of a table counts as a column.
     fn check_row_count_column(
         &self,
         clauses: &[&str],

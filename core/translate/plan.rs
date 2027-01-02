@@ -5154,17 +5154,6 @@ pub struct NamedWindowDef {
     pub(super) names_bound: bool,
 }
 
-impl NamedWindowDef {
-    /// The keys of PARTITION BY and ORDER BY.
-    pub(super) fn exprs(&self) -> impl Iterator<Item = &Expr> {
-        self.bound.iter().flat_map(|keys| {
-            keys.partition_by
-                .iter()
-                .chain(keys.order_by.iter().map(|(expr, _, _)| expr))
-        })
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct NamedWindowBound {
     pub(super) partition_by: Vec<Expr>,

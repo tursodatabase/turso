@@ -65,6 +65,25 @@ impl StatementTyperState {
         crate::typing::expr::simplify_bool_arms(expr);
     }
 
+    /// See [turso_core::dialect::StatementTyper::coerce_operand].
+    pub(crate) fn coerce_operand(
+        &mut self,
+        parent: &Expr,
+        operands: &mut [Expr],
+        context: &dyn ColumnTypes,
+    ) -> Result<()> {
+        self.parse_state(context).coerce_operand(parent, operands)
+    }
+
+    /// See [turso_core::dialect::StatementTyper::finish_aggregate].
+    pub(crate) fn finish_aggregate(
+        &mut self,
+        call: &mut Expr,
+        context: &dyn ColumnTypes,
+    ) -> Result<()> {
+        self.parse_state(context).transform_aggregate_call(call)
+    }
+
     /// Picks the pg_proc row of a call whose arguments are typed.
     /// Example: `abs(x)` with an int8 `x` picks `abs(bigint)`, which runs `int8abs`.
     pub(crate) fn resolve_call(

@@ -4520,6 +4520,19 @@ mod typing {
             Ok(())
         }
 
+        fn coerce_operand(
+            &mut self,
+            _parent: &Expr,
+            _operands: &mut [Expr],
+            _context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish_aggregate(&mut self, _call: &mut Expr, _context: &dyn ColumnTypes) -> Result<()> {
+            Ok(())
+        }
+
         fn resolve_call(
             &mut self,
             call: &mut Expr,
@@ -5976,6 +5989,7 @@ fn typer_types_subqueries_in_every_clause() {
             "type_node Column",
             "type_node Binary",
             "finish Condition { clause: \"WHERE\" }",
+            "finish_result_list Query 1",
             "type_node Literal",
             "finish Result",
             "finish_result_list Query 1",
@@ -6105,7 +6119,7 @@ fn typer_types_subqueries_in_every_clause() {
     );
 }
 
-/// The typer chooses an aggregate after its arguments, ORDER BY and FILTER are complete.
+/// The typer picks an aggregate after its arguments and FILTER have types, and before ORDER BY.
 #[test]
 fn typer_chooses_aggregates() {
     let (dialect, _db, conn) = typing_db("typer_chooses_aggregates.db");
@@ -6131,12 +6145,12 @@ fn typer_chooses_aggregates() {
         &[
             "type_node Column",
             "type_node Column",
-            "finish SortOrGroup",
-            "type_node Column",
             "type_node Literal",
             "type_node Binary",
             "finish Condition { clause: \"FILTER\" }",
             "call sum(integer) ordered filter",
+            "type_node Column",
+            "finish SortOrGroup",
             "finish Result",
             "finish Result",
             "finish_result_list Query 1",
@@ -6202,30 +6216,32 @@ fn typer_chooses_aggregates() {
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    // Core binds the window last, so the typer gets WHERE before the ORDER BY of the window.
     check(
-        "SELECT rank() OVER (ORDER BY a) FROM t",
+        "SELECT rank() OVER (ORDER BY a) FROM t WHERE a = 1",
         &[
             "call rank() over",
+            "finish Result",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
             "type_node Column",
             "finish SortOrGroup",
-            "finish Result",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",
         ],
         None,
     );
-    // Core asks for the code of a window function while it binds the window.
+    // The dialect has no implementation of this window function. The call fails before core binds
+    // its ORDER BY.
     check(
         "SELECT nocode_window() OVER (ORDER BY a) FROM t",
-        &[
-            "call nocode_window() over",
-            "type_node Column",
-            "finish SortOrGroup",
-        ],
+        &["call nocode_window() over"],
         Some("the test dialect has no implementation for window function 9133"),
     );
-    // An aggregate with OVER is finished like a normal aggregate, after its window is bound.
+    // An aggregate with OVER is finished like a normal aggregate.
     check(
         "SELECT sum(a) OVER () FROM t",
         &[
@@ -6238,20 +6254,20 @@ fn typer_chooses_window_calls() {
         ],
         None,
     );
-    // Core binds the WINDOW clause first, and only once, also when a call builds on it. The typer
-    // checks the frame, then gives the offset its type.
+    // Core binds the WINDOW clause once, even if a call builds on it. The typer checks the frame,
+    // and then types the offset.
     check(
         "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
         &[
             "type_node Column",
-            "finish SortOrGroup",
-            "type_node Column",
-            "finish SortOrGroup",
-            "type_node Column",
             "call sum(integer) over",
+            "finish Result",
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "finish SortOrGroup",
             "window_frame Rows 1",
             "type_node Literal",
-            "finish Result",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",

@@ -261,16 +261,40 @@ pub trait StatementTyper {
     /// Aggregate and window calls go to [StatementTyper::resolve_call] instead.
     fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::ColumnTypes) -> Result<()>;
 
-    /// Picks the function that a call means from its argument types, and casts the arguments.
-    /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
-    /// Core asks early in the bind, because only the picked function says if it is an aggregate.
-    /// Fails for an aggregate or window call in an argument where the dialect does not allow it,
-    /// as in `sum(count(*))`. Core does not check this.
+    /// Converts the last of `operands`, if the dialect does this before it types the next operand
+    /// of `parent`. Core calls this after it types each operand, from left to right. Example: in
+    /// `$1 AND f($1)`, PostgreSQL makes `$1` boolean before it types `f($1)`. So `f` gets a
+    /// boolean.
+    ///
+    /// In `parent`, an empty expression is in the place of each operand.
+    fn coerce_operand(
+        &mut self,
+        parent: &ast::Expr,
+        operands: &mut [ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
+
+    /// Picks the function of a call from the types of its arguments, and casts the arguments.
+    /// Example: `round(2.5)` is `round(numeric)`, not `round(float8)`. Core calls this early,
+    /// because only the function tells whether the call is an aggregate. The ORDER BY of an
+    /// aggregate is typed after this. Example: in `string_agg($1, ',' ORDER BY $1)`, the first `$1`
+    /// becomes text, so the second one is text too. Fails for a window call in an argument of a
+    /// window call, as in `rank(rank() OVER ()) OVER ()`. Core does not check this.
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
+
+    /// Checks the ORDER BY and DISTINCT of an aggregate, after ORDER BY has its types.
+    /// Example: `sum(DISTINCT a ORDER BY b)` fails in PostgreSQL.
+    /// Also fails for an aggregate or window call in a place that the dialect does not allow, as in
+    /// `sum(count(*))`. Core does not check this.
+    fn finish_aggregate(
+        &mut self,
+        call: &mut ast::Expr,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
 
     /// Checks a frame before its offsets have names and types. `order_by` has no repeated keys.
     /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.

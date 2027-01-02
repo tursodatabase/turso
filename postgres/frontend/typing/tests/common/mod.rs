@@ -344,31 +344,20 @@ pub(super) fn not_in_list(lhs: Expr, rhs: Vec<Expr>) -> Expr {
     }
 }
 
+/// `lhs BETWEEN start AND end`, as the parser writes it.
 pub(super) fn between(lhs: Expr, start: Expr, end: Expr) -> Expr {
-    Expr::Between {
-        lhs: Box::new(lhs),
-        not: false,
-        start: Box::new(start),
-        end: Box::new(end),
-    }
+    and(op(">=", lhs.clone(), start), op("<=", lhs, end))
 }
 
 pub(super) fn not_between(lhs: Expr, start: Expr, end: Expr) -> Expr {
-    Expr::Between {
-        lhs: Box::new(lhs),
-        not: true,
-        start: Box::new(start),
-        end: Box::new(end),
-    }
+    or(op("<", lhs.clone(), start), op(">", lhs, end))
 }
 
 pub(super) fn between_symmetric(lhs: Expr, start: Expr, end: Expr) -> Expr {
-    unresolved(Unresolved::BetweenSymmetric {
-        lhs,
-        not: false,
-        start,
-        end,
-    })
+    or(
+        between(lhs.clone(), start.clone(), end.clone()),
+        between(lhs, end, start),
+    )
 }
 
 /// `CASE base WHEN .. THEN .. ELSE otherwise END`.
@@ -495,52 +484,58 @@ fn bind(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(),
             return bind_call(typer, expr, cx)
         }
         Expr::Cast { expr: operand, .. } => bind_cast_operand(typer, operand, cx)?,
-        Expr::Unresolved(node) => node.for_each_child_mut(&mut |child| bind(typer, child, cx))?,
-        Expr::Binary(left, _, right) => {
-            bind(typer, left, cx)?;
-            bind(typer, right, cx)?;
+        _ => {
+            let mut operands: Vec<Expr> = children(expr).into_iter().map(std::mem::take).collect();
+            for last in 0..operands.len() {
+                bind(typer, &mut operands[last], cx)?;
+                typer.coerce_operand(expr, &mut operands[..=last], cx)?;
+            }
+            for (child, operand) in children(expr).into_iter().zip(operands) {
+                *child = operand;
+            }
         }
+    }
+    typer.type_node(expr, cx)
+}
+
+/// Returns the children of `expr`, in the order in which core binds them.
+fn children(expr: &mut Expr) -> Vec<&mut Expr> {
+    match expr {
+        Expr::Unresolved(node) => {
+            let mut children = Vec::new();
+            node.for_each_child_mut(&mut |child| -> Result<(), LimboError> {
+                children.push(child);
+                Ok(())
+            })
+            .expect("the visitor does not fail");
+            children
+        }
+        Expr::Binary(left, _, right) => vec![left, right],
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) | Expr::Collate(arg, _) => {
-            bind(typer, arg, cx)?
-        }
-        Expr::Between {
-            lhs, start, end, ..
-        } => {
-            bind(typer, lhs, cx)?;
-            bind(typer, start, cx)?;
-            bind(typer, end, cx)?;
+            vec![arg]
         }
         Expr::Case {
             base,
             when_then_pairs,
             else_expr,
-        } => {
-            if let Some(base) = base {
-                bind(typer, base, cx)?;
-            }
-            for (when, then) in when_then_pairs {
-                bind(typer, when, cx)?;
-                bind(typer, then, cx)?;
-            }
-            if let Some(else_expr) = else_expr {
-                bind(typer, else_expr, cx)?;
-            }
-        }
-        Expr::InList { lhs, rhs, .. } => {
-            bind(typer, lhs, cx)?;
-            for item in rhs {
-                bind(typer, item, cx)?;
-            }
-        }
-        Expr::Parenthesized(elements) => {
-            for element in elements {
-                bind(typer, element, cx)?;
-            }
-        }
-        Expr::SubqueryResult { lhs: Some(lhs), .. } => bind(typer, lhs, cx)?,
-        _ => {}
+        } => base
+            .iter_mut()
+            .chain(
+                when_then_pairs
+                    .iter_mut()
+                    .flat_map(|(when, then)| [when, then]),
+            )
+            .chain(else_expr)
+            .map(|child| &mut **child)
+            .collect(),
+        Expr::InList { lhs, rhs, .. } => std::iter::once(lhs)
+            .chain(rhs)
+            .map(|child| &mut **child)
+            .collect(),
+        Expr::Parenthesized(elements) => elements.iter_mut().map(|child| &mut **child).collect(),
+        Expr::SubqueryResult { lhs: Some(lhs), .. } => vec![lhs],
+        _ => vec![],
     }
-    typer.type_node(expr, cx)
 }
 
 /// A cast operand. A cast `ARRAY[]` reaches the typer with typed elements and an untyped array.
@@ -565,7 +560,6 @@ fn bind_call(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Resul
     let filter_over = match expr {
         Expr::FunctionCall {
             args,
-            order_by,
             within_group,
             filter_over,
             ..
@@ -573,8 +567,8 @@ fn bind_call(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Resul
             for arg in args.iter_mut() {
                 bind(typer, arg, cx)?;
             }
-            for term in order_by.iter_mut().chain(within_group.iter_mut()) {
-                bind(typer, &mut term.expr, cx)?;
+            for key in within_group {
+                bind(typer, &mut key.expr, cx)?;
             }
             filter_over
         }
@@ -589,6 +583,13 @@ fn bind_call(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Resul
     if chosen.kind != CallKind::Aggregate {
         return Ok(());
     }
+    if let Expr::FunctionCall { order_by, .. } = expr {
+        for term in order_by {
+            bind(typer, &mut term.expr, cx)?;
+            typer.finish_expr(&mut term.expr, ExprClauseKind::SortOrGroup, cx)?;
+        }
+    }
+    typer.finish_aggregate(expr, cx)?;
     // Core writes the Aggregate node (bind_typed_aggregate at pull request #13887), and the
     // port's collation pass then reads it. The harness writes it the same way. Its star and
     // distinct flags are the call's syntax, so `render` does not print them.

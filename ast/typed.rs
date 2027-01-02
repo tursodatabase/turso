@@ -398,14 +398,6 @@ pub enum Unresolved {
     Coalesce(Vec<Expr>),
     /// `GREATEST(args)` or `LEAST(args)`.
     MinMax { greatest: bool, args: Vec<Expr> },
-    /// `lhs [NOT] BETWEEN SYMMETRIC start AND end`. Without SYMMETRIC the
-    /// parser writes [Expr::Between].
-    BetweenSymmetric {
-        lhs: Expr,
-        not: bool,
-        start: Expr,
-        end: Expr,
-    },
     /// `ROW(args)` or `(a, b)`.
     Row(Vec<Expr>),
     /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
@@ -1619,8 +1611,9 @@ fn inlinable_call_node_mut(call: &mut Expr) -> &mut Typed {
 }
 
 impl Unresolved {
-    /// Calls `visit` on each direct sub-expression, in the order that they
-    /// are written.
+    /// Calls `visit` on each direct child of the node, in the order in which they are written. Only
+    /// in [Unresolved::QuantifiedSubLink] the subquery comes before `left`, because PostgreSQL
+    /// binds it first (`transformSubLink`).
     pub fn for_each_child<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr)) {
         match self {
             Unresolved::Operator { left, right, .. } => {
@@ -1629,15 +1622,13 @@ impl Unresolved {
                 }
                 visit(right);
             }
-            Unresolved::Quantified { left, right, .. }
-            | Unresolved::QuantifiedSubLink {
-                left,
-                subquery: right,
-                ..
-            }
-            | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
                 visit(left);
                 visit(right);
+            }
+            Unresolved::QuantifiedSubLink { left, subquery, .. } => {
+                visit(subquery);
+                visit(left);
             }
             Unresolved::BooleanTest { arg, .. }
             | Unresolved::FieldSelect { base: arg, .. }
@@ -1648,13 +1639,6 @@ impl Unresolved {
             | Unresolved::Array(args) => args.iter().for_each(visit),
             Unresolved::WholeRow(WholeRow { row_id, fields, .. }) => {
                 row_id.iter().chain(fields).for_each(visit)
-            }
-            Unresolved::BetweenSymmetric {
-                lhs, start, end, ..
-            } => {
-                visit(lhs);
-                visit(start);
-                visit(end);
             }
             // The binder binds the subquery as a query of its own.
             Unresolved::BitString(_)
@@ -1686,15 +1670,13 @@ impl Unresolved {
                 }
                 visit(right)?;
             }
-            Unresolved::Quantified { left, right, .. }
-            | Unresolved::QuantifiedSubLink {
-                left,
-                subquery: right,
-                ..
-            }
-            | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
                 visit(left)?;
                 visit(right)?;
+            }
+            Unresolved::QuantifiedSubLink { left, subquery, .. } => {
+                visit(subquery)?;
+                visit(left)?;
             }
             Unresolved::BooleanTest { arg, .. }
             | Unresolved::FieldSelect { base: arg, .. }
@@ -1711,13 +1693,6 @@ impl Unresolved {
                 for arg in row_id.iter_mut().chain(fields) {
                     visit(arg)?;
                 }
-            }
-            Unresolved::BetweenSymmetric {
-                lhs, start, end, ..
-            } => {
-                visit(lhs)?;
-                visit(start)?;
-                visit(end)?;
             }
             Unresolved::BitString(_)
             | Unresolved::SqlValueFunction { .. }
@@ -1765,7 +1740,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 17, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1814,8 +1789,8 @@ mod tests {
                 Unresolved::QuantifiedSubLink {
                     name: OperatorName::unqualified("="),
                     all: false,
-                    left: m(1),
-                    subquery: m(2),
+                    left: m(2),
+                    subquery: m(1),
                 },
                 2,
             ),
@@ -1831,15 +1806,6 @@ mod tests {
                 Unresolved::MinMax {
                     greatest: true,
                     args: vec![m(1), m(2), m(3)],
-                },
-                3,
-            ),
-            (
-                Unresolved::BetweenSymmetric {
-                    lhs: m(1),
-                    not: false,
-                    start: m(2),
-                    end: m(3),
                 },
                 3,
             ),
@@ -1906,7 +1872,6 @@ mod tests {
             Unresolved::NullIf { .. } => "NullIf",
             Unresolved::Coalesce(_) => "Coalesce",
             Unresolved::MinMax { .. } => "MinMax",
-            Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
             Unresolved::Array(_) => "Array",
             Unresolved::WholeRow(_) => "WholeRow",

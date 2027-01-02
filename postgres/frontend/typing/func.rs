@@ -506,7 +506,7 @@ impl ParseState<'_> {
             name,
             distinctness,
             args,
-            mut order_by,
+            order_by,
             mut within_group,
             filter_over,
             schema_expr,
@@ -620,63 +620,18 @@ impl ParseState<'_> {
                 *sorted.expr = arg;
             }
         }
-        if kind == CallKind::Aggregate && !over {
-            for sorted in order_by.iter_mut().chain(&mut within_group) {
-                self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
+        if matches!(kind, CallKind::Window { .. }) {
+            let mut found = CallLevels::default();
+            for arg in &fargs {
+                found.add(self.cx, arg);
             }
-            if agg_distinct {
-                // With DISTINCT, each sort key must be an argument. The typed tree has no text
-                // location, as equal() ignores it.
-                if order_by
-                    .iter()
-                    .any(|sorted| !fargs.iter().any(|arg| *arg == *sorted.expr))
-                {
-                    return Err(Report::new(
-                        errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
-                        "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
-                    ).into());
-                }
-                for arg in &mut fargs {
-                    self.add_distinct_aggregate_argument(arg)?;
-                }
-                // The input is sorted by the argument, NULLs last: `array_agg(DISTINCT x)`
-                // returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
-                if let ([arg], true) = (fargs.as_slice(), order_by.is_empty()) {
-                    order_by.push(SortedColumn {
-                        expr: Box::new(arg.clone()),
-                        order: None,
-                        nulls: Some(NullsOrder::Last),
-                    });
-                }
+            if found.window {
+                return Err(Report::new(
+                    errcodes::ERRCODE_WINDOWING_ERROR,
+                    "window function calls cannot be nested",
+                )
+                .into());
             }
-        }
-        // PostgreSQL checks DISTINCT and ORDER BY first, so `count(DISTINCT sum(a) ORDER BY a)`
-        // fails with 42P10.
-        match kind {
-            CallKind::Aggregate => check_agg_arguments(
-                self.cx,
-                &fargs,
-                order_by
-                    .iter()
-                    .chain(&within_group)
-                    .map(|sorted| &*sorted.expr),
-                filter_over.filter_clause.as_deref(),
-                agg_within_group,
-            )?,
-            CallKind::Window { .. } => {
-                let mut found = CallLevels::default();
-                for arg in &fargs {
-                    found.add(self.cx, arg);
-                }
-                if found.window {
-                    return Err(Report::new(
-                        errcodes::ERRCODE_WINDOWING_ERROR,
-                        "window function calls cannot be nested",
-                    )
-                    .into());
-                }
-            }
-            CallKind::Scalar | CallKind::SetReturning => {}
         }
         // Core makes the Aggregate or WindowFunc node, after it has checked that the call is
         // allowed here.
@@ -702,6 +657,65 @@ impl ParseState<'_> {
             }
         };
         Ok(chosen)
+    }
+
+    /// The last part of `transformAggregateCall`. Types ORDER BY, WITHIN GROUP and DISTINCT, and
+    /// then looks for calls that are not allowed in an aggregate. DISTINCT is checked first, so
+    /// `count(DISTINCT sum(a) ORDER BY a)` fails with 42P10.
+    pub(super) fn transform_aggregate_call(&mut self, call: &mut Expr) -> Result<()> {
+        let (distinctness, args, order_by, within_group, filter_over) = match call {
+            Expr::FunctionCall {
+                distinctness,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+                ..
+            } => (distinctness, args, order_by, within_group, filter_over),
+            // `count(*)` has no arguments and no ORDER BY.
+            Expr::FunctionCallStar { filter_over, .. } => {
+                let filter = filter_over.filter_clause.as_deref();
+                return check_agg_arguments(self.cx, [], [], filter, false);
+            }
+            other => {
+                let node: &'static str = (&*other).into();
+                unreachable!("transform_aggregate_call gets an aggregate call, not {node}");
+            }
+        };
+        for sorted in order_by.iter_mut().chain(within_group.iter_mut()) {
+            self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
+        }
+        if matches!(distinctness, Some(Distinctness::Distinct)) {
+            if order_by.iter().any(|sorted| !args.contains(&sorted.expr)) {
+                return Err(Report::new(
+                    errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
+                    "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
+                )
+                .into());
+            }
+            for arg in args.iter_mut() {
+                self.add_distinct_aggregate_argument(arg)?;
+            }
+            // DISTINCT sorts the input, with NULL last: for 3, NULL, 1 and 3, `array_agg(DISTINCT
+            // x)` returns `{1,3,NULL}`. Add that ORDER BY for core.
+            if let ([arg], true) = (args.as_slice(), order_by.is_empty()) {
+                order_by.push(SortedColumn {
+                    expr: arg.clone(),
+                    order: None,
+                    nulls: Some(NullsOrder::Last),
+                });
+            }
+        }
+        check_agg_arguments(
+            self.cx,
+            args.iter().map(|arg| &**arg),
+            order_by
+                .iter()
+                .chain(within_group.iter())
+                .map(|sorted| &*sorted.expr),
+            filter_over.filter_clause.as_deref(),
+            !within_group.is_empty(),
+        )
     }
 
     /// Port of `ParseFuncOrColumn` for a call in function syntax.
@@ -1208,8 +1222,8 @@ impl ParseState<'_> {
 // `SELECT (WITH c AS (SELECT 1 AS k) SELECT max(t.a + (SELECT k FROM c))) FROM t`.
 fn check_agg_arguments<'e>(
     cx: &dyn ColumnTypes,
-    args: &'e [Expr],
-    sorted: impl Iterator<Item = &'e Expr>,
+    args: impl IntoIterator<Item = &'e Expr>,
+    sorted: impl IntoIterator<Item = &'e Expr>,
     filter: Option<&'e Expr>,
     within_group: bool,
 ) -> Result<()> {
@@ -1218,9 +1232,17 @@ fn check_agg_arguments<'e>(
     let nested = || grouping_error("aggregate function calls cannot be nested");
     let window = || grouping_error("aggregate function calls cannot contain window function calls");
 
-    let (direct_args, aggregated_args) = args.split_at(if within_group { args.len() } else { 0 });
     let mut found = CallLevels::default();
-    for expr in aggregated_args.iter().chain(sorted).chain(filter) {
+    let mut direct = CallLevels::default();
+    for arg in args {
+        let levels = if within_group {
+            &mut direct
+        } else {
+            &mut found
+        };
+        levels.add(cx, arg);
+    }
+    for expr in sorted.into_iter().chain(filter) {
         found.add(cx, expr);
     }
     if found.window {
@@ -1232,10 +1254,6 @@ fn check_agg_arguments<'e>(
     }
     let agglevel = agglevel.unwrap_or(0);
 
-    let mut direct = CallLevels::default();
-    for expr in direct_args {
-        direct.add(cx, expr);
-    }
     if direct.window {
         return Err(window().into());
     }

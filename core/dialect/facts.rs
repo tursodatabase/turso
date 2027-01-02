@@ -80,9 +80,11 @@ pub struct NameFacts {
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
 
-    /// Is a mistake in the WINDOW clause an error when no call uses the window? These fail in
-    /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
-    /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
+    /// Whether a query binds all windows, also one that no call uses, and after all other clauses.
+    /// - PostgreSQL: yes. `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)` fails, and so do
+    ///   `WINDOW w AS (), w AS ()` and `WINDOW w AS (nosuch)`. WHERE is bound before the window, so
+    ///   `SELECT count(*) OVER (ORDER BY nope2) FROM t WHERE nope1 = 1` reports `nope1`.
+    /// - SQLite: no. A window that no call uses is not checked.
     pub checks_window_clause: bool,
 
     /// Whether the body of a trigger looks up a table as a statement of the session does: a name
@@ -113,6 +115,11 @@ pub struct QueryFacts {
     /// How the values of LIMIT and OFFSET are computed and checked.
     /// Example: `SELECT a FROM t LIMIT -1` returns all rows in SQLite. PostgreSQL fails.
     pub limit_offset_evaluation: LimitOffsetEvaluation,
+
+    /// Whether OFFSET is bound before LIMIT. This decides which error comes first: for `SELECT 1
+    /// LIMIT nope1 OFFSET nope2`, PostgreSQL reports `nope2` and SQLite reports `nope1`. It also
+    /// decides which use of a parameter gives it its type.
+    pub binds_offset_before_limit: bool,
 
     /// How to compute a frame offset, such as the 2 in `ROWS 2 PRECEDING`. PostgreSQL allows
     /// `RANGE '1 day' PRECEDING` on a date. SQLite allows only numbers.
@@ -328,6 +335,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
+        binds_offset_before_limit: false,
         frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
         window_argument_evaluation: WindowArgumentEvaluation::EachRow,
     },

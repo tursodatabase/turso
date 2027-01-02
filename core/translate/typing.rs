@@ -659,6 +659,29 @@ impl StatementTypingState {
             .type_node(node, &self.bound_names(tables))
     }
 
+    /// See [StatementTyper::coerce_operand].
+    pub(super) fn coerce_operand(
+        &self,
+        parent: &Expr,
+        operands: &mut [Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .coerce_operand(parent, operands, &self.bound_names(tables))
+    }
+
+    /// See [StatementTyper::finish_aggregate].
+    pub(super) fn finish_aggregate(
+        &self,
+        call: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .finish_aggregate(call, &self.bound_names(tables))
+    }
+
     /// Calls [StatementTyper::resolve_call].
     pub(super) fn resolve_call(
         &self,
@@ -849,12 +872,14 @@ impl StatementTypingState {
         tables: &TableReferences,
         mut keep_evaluated_parts: impl FnMut(&mut Expr) -> Result<()>,
     ) -> Result<()> {
+        // A column without a type is text here, as in a plain SELECT. So in `EXISTS (SELECT $1)`,
+        // `$1` is text.
+        self.typer.borrow_mut().finish_result_list(
+            &mut columns.iter_mut().map(|c| &mut c.expr).collect::<Vec<_>>(),
+            ResultListUse::Query,
+            &self.bound_names(Some(tables)),
+        )?;
         for column in columns.iter_mut() {
-            // A parameter without a type is text here, as in any other result list.
-            if matches!(&column.expr, Expr::Typed(node) if matches!(**node, ast::Typed::Param { .. }))
-            {
-                self.finish_result_exprs(&mut [&mut column.expr], ResultListUse::Query, tables)?;
-            }
             keep_evaluated_parts(&mut column.expr)?;
             if matches!(column.expr, Expr::Literal(ast::Literal::Null)) {
                 self.type_node(&mut column.expr, Some(tables))?;

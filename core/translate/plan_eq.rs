@@ -634,7 +634,6 @@ pub(super) fn table_id_of_node(expr: &Expr) -> Option<TableInternalId> {
             | Unresolved::Subscript { .. }
             | Unresolved::FieldSelect { .. }
             | Unresolved::ArraySubLink(..)
-            | Unresolved::BetweenSymmetric { .. }
             | Unresolved::SqlSyntaxCall(..) => None,
         },
         Expr::Between { .. }
