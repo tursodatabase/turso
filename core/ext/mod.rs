@@ -110,7 +110,7 @@ unsafe extern "C" fn register_vtab_module(
 pub struct VTabImpl {
     pub(crate) module_kind: VTabKind,
     pub implementation: ModuleImplementation,
-    /// Whether triggers can read the tables of the module.
+    /// Whether a trigger can read the tables of the module.
     pub(crate) innocuous: bool,
 }
 
@@ -305,7 +305,8 @@ impl Database {
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: std::ptr::null(),
             dialect: self.dialect(),
-            // The only module registered here is `generate_series`, which only computes numbers.
+            // Only `generate_series` is registered here. A trigger can read it, as it only computes
+            // numbers.
             innocuous: true,
         }));
         #[allow(unused)]
