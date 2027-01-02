@@ -150,6 +150,13 @@ impl FiringRow {
     }
 }
 
+/// Whether the body of a trigger reads `qualifier.column`, such as `NEW.a`, as
+/// a column of the row NEW or OLD, and not as a column of a table of the
+/// statement.
+pub fn is_row_qualifier(qualifier: &str) -> bool {
+    TriggerRow::from_qualifier(qualifier).is_some()
+}
+
 /// The NEW or OLD row of a trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TriggerRow {
