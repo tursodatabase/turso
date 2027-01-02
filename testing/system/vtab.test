@@ -225,6 +225,24 @@ do_execsql_test_on_specific_db {:memory:} delete-all-rows-without-a-where-clause
 } {0
 k3|v3}
 
+do_execsql_test_on_specific_db {:memory:} delete-from-vtab-with-in-subquery {
+    CREATE VIRTUAL TABLE kv USING kv_store;
+    INSERT INTO kv(key, value) VALUES ('a', '1'), ('b', '2'), ('c', '3');
+    DELETE FROM kv WHERE key IN (SELECT 'a');
+    SELECT changes();
+    SELECT key, value FROM kv ORDER BY key;
+    DELETE FROM kv WHERE rowid IN (SELECT rowid FROM kv WHERE key = 'b');
+    SELECT key, value FROM kv ORDER BY key;
+    DELETE FROM kv WHERE key IN (SELECT 'missing');
+    SELECT changes();
+    SELECT key, value FROM kv ORDER BY key;
+} {1
+b|2
+c|3
+c|3
+0
+c|3}
+
 # hidden columns are not listed in the dataset returned by 'PRAGMA table_info'
 do_execsql_test_on_specific_db {:memory:} pragma-table-info-hidden-columns {
     create virtual table t using kv_store;
