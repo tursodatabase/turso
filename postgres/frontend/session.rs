@@ -858,7 +858,8 @@ fn new_relation_in_built_in_schema_error(
             // Core's error has the engine's name of a view, such as `pg_information_schema_tables`.
             return LimboError::DuplicateTable(format!("relation \"{name}\" already exists"));
         }
-        // Another built-in schema has the name, not `schema`. Core cannot tell them apart.
+        // FIXME(pg-catalog): another built-in schema has the name, not `schema`. Core cannot tell
+        // them apart, see built_in_relation_exists.
         Err(LimboError::DuplicateTable(_)) => {}
         // The role lacks CREATE. Core's error cannot name the schema, so check_schema_privilege
         // gives the error below.
@@ -891,8 +892,11 @@ fn new_relation_in_built_in_schema_error(
     )
 }
 
-/// Whether `schema`, one of [BUILTIN_SCHEMA_NAMES], has a relation `name`. Core has all of these
-/// relations in the root namespace, so it does not know which schema they are in.
+/// Whether `schema`, one of [BUILTIN_SCHEMA_NAMES], has a relation `name`.
+///
+/// FIXME(pg-catalog): core has the relations of all these schemas in the root namespace, so this
+/// function hand-codes which schema has which names. PostgreSQL looks up the name and the schema in
+/// pg_class. A namespace in core for each built-in schema would replace this function.
 fn built_in_relation_exists(conn: &Connection, schema: &str, name: &str) -> bool {
     match schema {
         "pg_catalog" => conn.with_schema(turso_core::MAIN_DB_ID, |relations| {
