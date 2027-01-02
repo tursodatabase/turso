@@ -542,6 +542,14 @@ expect error {
     misuse of aggregate: sum()
 }
 
+@setup rows
+test aggregate-only-in-the-key-of-an-exists-query-is-refused {
+    SELECT EXISTS (SELECT DISTINCT ON (sum(b)) 42 FROM t);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
 test rename-column-rewrites-the-key-in-a-view {
     CREATE TABLE src(a, b);
     CREATE VIEW v AS SELECT DISTINCT ON (a) b FROM src ORDER BY a, b;
