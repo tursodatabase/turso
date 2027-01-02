@@ -449,9 +449,7 @@ expect {
 }
 
 # PostgreSQL finds the missing RETURN when the function runs, not when
-# CREATE FUNCTION compiles it. tursopg refuses the body when CREATE FUNCTION
-# runs, so the `expect @tursopg` blocks of the two tests give the message.
-@compat-gap "syntax:plpgsql-return"
+# CREATE FUNCTION compiles it.
 test trigger-function-without-return {
     CREATE TABLE t (a int);
     CREATE FUNCTION no_return() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
@@ -462,13 +460,8 @@ test trigger-function-without-return {
 expect error {
     control reached end of trigger procedure without RETURN
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a body that can end without RETURN in a PL/pgSQL function is not supported
-}
 
 # A statement that changes no row does not run the function.
-@compat-gap "syntax:plpgsql-return"
 test trigger-function-without-return-and-no-rows {
     CREATE TABLE t (a int);
     CREATE FUNCTION no_return() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
@@ -479,9 +472,29 @@ test trigger-function-without-return-and-no-rows {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a body that can end without RETURN in a PL/pgSQL function is not supported
+
+test trigger-function-with-assignment-without-return {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION no_return() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 1; END $$;
+    CREATE TRIGGER t_no_return BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION no_return();
+    INSERT INTO t VALUES (5);
+    UPDATE t SET a = 6;
+}
+@sqlstate 2F005
+expect error {
+    control reached end of trigger procedure without RETURN
+}
+
+# The assignments run before the function gets to its end.
+test trigger-function-without-return-runs-assignments {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION no_return() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 10 / NEW.a; END $$;
+    CREATE TRIGGER t_no_return BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION no_return();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 22012
+expect error {
+    division by zero
 }
 
 # The outermost block of a function has the name of the function, and not the

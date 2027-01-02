@@ -3,7 +3,7 @@
 # statements that change other rows.
 #
 # tursopg runs only trigger functions whose body assigns to columns of NEW,
-# runs RAISE EXCEPTION, and returns NEW, OLD or NULL.
+# runs IF and RAISE EXCEPTION, and returns NEW, OLD or NULL.
 # Each gap test has a `@compat-gap` label: its default `expect` block is the
 # answer of PostgreSQL 18, and its `expect @tursopg` block is the current
 # answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
@@ -1128,7 +1128,6 @@ expect @tursopg error {
 # IF
 
 # A NULL condition is not true.
-@compat-gap "syntax:plpgsql-if"
 test if-elsif-else {
     CREATE TABLE t (a int, sign text);
     CREATE FUNCTION set_sign() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1153,11 +1152,7 @@ expect {
     5|+
     |0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-if"
 test if-without-else {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_negative() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1176,11 +1171,7 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-if"
 test if-exists-subquery {
     CREATE TABLE banned (email text);
     INSERT INTO banned VALUES ('x@example.com');
@@ -1201,8 +1192,281 @@ test if-exists-subquery {
 expect error {
     email x@example\.com is banned
 }
+
+# A function that is not VOLATILE reads the tables as the statement found
+# them, so the condition of the second row does not see the first row.
+# tursopg refuses a subquery in such a function.
+@compat-gap "syntax:plpgsql-volatility"
+test if-condition-in-stable-function-reads-tables-before-statement {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_first() RETURNS trigger LANGUAGE plpgsql STABLE AS $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM t) THEN
+            RETURN NULL;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_keep_first BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_first();
+    INSERT INTO t VALUES (1), (2);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
 @sqlstate 0A000
 expect @tursopg error {
+    a subquery in trigger "t_keep_first", whose function is STABLE, is not supported
+}
+
+# A VOLATILE function, the default, sees the rows that the statement wrote.
+test if-condition-in-volatile-function-reads-rows-of-statement {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_first() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM t) THEN
+            RETURN NULL;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_keep_first BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_first();
+    INSERT INTO t VALUES (1), (2);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+}
+
+# PL/pgSQL converts a condition to boolean as it converts the value of an
+# assignment: through text when no implicit or assignment cast exists. 1 is
+# true and 0 is false.
+test if-integer-condition {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a THEN NEW.b := 'true'; ELSE NEW.b := 'not true'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1), (0), (NULL);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    0|not true
+    1|true
+    |not true
+}
+
+test if-integer-condition-that-is-not-boolean {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a THEN NEW.b := 'true'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (2);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type boolean: "2"
+}
+
+test if-text-condition {
+    CREATE TABLE t (id int, s text, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.s THEN NEW.b := 'true'; ELSE NEW.b := 'false'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (id, s) VALUES (1, 'yes'), (2, 'off'), (3, ' true ');
+    SELECT id, b FROM t ORDER BY id;
+}
+expect {
+    1|true
+    2|false
+    3|true
+}
+
+# ELSIF computes its condition only when no earlier condition is true.
+test elsif-condition-runs-after-the-earlier-conditions {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a = 0 THEN
+            NEW.b := 'zero';
+        ELSIF 10 / NEW.a > 1 THEN
+            NEW.b := 'small';
+        ELSE
+            NEW.b := 'big';
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (0), (5), (20);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    0|zero
+    5|small
+    20|big
+}
+
+test nested-if {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a > 0 THEN
+            IF NEW.a > 10 THEN
+                NEW.b := 'big';
+            ELSE
+                NEW.b := 'small';
+            END IF;
+        ELSE
+            NEW.b := 'not positive';
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (20), (5), (-5);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    -5|not positive
+    5|small
+    20|big
+}
+
+# A branch can be empty, and the statements after a RETURN do not run.
+test if-statements-after-return-do-not-run {
+    CREATE TABLE t (a int, s text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a > 100 THEN
+        ELSIF NEW.a < 0 THEN
+            RETURN NULL;
+            NEW.s := 'never';
+        ELSE
+        END IF;
+        RETURN NEW;
+        NEW.s := 'never';
+    END
+    $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1), (-1), (200);
+    SELECT a, coalesce(s, 'none') FROM t ORDER BY a;
+}
+expect {
+    1|none
+    200|none
+}
+
+# RAISE EXCEPTION ends a path as RETURN does, so the function needs no
+# RETURN after the IF.
+test if-branches-end-with-raise-and-return {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a < 0 THEN
+            RAISE EXCEPTION 'negative %', NEW.a;
+        ELSE
+            RETURN NEW;
+        END IF;
+    END
+    $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (2), (-3);
+}
+@sqlstate P0001
+expect error {
+    negative -3
+}
+
+# A BEFORE UPDATE trigger that returns OLD in a branch keeps the old row.
+test if-returns-old-in-update-trigger {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.b = 'keep' THEN
+            RETURN OLD;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_f BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    UPDATE t SET b = CASE a WHEN 1 THEN 'keep' ELSE 'new' END;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|x
+    2|new
+}
+
+test if-condition-reads-missing-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.nosuch > 0 THEN RETURN NULL; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    record "new" has no field "nosuch"
+}
+
+# PostgreSQL fails with 2F005 only when a row takes a path that gets to the
+# end of the function.
+test if-path-without-return {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a > 0 THEN RETURN NEW; END IF; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+
+# The first row ends with RETURN, and the second row gets to the end.
+test if-path-without-return-taken-by-second-row {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a > 0 THEN RETURN NEW; END IF; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1), (0);
+}
+@sqlstate 2F005
+expect error {
+    control reached end of trigger procedure without RETURN
+}
+
+# The condition is a query with FROM, which gives NULL without a row.
+@compat-gap "syntax:plpgsql-if"
+test if-condition-with-from {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a > 0 FROM t WHERE false THEN NEW.b := 'then'; ELSE NEW.b := 'else'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, b FROM t;
+}
+expect {
+    1|else
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a condition that is a query with FROM or another clause in a PL/pgSQL function is not supported
+}
+
+# In PostgreSQL, NEW is NULL in a DELETE trigger, and so is each of its
+# fields. The body of a DELETE trigger in tursopg has no NEW row.
+@compat-gap "syntax:plpgsql-if"
+test if-reads-new-in-delete-trigger {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a IS NULL THEN RETURN OLD; END IF; RETURN NULL; END $$;
+    CREATE TRIGGER t_f BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    DELETE FROM t WHERE a = 1;
+    SELECT a FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a read of NEW in BEFORE DELETE trigger "t_f" is not supported
 }
 
 # The TG_ variables

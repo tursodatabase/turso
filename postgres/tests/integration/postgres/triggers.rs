@@ -537,3 +537,38 @@ fn raise_exception_gives_its_options() {
     assert_eq!(error.detail.as_deref(), Some("a is 12"));
     assert_eq!(error.hint.as_deref(), Some("Insert nothing."));
 }
+
+/// A statement that a RAISE EXCEPTION in a branch of a trigger function fails
+/// keeps none of its rows, also the rows before the row that failed, in each
+/// journal mode.
+#[turso_macros::test(mvcc)]
+fn raise_exception_in_a_branch_undoes_the_statement(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int)",
+        "CREATE FUNCTION refuse_negative() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.a < 0 THEN \
+                 RAISE EXCEPTION 'negative %', NEW.a; \
+             END IF; \
+             RETURN NEW; \
+         END $$",
+        "CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse_negative()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let error = conn
+        .execute("INSERT INTO t VALUES (10), (11), (-12), (13)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "P0001");
+    assert_eq!(error.message, "negative -12");
+    assert_eq!(
+        query(&conn, "SELECT count(*) FROM t"),
+        [[Value::from_i64(0)]]
+    );
+    conn.execute("INSERT INTO t VALUES (10), (11)").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT count(*) FROM t"),
+        [[Value::from_i64(2)]]
+    );
+}

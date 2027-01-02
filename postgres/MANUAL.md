@@ -401,7 +401,7 @@ of tursopg, such as 700 blocks in each other, also gets `0A000`. With
 the function. tursopg needs the compiled body, so it compiles the body also
 then, and a body that does not compile gets `0A000`.
 
-The body can assign to columns of `NEW`, raise an error with
+The body can assign to columns of `NEW`, run `IF`, raise an error with
 `RAISE EXCEPTION`, and return `NEW`, `OLD` or `NULL`, and a trigger runs it
 (see `CREATE TRIGGER`):
 
@@ -423,11 +423,11 @@ through text, so `NEW.f := 1` stores `true` in a `boolean` column. Then the
 type modifier of the column applies. An assignment to a generated column has
 no effect on the row, as in PostgreSQL.
 
-PostgreSQL reports an error of an assignment, or of a parameter or an option
-of `RAISE EXCEPTION`, when a row fires the trigger, such as `42703` for a
-field that `NEW` or `OLD` does not have. tursopg reports it when it prepares
-the statement that fires the trigger, also when the statement changes no
-row.
+PostgreSQL reports an error of an assignment, of a condition of an `IF`, or
+of a parameter or an option of `RAISE EXCEPTION`, when a row fires the
+trigger, such as `42703` for a field that `NEW` or `OLD` does not have.
+tursopg reports it when it prepares the statement that fires the trigger,
+also when the statement changes no row or does not take the branch.
 
 A value finds a table without a schema by the search path, as a statement
 does. tursopg takes the search path when it prepares the statement that
@@ -463,9 +463,17 @@ checks the options after it computes all of them. So a `RAISE` with two
 mistakes, such as an option that is `NULL` before an option that divides by
 zero, can fail with a different error than in PostgreSQL.
 
+`IF condition THEN ... ELSIF condition THEN ... ELSE ... END IF` runs the
+statements of the first condition that is true. A condition that is `NULL`
+is not true, and an `ELSIF` condition is computed only when no earlier
+condition is true. A condition is converted to `boolean` as the value of an
+assignment is, so `1` is true, `0` is false, and `2` fails with `22P02`.
+A `RETURN` or a `RAISE EXCEPTION` ends the function, and the statements
+after it do not run.
+
 A statement that fires the trigger fails with `0A000` when it is prepared
-for these assignments, and for these parameters and options of
-`RAISE EXCEPTION`:
+for these assignments, for these conditions of `IF`, and for these
+parameters and options of `RAISE EXCEPTION`:
 
 - An assignment in a `DELETE` trigger. PostgreSQL gives `NEW` as a `NULL`
   row there, and an assignment makes it a row.
@@ -493,8 +501,8 @@ These are errors with SQLSTATE `0A000`:
   parameters, and `RETURNS SETOF trigger`. tursopg does not compile the body of
   such a function.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
-  statement other than an assignment, `RAISE EXCEPTION`, `RETURN NEW`,
-  `RETURN OLD` and `RETURN NULL`.
+  statement other than an assignment, `IF`, `RAISE EXCEPTION`,
+  `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
 - A `RAISE` of another level, such as `RAISE NOTICE`, because the server
   cannot send the notice. A `RAISE` of the name of a condition, such as
   `RAISE unique_violation`, because tursopg does not have the names of the
@@ -504,17 +512,15 @@ These are errors with SQLSTATE `0A000`:
   bare `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
   array, to a field of a field or to a variable, such as `TG_OP`.
-- A value of an assignment, or a parameter or an option of a `RAISE`, that
-  reads a variable other than a field of `NEW` or `OLD`, such as `TG_OP` or
-  `FOUND`, that reads the whole row `NEW` or `OLD`, a system column or a
-  parameter, or that is a query with `FROM` or another clause, such as
-  `NEW.b := v FROM t`. Also a query in the value
+- A value of an assignment, a condition of an `IF`, or a parameter or an
+  option of a `RAISE`, that reads a variable other than a field of `NEW` or
+  `OLD`, such as `TG_OP` or `FOUND`, that reads the whole row `NEW` or
+  `OLD`, a system column or a parameter, or that is a query with `FROM` or
+  another clause, such as `NEW.b := v FROM t`. Also a query in the value
   that names a table or an alias `new` or `old` in any case, a qualifier
   that differs from `new` or `old` only in case, such as `"NEW".a`, and a
   query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose
   result has a field of `NEW` or `OLD` without an alias.
-- A body that can end without `RETURN` or `RAISE EXCEPTION`. PostgreSQL
-  accepts it, and fails with `2F005` when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type
@@ -612,7 +618,9 @@ does with the row:
 `OLD` is `NULL` in an `INSERT` trigger, and `NEW` is `NULL` in a `DELETE`
 trigger. A row that the statement skips is not changed and not counted,
 and the later triggers of the row do not run. An `UPDATE` that writes the
-old row counts it, and the later triggers read the old row in `NEW`.
+old row counts it, and the later triggers read the old row in `NEW`. A row
+that gets to the end of the function without `RETURN` fails the statement
+with `2F005`.
 
 `TRUNCATE` fires no trigger, as in PostgreSQL.
 

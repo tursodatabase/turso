@@ -16,7 +16,6 @@
 
 # Keep the locked rows. The BEFORE DELETE trigger returns NULL for a locked
 # row, so the DELETE skips it, and it returns OLD for the other rows.
-@compat-gap "syntax:plpgsql-return"
 test ignore-deletes {
     CREATE TABLE settings (name text PRIMARY KEY, value text, locked boolean);
     INSERT INTO settings VALUES ('theme', 'dark', true), ('lang', 'en', false), ('tz', 'UTC', true);
@@ -34,9 +33,6 @@ test ignore-deletes {
 expect {
     theme
     tz
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # Keep the time of the last change of each row.
@@ -128,7 +124,9 @@ expect error {
 }
 
 # Refuse a row that breaks a rule, with the SQLSTATE of a CHECK constraint.
-@compat-gap "syntax:plpgsql-if"
+# tursopg does not have the names of the conditions, such as
+# check_violation.
+@compat-gap "syntax:plpgsql-raise"
 test validate-row {
     CREATE TABLE products (id int PRIMARY KEY, price numeric);
     CREATE FUNCTION check_price() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -148,6 +146,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    the option ERRCODE of RAISE with the name of a condition in a PL/pgSQL function is not supported
 }
 
 # One function sets the timestamps for INSERT and for UPDATE. Schemas often

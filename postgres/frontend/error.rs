@@ -1,6 +1,7 @@
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
 use turso_core::{
-    ConstraintKind, ConstraintViolation, DialectErrorType, ForeignKeyViolation, LimboError, Value,
+    ConstraintKind, ConstraintViolation, DialectError, DialectErrorTemplate, DialectErrorType,
+    ForeignKeyViolation, LimboError, Register, Value,
 };
 use turso_pg_parser::errcodes::*;
 use turso_pg_parser::SqlState;
@@ -85,6 +86,15 @@ impl std::fmt::Display for PgError {
 impl std::error::Error for PgError {}
 
 impl DialectErrorType for PgError {}
+
+/// An error without values, such as the error at the end of a PL/pgSQL
+/// trigger function without RETURN: a trigger body raises it as it is.
+impl DialectErrorTemplate for PgError {
+    fn fill(&self, values: &[Register]) -> DialectError {
+        assert!(values.is_empty(), "a PgError template has no values");
+        self.clone().into()
+    }
+}
 
 #[cfg(test)]
 impl PgError {

@@ -442,6 +442,28 @@ impl TyperHandle {
         }
     }
 
+    /// Calls [crate::translate::select::assign_query_value] for the one value of `plan`, the
+    /// condition of a branch of a trigger body, with the boolean type of the dialect of
+    /// `catalog` as [AssignKind::Condition]. Without a typer, the body tests the value as it is.
+    pub(super) fn assign_query_condition(
+        &self,
+        plan: &mut Plan,
+        catalog: &crate::translate::catalog::CatalogContext<'_>,
+    ) -> Result<()> {
+        let Some(typing) = &self.0 else {
+            return Ok(());
+        };
+        let target = AssignTarget {
+            column: "",
+            ty: ast::ValueType {
+                ty: ast::DialectType::plain(catalog.typer().boolean_type()),
+                collation: ast::CollationId::NONE,
+            },
+            kind: AssignKind::Condition,
+        };
+        crate::translate::select::assign_query_value(plan, &target, typing)
+    }
+
     /// Calls [crate::translate::select::assign_insert_source].
     pub(super) fn assign_insert_source(
         &self,
