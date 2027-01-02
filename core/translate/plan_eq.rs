@@ -621,6 +621,7 @@ pub(super) fn table_id_of_node(expr: &Expr) -> Option<TableInternalId> {
         Expr::Unresolved(node) => match &**node {
             Unresolved::Operator { .. }
             | Unresolved::Quantified { .. }
+            | Unresolved::QuantifiedSubLink { .. }
             | Unresolved::BooleanTest { .. }
             | Unresolved::NullIf { .. }
             | Unresolved::Coalesce(..)

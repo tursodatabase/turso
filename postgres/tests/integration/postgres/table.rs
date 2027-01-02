@@ -381,6 +381,33 @@ fn refused_drop_table_names_each_dependent() {
     }
 }
 
+/// PostgreSQL lists the dependents of every table, those of the last table first. A dependent that
+/// the statement drops too is not in the list.
+#[test]
+fn refused_drop_of_several_tables_names_the_dependents_of_each() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (a int PRIMARY KEY)",
+        "CREATE TABLE q (k text PRIMARY KEY)",
+        "CREATE TABLE uses_p (x int REFERENCES p)",
+        "CREATE TABLE uses_q (x text REFERENCES q)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let of_p = "constraint uses_p_x_fkey on table uses_p depends on table p";
+    let of_q = "constraint uses_q_x_fkey on table uses_q depends on table q";
+    for (sql, detail) in [
+        ("DROP TABLE p, q", format!("{of_q}\n{of_p}")),
+        ("DROP TABLE q, p", format!("{of_p}\n{of_q}")),
+        ("DROP TABLE p, q, uses_q", of_p.to_string()),
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "2BP01", "{error}");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()), "{sql}");
+    }
+}
+
 #[test]
 fn failed_drop_of_several_relations_drops_none() {
     let db = TempDatabase::builder().build();

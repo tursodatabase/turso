@@ -1,6 +1,7 @@
 //! Triggers that execute a PL/pgSQL function, which `pg_trigger` stores, where
 //! the behavior depends on the journal mode, on more than one connection or on
-//! the row count of a statement. The SQL behavior that PostgreSQL shares is in
+//! the row count of a statement, and the parts of an error that the sqltest
+//! runner does not compare. The SQL behavior that PostgreSQL shares is in
 //! `plpgsql/triggers.sqltest`.
 
 use super::descriptions::integrity_check;
@@ -511,4 +512,28 @@ fn an_upsert_runs_the_update_trigger_that_sets_columns(db: TempDatabase) {
     assert_eq!(rows(&conn, "SELECT a, b, c, d FROM t"), ["1|y!|20|3"]);
     assert_eq!(rows(&conn, "SELECT a FROM t WHERE c = 20"), ["1"]);
     assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+/// RAISE EXCEPTION gives the DETAIL and the HINT of its options, which the
+/// sqltest runner does not compare.
+#[test]
+fn raise_exception_gives_its_options() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int)",
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             RAISE EXCEPTION 'refused %', NEW.a \
+                 USING DETAIL = 'a is ' || NEW.a, HINT = 'Insert nothing.'; \
+         END $$",
+        "CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse()",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let error = conn.execute("INSERT INTO t VALUES (12)").unwrap_err();
+    assert_eq!(error.sqlstate, "P0001");
+    assert_eq!(error.message, "refused 12");
+    assert_eq!(error.detail.as_deref(), Some("a is 12"));
+    assert_eq!(error.hint.as_deref(), Some("Insert nothing."));
 }

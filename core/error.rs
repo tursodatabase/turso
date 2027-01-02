@@ -3,6 +3,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::storage::page_cache::CacheError;
+use crate::vdbe::Register;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintKind {
@@ -142,12 +143,18 @@ impl std::fmt::Display for DialectError {
     }
 }
 
+impl<E: DialectErrorType> From<E> for DialectError {
+    fn from(error: E) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
 /// The type of the errors that the code of a dialect raises. A dialect has one
 /// such type.
 pub trait DialectErrorType: std::error::Error + Send + Sync + Sized + 'static {
     /// The engine error that carries `self`.
     fn encode(self) -> LimboError {
-        LimboError::Dialect(DialectError(Arc::new(self)))
+        LimboError::Dialect(self.into())
     }
 
     /// The error that [`encode`](Self::encode) put into `error`. Panics if
@@ -160,6 +167,16 @@ pub trait DialectErrorType: std::error::Error + Send + Sync + Sized + 'static {
             )
         })
     }
+}
+
+/// An error of a dialect that reports values which a program computes, such as
+/// the error of a RAISE in a trigger body. The engine carries it without
+/// change, and fills it with the values when the program fails with it.
+pub trait DialectErrorTemplate: std::fmt::Debug + Send + Sync {
+    /// The error with `values`, in the order in which the program computes
+    /// them. Each one is NULL, or the text that the output function of its type
+    /// gives. A value without a type of the dialect is as it is stored.
+    fn fill(&self, values: &[Register]) -> DialectError;
 }
 
 /// A DROP that was refused because other objects depend on what it drops.

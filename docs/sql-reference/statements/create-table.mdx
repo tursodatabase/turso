@@ -245,7 +245,7 @@ CREATE TABLE order_lines (
 );
 ```
 
-`INSERT` and `UPDATE` cannot write a generated column. A generated column can read other generated columns, virtual or stored, as long as no column depends on itself. You can create an index on a generated column. A generated column cannot be part of the `PRIMARY KEY`. `PRAGMA table_info` does not show generated columns, but `PRAGMA table_xinfo` does, with `hidden` set to 2 for a virtual column and 3 for a stored column.
+`INSERT` and `UPDATE` cannot write a generated column. In the PostgreSQL frontend, they can write `DEFAULT` to it, as in PostgreSQL, and the statement computes the column. A generated column can read other generated columns, virtual or stored, as long as no column depends on itself. You can create an index on a generated column. A generated column cannot be part of the `PRIMARY KEY`. `PRAGMA table_info` does not show generated columns, but `PRAGMA table_xinfo` does, with `hidden` set to 2 for a virtual column and 3 for a stored column.
 
 ## Table Constraints
 

@@ -2140,9 +2140,8 @@ fn bind_typed_call(
         ..*scope
     };
     // The direct arguments of a WITHIN GROUP call do not decide which query computes it.
-    let direct_reads = std::cell::RefCell::new(SubqueryOuterReads::default());
     let arguments_scope = BindScope {
-        outer_reads: Some(if within_group { &direct_reads } else { &reads }),
+        outer_reads: (!within_group).then_some(&reads),
         ..parts_scope
     };
     let subqueries_before = scope
@@ -4733,7 +4732,10 @@ fn bind_subquery(
         crate::translate::select::QueryUse::Query,
     )?;
     let column_count = plan.select_result_columns().len();
-    resolver.typing.set_subquery_columns(subquery_id, &plan);
+    let calls_volatile = resolver.typing.volatile_calls() > volatile_calls_before;
+    resolver
+        .typing
+        .set_subquery_columns(subquery_id, &plan, calls_volatile);
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if is_array {
@@ -4748,6 +4750,7 @@ fn bind_subquery(
                 // The typer writes the comparison when it types the node.
                 tests: Vec::new(),
                 scan: false,
+                row_test: Default::default(),
             }
         } else {
             SubqueryType::RowValue {
@@ -4763,6 +4766,7 @@ fn bind_subquery(
             affinity_str: Arc::default(),
             tests: Vec::new(),
             scan: false,
+            row_test: Default::default(),
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.
@@ -4806,7 +4810,7 @@ fn bind_subquery(
         origin: scope.clause,
         eval_phase: scope.clause.phase_floor(),
         reads_aggregate: reads.into_inner().aggregate_owner,
-        calls_volatile: resolver.typing.volatile_calls() > volatile_calls_before,
+        calls_volatile,
         preferred_eval_after_table: None,
     });
     Ok(())
