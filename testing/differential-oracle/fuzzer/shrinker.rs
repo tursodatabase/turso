@@ -466,12 +466,13 @@ pub(crate) fn shrink(
         judge.reproduces(&script).then_some(script)
     })?;
 
-    // A lab keeps its engines for the next script when the statement only
-    // reads and the setup is the same. When the setup replays on a server,
-    // the edits of such a statement are much cheaper than the edits of the
-    // setup, so they come first: a shrink that runs out of time has a
-    // short statement at least. In other labs the setup comes first: with
-    // few rows a slow statement runs fast.
+    // A lab keeps its engines for the next script with the same setup
+    // when the statement left them as they were. When the setup replays
+    // on a server, the edits of a query are much cheaper than the edits of
+    // the setup, so they come first: a shrink that runs out of time has a
+    // short statement at least. In other labs, and for a statement that
+    // writes, the setup comes first: with few rows a slow statement runs
+    // fast.
     let statement_first = judge.lab.replays_on_a_server()
         && GeneratedStatement::replayed(&script.repro().statement).is_read_only();
     loop {

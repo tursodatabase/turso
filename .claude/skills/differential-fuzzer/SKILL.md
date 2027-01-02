@@ -311,9 +311,13 @@ After writes and DDL it compares every table and checks that tursopg has no
 orphan rows; after DDL it also compares the catalogs. Findings work as in
 SQLite mode: the run continues after a failure, each failure is shrunk,
 and a known failure file has the line `-- mode: postgres`. The shrinker
-uses one PostgreSQL database that is emptied for each attempt with another
-setup. An attempt runs on tursopg first, and it runs on PostgreSQL only
-when the result of tursopg can still be the failure. `shrink` and `check-known`
+uses one PostgreSQL database. An attempt runs on tursopg first, and it
+runs on PostgreSQL only when the result of tursopg can still be the
+failure. Attempts with the same setup run on the same tables: a
+transaction or a savepoint undoes a statement that writes or that is in
+an open transaction. The database is emptied when the setup changes and
+for each attempt of a script that names a sequence, and
+the shrunk script runs once more on an empty database. `shrink` and `check-known`
 take `--dialect postgres`. When one engine alone fails inside a transaction,
 the kind of the failure is the error, and the message also gives the
 transaction states. When a replay of a query that has a LIMIT gives other
