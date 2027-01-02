@@ -4178,4 +4178,46 @@ mod tests {
             );
         }
     }
+
+    /// Each row reads its own text, also when the value before it in the same
+    /// column was longer or was NULL.
+    #[test]
+    fn test_column_text_of_each_row_is_independent() {
+        unsafe {
+            let mut db: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"VALUES ('a longer text value'), ('b'), (NULL), (''), (x'6364'), (-9223372036854775808), (0), (2.5)"
+                        .as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            for expected in [
+                Some(c"a longer text value"),
+                Some(c"b"),
+                None,
+                Some(c""),
+                Some(c"cd"),
+                Some(c"-9223372036854775808"),
+                Some(c"0"),
+                Some(c"2.5"),
+            ] {
+                assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+                let text = sqlite3_column_text(stmt, 0);
+                let text = (!text.is_null()).then(|| std::ffi::CStr::from_ptr(text.cast()));
+                assert_eq!(text, expected);
+                let len = expected.map_or(0, |text| text.to_bytes().len());
+                assert_eq!(sqlite3_column_bytes(stmt, 0) as usize, len);
+            }
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
 }
