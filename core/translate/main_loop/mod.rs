@@ -16,7 +16,7 @@ use super::{
     order_by::sorter_insert,
     plan::{
         Aggregate, DistinctCtx, Distinctness, EvalAt, HashJoinOp, HashJoinType, InSeekSource,
-        IterationDirection, JoinOrderMember, JoinedTable, MultiIndexBranchAccess, MultiIndexScanOp,
+        IterationDirection, JoinOrderMember, JoinedTable, LoopStartInput, MultiIndexScanOp,
         NonFromClauseSubquery, Operation, QueryDestination, Scan, Search, SeekDef, SeekKey,
         SeekKeyComponent, SelectPlan, SetOperation, SubqueryEvalPhase, SubqueryState,
         TableReferences, UnmatchedRightRowsPlan, WhereTerm,
