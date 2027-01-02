@@ -234,7 +234,11 @@ impl Deref for Transaction<'_> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
-        if self.in_progress {
+        // A conflict has already rolled the transaction back. The connection
+        // must not end the next transaction in its place.
+        let is_open = self.in_progress && !self.conn.is_autocommit().unwrap_or(false);
+
+        if is_open {
             // Completing the transaction requires an HTTP request, which
             // cannot run in a synchronous drop. The connection applies the
             // drop behavior before its next statement; if the connection is
