@@ -3617,8 +3617,9 @@ impl PostgreSQLTranslator {
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
                                 // As in PostgreSQL's FigureColname, the last part of the name.
-                                // The value can be more than one table column: `i` in
-                                // `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`.
+                                // Core cannot name it from the table column that it reads: `i` in
+                                // `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`,
+                                // and a row id is not a declared column.
                                 last_string(&col_ref.fields)
                                     .map(|name| ast::As::Elided(exact_name(name)))
                             } else {

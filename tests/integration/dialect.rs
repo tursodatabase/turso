@@ -3188,7 +3188,8 @@ mod typing {
     }
 
     /// Writes a function that is the first table of a query's FROM clause as
-    /// [ast::SelectTable::RowsFrom], as a typed dialect's parser does.
+    /// [ast::SelectTable::RowsFrom], as the PostgreSQL parser does. The SQLite parser, which this
+    /// dialect uses, writes a TableCall.
     fn functions_in_from(select: &mut ast::Select) {
         let ast::OneSelect::Select {
             from: Some(from), ..

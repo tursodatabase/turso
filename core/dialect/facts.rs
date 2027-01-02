@@ -44,7 +44,9 @@ pub struct NameFacts {
     ///
     /// Example: `a (x, i) FULL JOIN b (y, i) USING (i)`. In PostgreSQL `i` is a new column, so
     /// `*` gives `i, x, y`, and `a.*` gives the column `a.i`. In SQLite it is the column of `a`
-    /// with another value, so `*` gives `x, i, y`, and `i` in `a.*` is `COALESCE(a.i, b.i)`.
+    /// with another value, so `*` gives `x, i, y`, and `i` in `a.*` is `COALESCE(a.i, b.i)` (in
+    /// SQLite 3.50; SQLite 3.54 gives `a.i`). It also decides the order of the columns of NATURAL
+    /// JOIN, and whether `*` of a parenthesized join keeps another column with the merged name.
     pub using_makes_new_column: bool,
 
     /// Whether RETURNING names the written row by the table name of the target, not by its

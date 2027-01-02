@@ -16,7 +16,8 @@ pub(crate) enum VirtualTableType {
     Pragma(PragmaVirtualTable),
     External(crate::ext::ExtensionTable),
     Internal(Arc<RwLock<dyn InternalVirtualTable>>),
-    /// A typed dialect's function call in FROM, such as `SELECT * FROM generate_series(1, 3)`.
+    /// The functions of a FROM item in PostgreSQL, such as
+    /// `SELECT * FROM ROWS FROM (generate_series(1, 3), unnest(a))`.
     Function(Arc<FunctionScan>),
 }
 
@@ -870,10 +871,13 @@ impl Drop for ExtVirtualTableCursor {
     }
 }
 
-/// A function item in FROM. The main loop evaluates the arguments of its calls, in order,
-/// ([crate::translate::plan::Scan::VirtualTable]) for each row of the tables before it.
-/// Several calls, as in `ROWS FROM (f(..), g(..))`, run side by side: a call with no more rows
-/// gives NULLs until no call has more rows.
+/// The functions of a FROM item in PostgreSQL, or one call in a select list that returns a set.
+/// SQLite's table-valued functions are the other kinds of [VirtualTableType].
+///
+/// The main loop evaluates the arguments of the calls, in order
+/// ([crate::translate::plan::Scan::VirtualTable]), for each row of the tables before it.
+/// As in PostgreSQL, several calls, as in `ROWS FROM (f(..), g(..))`, run side by side: a call
+/// with no more rows gives NULLs until no call has more rows.
 #[derive(Debug)]
 pub(crate) struct FunctionScan {
     pub(crate) calls: Vec<FunctionScanCall>,
@@ -943,8 +947,8 @@ impl FunctionScanCursor {
             let (call_args, rest) = args.split_at(call.site.arguments.len());
             args = rest;
             let rows = if call.strict && call_args.iter().any(|arg| matches!(arg, Value::Null)) {
-                // A strict function is not called with a NULL argument. A set is then empty, and
-                // a single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
+                // As in PostgreSQL, a strict function is not called with a NULL argument. A set is
+                // then empty, and a single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
                 (!call.returns_set).then(|| {
                     let nulls = vec![Value::Null; call.columns.len()];
                     Box::new(std::iter::once(Ok(IOResult::Done(nulls))))

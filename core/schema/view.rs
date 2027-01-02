@@ -201,7 +201,7 @@ fn view_source_from_select_table(
                     ..
                 }
                 | ast::SelectTable::Sub(_, source_alias) => source_alias.clone_from(alias),
-                ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+                ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
             }
             view_source_from_select_table(namespace, &source_table, schema, ctes, tables)
         }
@@ -217,7 +217,7 @@ fn view_source_from_select_table(
                 join_info: None,
             })
         }
-        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+        ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
         ast::SelectTable::TableCall(name, _, alias) => {
             let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
             let table_alias = alias

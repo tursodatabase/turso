@@ -581,7 +581,7 @@ fn check_select_table_ref(
                 check_expr(arg)?;
             }
         }
-        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+        ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
         ast::SelectTable::Select { select, .. } => {
             check_select_table_refs(select, check_qname, check_expr)?;
         }

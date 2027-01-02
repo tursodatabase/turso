@@ -500,7 +500,7 @@ mod rename_column_view {
                         db_name: None,
                     })
                 }
-                ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+                ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
             }
         }
 
@@ -1345,7 +1345,7 @@ impl<'a> TableRenameScope<'a> {
             }
             ast::SelectTable::Select { alias: None, .. } => None,
             ast::SelectTable::Sub(from, None) => self.qualifier_target_in_from_clause(from),
-            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+            ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
         }
     }
 
@@ -1523,7 +1523,7 @@ fn rewrite_select_table_entry_table_refs(
                 rewrite_expr_table_refs(arg, from_scope);
             }
         }
-        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+        ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
         ast::SelectTable::Select {
             ref mut select,
             lateral,

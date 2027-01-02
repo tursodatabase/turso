@@ -1759,7 +1759,8 @@ pub(super) fn resolve_unqualified_column(
 }
 
 /// Like [resolve_unqualified_column], but ignores the `excluded` tables. `dialect` gives the
-/// error for a name that several tables have, and None gives SQLite's error.
+/// error for a name that several tables have, and None gives SQLite's error. The result follows
+/// SQLite's rules in each dialect.
 pub(super) fn resolve_unqualified_column_except(
     tables: &[JoinedTable],
     column_name: &str,
@@ -1839,7 +1840,8 @@ pub(crate) enum ColumnLookup {
     Found(usize),
     Missing,
     /// The source has more than one column with this name. A parenthesized
-    /// join can keep a copy of the name from each joined table.
+    /// join can keep a copy of the name from each joined table. In PostgreSQL
+    /// a subquery or a function in FROM can too: `unnest(a, b)`.
     Ambiguous,
 }
 
@@ -1857,7 +1859,9 @@ pub(crate) enum ColumnLookup {
 /// SELECT a FROM (SELECT 1 AS a, 2 AS a) AS s, t3;  -- ambiguous column name: a
 /// ```
 ///
-/// Query binding and view metadata both use this, so their results agree.
+/// These are SQLite's rules. Query binding and view metadata both use them, so
+/// their results agree. Where USING makes a new column, as in PostgreSQL,
+/// binding then replaces the result with the value of that column.
 pub(crate) fn unqualified_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],

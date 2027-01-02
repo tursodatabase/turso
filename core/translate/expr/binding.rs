@@ -1470,7 +1470,7 @@ fn bind_name(
         }
         Expr::RowId { .. } => {}
         Expr::MergedColumn(_) => {
-            unreachable!("a typed statement gives the typed value of a merged column")
+            unreachable!("only SQLite has Expr::MergedColumn: a typed statement reads the value of the new column")
         }
         // A result column alias, already replaced with a copy of the column's typed value:
         // `SELECT m IS NULL AS g FROM t ORDER BY g`.
@@ -5243,10 +5243,11 @@ fn resolve_unqualified_outer_name(
     Ok(None)
 }
 
-/// The typed value of the column `name` that a join merges with USING, or None when no join of
-/// `tables` merges it. Fails when a table outside that join has the name too, because it is then
-/// ambiguous. Example: `i` in `UPDATE a SET v = 7 FROM b RIGHT JOIN d USING (i) WHERE a.v = i`,
-/// when `a` also has a column `i`.
+/// The value of the column `name` in a dialect where USING makes a new column, such as
+/// PostgreSQL. It replaces the value that SQLite's rules gave. None in SQLite, and when no join of
+/// `tables` merges the name. Fails when a table outside that join has the name too: SQLite's rules
+/// let a later RIGHT JOIN hide that table. Example: `i` in
+/// `UPDATE a SET v = 7 FROM b RIGHT JOIN d USING (i) WHERE a.v = i`, when `a` also has a column `i`.
 fn merged_using_column<'a>(
     tables: impl DoubleEndedIterator<Item = (TableInternalId, &'a Table)> + Clone,
     rules: &dyn crate::schema::ident::IdentRules,

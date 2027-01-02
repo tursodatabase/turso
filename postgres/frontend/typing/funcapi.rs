@@ -1,6 +1,6 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/fmgr/funcapi.c and src/backend/parser/parse_relation.c. See licenses/postgres-license.md.
 
-//! Port of `addRangeTableEntryForFunction`: the columns of a function call in FROM.
+//! Port of `addRangeTableEntryForFunction`: the columns of the functions of a FROM item.
 //! Example: `SELECT * FROM generate_series(1, 3) AS g` has one integer column named `g`.
 
 use turso_ast::{

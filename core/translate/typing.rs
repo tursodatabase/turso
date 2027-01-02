@@ -20,7 +20,8 @@ use crate::translate::expr::{walk_expr, WalkControl};
 use crate::Result;
 use smallvec::SmallVec;
 
-/// The statement's typer, or None for SQLite. With None, each method does nothing.
+/// The statement's typer, or None for SQLite. With None, a method does nothing or gives SQLite's
+/// result, and a method that only a typed dialect needs panics.
 /// Clones share one typer, so a forked [crate::translate::emitter::Resolver] uses it too.
 #[derive(Debug, Clone)]
 pub(crate) struct TyperHandle(Option<Rc<StatementTypingState>>);
@@ -30,6 +31,8 @@ impl TyperHandle {
     /// The typer has no clock outside [Self::with_clock].
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
         let typer = catalog.typer_if_any();
+        // The typer makes the value of a merged column, and a typed statement cannot read SQLite's
+        // Expr::MergedColumn. So the two must agree.
         assert_eq!(
             typer.is_some(),
             catalog.dialect.facts().names.using_makes_new_column,
@@ -445,8 +448,8 @@ impl TyperHandle {
         Ok(equality)
     }
 
-    /// The typed value of the column `name` that the last join that merges it gives, or None
-    /// when no join merges it or the statement has no typer.
+    /// The value of the column `name` that the last join that merges it gives, in a dialect where
+    /// USING makes a new column, such as PostgreSQL. None in SQLite, and when no join merges it.
     /// Example: `i` in `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`.
     /// Also gives the first table of the left side of that join. The tables before it are outside
     /// the join, so their columns of this name are not merged.
@@ -466,10 +469,14 @@ impl TyperHandle {
         })
     }
 
-    /// The columns that USING merges in the joins whose left side starts with `table`, in the
-    /// order of `*`. They stand before the columns of `table`. A join gives its merged columns
-    /// before all columns of its left side, so those of the last join come first.
-    /// Example: `a JOIN b USING (i) JOIN c USING (j)` gives `j, i` before the columns of `a`.
+    /// The columns that USING merges in the joins whose left side starts with `table`, in the order
+    /// of PostgreSQL's `*`. Call it only in a dialect where USING makes a new column
+    /// ([crate::dialect::NameFacts::using_makes_new_column]).
+    ///
+    /// They stand before the columns of `table`. A join gives its merged columns before all
+    /// columns of its left side, so those of the last join come first.
+    /// Example: with `a (x, i, j)`, `*` of `a JOIN b USING (i) JOIN c USING (j)` starts with
+    /// `j, i, x`. SQLite leaves the merged columns at their place in `a`, so it gives `x, i, j`.
     pub(super) fn merged_using_columns_before(
         &self,
         table: &JoinedTable,
@@ -498,8 +505,10 @@ impl TyperHandle {
     }
 
     /// Whether USING merges the column `name` of `tables[table_index]`. `*` gives the merged
-    /// column and not this one.
-    /// Example: `a, b JOIN c USING (i)` merges `b.i` and `c.i`, but not `a.i`.
+    /// column and not this one. Call it only in a dialect where USING makes a new column
+    /// ([crate::dialect::NameFacts::using_makes_new_column]).
+    /// Example: in PostgreSQL, `a, b JOIN c USING (i)` merges `b.i` and `c.i`, but not `a.i`,
+    /// because a comma starts a new join. SQLite merges `a.i` and `c.i` there.
     pub(super) fn using_merges_table_column(
         &self,
         tables: &[JoinedTable],
@@ -656,7 +665,7 @@ pub(crate) struct StatementTypingState {
     /// count. None unless the statement stores its expression text
     /// ([crate::translate::stored_names::statement_with_call_schemas]).
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
-    /// The typed value of each column that a JOIN USING merges, in the order of the joins.
+    /// The value of each column that a JOIN USING makes, in the order of the joins.
     merged_using_columns: RefCell<Vec<MergedUsingColumn>>,
     /// See [TyperHandle::volatile_calls].
     volatile_calls: Cell<usize>,
@@ -667,11 +676,13 @@ pub(crate) struct StatementTypingState {
     clock: StatementClock,
 }
 
-/// A column that a JOIN USING merges.
+/// A column that JOIN USING makes in a dialect where it is a new column
+/// ([crate::dialect::NameFacts::using_makes_new_column]). SQLite has none.
 struct MergedUsingColumn {
     /// The right table of the join.
     right_table: TableInternalId,
-    /// The first table of the left side of the join. A comma in FROM starts a new left side.
+    /// The first table of the left side of the join. In PostgreSQL a comma in FROM starts a new
+    /// left side.
     first_left_table: TableInternalId,
     /// The name in the USING list.
     name: ast::Name,

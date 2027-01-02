@@ -6207,7 +6207,7 @@ pub struct FromClauseSubquery {
 /// Name data that an outer query can use through a parenthesized join.
 #[derive(Debug, Clone)]
 pub(crate) struct ParenthesizedJoinColumn {
-    /// The name that SQLite keeps for later name binding.
+    /// The name that later name binding uses.
     pub(crate) source: ParenthesizedJoinColumnSource,
     /// The ways in which an outer query can use this column.
     pub(crate) visibility: ParenthesizedJoinColumnVisibility,
@@ -6227,7 +6227,8 @@ pub(crate) enum ParenthesizedJoinColumnVisibility {
 /// The source name of a result column from a parenthesized join.
 #[derive(Debug, Clone)]
 pub(crate) enum ParenthesizedJoinColumnSource {
-    /// SQLite inserts one name that represents all copies merged by `USING`.
+    /// The column that `USING` merges. In SQLite it stands for all merged copies. In PostgreSQL it
+    /// is a new column of the join.
     Using { column_name: String },
     /// Turso keeps these names separate because quoted names can contain dots.
     /// SQLite's dot-separated string cannot represent those names.

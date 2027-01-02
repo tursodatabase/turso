@@ -1464,8 +1464,11 @@ pub enum SelectTable {
     },
     /// subquery
     Sub(FromClause, Option<As>),
-    /// PostgreSQL's functions in FROM. No view or trigger has one: SQLite has no such syntax,
-    /// and the PostgreSQL frontend stores no query of a view or a trigger.
+    /// The functions of a FROM item in PostgreSQL. Only the PostgreSQL parser writes it.
+    ///
+    /// The code that checks or rewrites stored views and triggers never sees it. That code reads
+    /// only SQL text that the SQLite parser reads. PostgreSQL mode has no views, and it keeps a
+    /// trigger function as source text in pg_proc.
     RowsFrom(Box<RowsFrom>),
 }
 

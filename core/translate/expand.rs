@@ -1814,19 +1814,22 @@ fn add_join_group_table(
             materialized_cursor_id: None,
             cte: None,
             rules: resolver.schema().ident_rules(),
+            // PostgreSQL puts them before the first table of the join's left side.
         },
     );
+            // SQLite puts them before the table on the left of `USING`.
     joined_table.has_alias = true;
     table_references.add_joined_table(joined_table);
     Ok(())
 }
 
 /// Sets the result columns of the `SELECT *` plan of a parenthesized join to
-/// the source columns that SQLite stores for the join, and returns the output
+/// its merged columns and all its source columns, and returns the output
 /// columns of the join.
 ///
-/// A normal `SELECT *` removes duplicate `USING` columns and all rowids.
-/// SQLite keeps those values because an outer query can use qualified names.
+/// A normal `SELECT *` leaves out the source columns that `USING` merged, and
+/// all rowids. They stay here because an outer query can name them, such as
+/// `a.i`, in both dialects.
 fn parenthesized_join_output_columns(
     plan: &mut Plan,
     resolver: &Resolver,
@@ -1850,8 +1853,8 @@ fn parenthesized_join_output_columns(
             .map(|join| join.using.as_slice())
             .unwrap_or_default();
 
-        // SQLite stores one canonical value before the source columns on both
-        // sides of `USING`. Outer unqualified names find this value first.
+        // The merged columns of `USING` come before the source columns. Outer
+        // unqualified names find them first.
         let merged_columns = if using_makes_new_column {
             resolver.typing.merged_using_columns_before(source_table)
         } else {
@@ -1959,6 +1962,7 @@ fn parenthesized_join_output_columns(
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
+            // PostgreSQL keeps an unrelated source column in `*`.
                     names: row_id_names,
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
@@ -2899,8 +2903,9 @@ fn plan_join_constraint(
                             )
                         },
                     )?;
-                    // SQLite checks the right side before it checks ambiguity on the left.
-                    // This order decides which error an invalid USING clause reports.
+                    // SQLite checks the right side before it checks ambiguity on the left, and
+                    // this order decides its error. PostgreSQL's errors for a name that a side
+                    // has twice come from the check above.
                     let Some((right_col_idx, right_col)) =
                         right_table.columns().iter().enumerate().find(|(_, col)| {
                             crate::schema::ident::same(
@@ -2916,7 +2921,9 @@ fn plan_join_constraint(
                             distinct_name.as_str()
                         );
                     };
-                    // SQLite compares the new table with all earlier copies merged by USING.
+                    // SQLite compares the new table with all earlier copies merged by USING. In
+                    // PostgreSQL mode, `type_using_column` uses the value of the earlier join
+                    // instead, if that join merged the name.
                     let Some(left_column) = find_left_using_column(
                         left_tables,
                         distinct_name.as_str(),
@@ -2991,8 +2998,9 @@ fn natural_join_names(
 ) -> Vec<ast::Name> {
     let rules = resolver.schema().ident_rules();
     if resolver.facts().names.using_makes_new_column {
-        // The new columns have the order of the left side. Example: with `a (x, y)` and
-        // `b (y, x)`, `*` of `a NATURAL JOIN b` gives `x, y`.
+        // In PostgreSQL the new columns have the order of the left side. SQLite's list below has
+        // the order of the right side, which its `*` does not show. Example: with `a (x, y)` and
+        // `b (y, x)`, `*` of `a NATURAL JOIN b` gives `x, y` in both.
         let right_names = names_of_star(std::slice::from_ref(right_table), resolver);
         let mut names = names_of_star(left_tables, resolver);
         names.retain(|left| {
@@ -3019,8 +3027,8 @@ fn natural_join_names(
         .collect()
 }
 
-/// The first problem of `name` in the USING list of a join, in the order in which PostgreSQL's
-/// `transformFromClauseItem` looks for them.
+/// The first problem of `name` in the USING list of a join. Only PostgreSQL refuses these names, so
+/// this looks for them in the order of its `transformFromClauseItem`. SQLite does not call this.
 /// - `earlier_names`: the names before `name` in the list.
 /// - `left_names`, `right_names`: the names that `*` gives for each side of the join.
 fn using_column_problem(
@@ -3103,6 +3111,7 @@ fn find_left_using_column(
         |(table_index, column_index)| {
             let table = &tables[table_index];
             (table.internal_id, &table.table, column_index)
+/// PostgreSQL mode uses the result only for a column that no earlier join merged.
         },
     ))))
 }
