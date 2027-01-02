@@ -4804,7 +4804,7 @@ fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
-            ChildRowsSearch::ScanChildren,
+            ChildRowsSearch::RepairViolations,
             new_pk_start,
             None,
             database_id,

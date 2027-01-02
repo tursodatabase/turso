@@ -1,5 +1,6 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::TableInternalId;
+use crate::mvcc::database::read_set::{CommitCheck, CursorMark};
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -20,8 +21,8 @@ use crate::{
         },
         fkeys::{
             build_index_affinity_string, close_probe_cursor, emit_child_key_in_parent_form,
-            emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
+            emit_child_value_in_parent_form, emit_guarded_fk_decrement, emit_new_child_row_checks,
+            open_read_index, open_read_table, ForeignKeyActions,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -48,6 +49,20 @@ pub(super) fn emit_program_for_delete(
     program: &mut ProgramBuilder,
     mut plan: Box<DeletePlan>,
 ) -> Result<()> {
+    if plan.checks_new_child_rows_at_commit {
+        let target = plan
+            .table_references
+            .joined_tables()
+            .first()
+            .expect("DELETE always has one joined table");
+        emit_new_child_row_checks(
+            program,
+            resolver,
+            &target.table.legacy_name_ref(),
+            target.namespace,
+        )?;
+    }
+
     if !emit_clear_btree_delete(connection, resolver, program, &plan)? {
         emit_row_loop_delete(connection, resolver, program, &mut plan)?;
     }
@@ -572,7 +587,12 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     if fk_ref.parent_uses_rowid {
         // Probe parent table by rowid
         let parent_tbl = &fk_ref.parent_table;
-        let pcur = open_read_table(program, parent_tbl, database_id);
+        let pcur = open_read_table(
+            program,
+            parent_tbl,
+            database_id,
+            CursorMark::Check(CommitCheck::KeyExistence),
+        )?;
 
         // A key that is not an integer cannot match a parent rowid, so the
         // parent is missing, and NotExists jumps there too
@@ -615,7 +635,12 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
         // Probe parent unique index
         let parent_tbl = &fk_ref.parent_table;
         let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
-        let icur = open_read_index(program, idx, database_id);
+        let icur = open_read_index(
+            program,
+            idx,
+            database_id,
+            CursorMark::Check(CommitCheck::KeyExistence),
+        )?;
 
         // Build probe from current child row, in the stored form of the
         // parent columns, with the affinities of the parent index.

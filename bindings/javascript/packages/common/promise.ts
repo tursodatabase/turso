@@ -376,7 +376,11 @@ class Database {
           await db.exec("COMMIT");
           return result;
         } catch (err) {
-          await db.exec("ROLLBACK");
+          // A conflict has already rolled the transaction back. A ROLLBACK
+          // would then fail and hide `err`.
+          if (db.inTransaction) {
+            await db.exec("ROLLBACK");
+          }
           throw err;
         }
       };
@@ -440,7 +444,11 @@ class Database {
             await txn.exec("COMMIT");
             return result;
           } catch (err) {
-            await txn.exec("ROLLBACK");
+            // A conflict has already rolled the transaction back. A ROLLBACK
+            // would then fail and hide `err`.
+            if (db.inTransaction) {
+              await txn.exec("ROLLBACK");
+            }
             throw err;
           }
         } finally {
@@ -874,7 +882,9 @@ async function executeBatch(
       await runRawSql("COMMIT");
     }
   } catch (err) {
-    if (wrap) {
+    // A conflict has already rolled the transaction back. A ROLLBACK would
+    // then fail, and `err` would report a failed rollback.
+    if (wrap && native.inTransaction()) {
       try {
         await runRawSql("ROLLBACK");
       } catch (rollbackError) {

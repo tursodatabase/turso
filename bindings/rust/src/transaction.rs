@@ -163,27 +163,13 @@ impl Transaction<'_> {
     /// A convenience method which consumes and commits a transaction.
     #[inline]
     pub async fn commit(mut self) -> Result<()> {
-        self._commit().await
-    }
-
-    #[inline]
-    async fn _commit(&mut self) -> Result<()> {
-        self.conn.execute("COMMIT", ()).await?;
-        self.in_progress = false;
-        Ok(())
+        self.commit_or_rollback().await
     }
 
     /// A convenience method which consumes and rolls back a transaction.
     #[inline]
     pub async fn rollback(mut self) -> Result<()> {
         self._rollback().await
-    }
-
-    #[inline]
-    async fn _rollback(&mut self) -> Result<()> {
-        self.conn.execute("ROLLBACK", ()).await?;
-        self.in_progress = false;
-        Ok(())
     }
 
     /// Consumes the transaction, committing or rolling back according to the
@@ -202,17 +188,48 @@ impl Transaction<'_> {
             return Ok(());
         }
         match self.drop_behavior() {
-            DropBehavior::Commit => {
-                if (self._commit().await).is_err() {
-                    self._rollback().await
-                } else {
-                    Ok(())
-                }
-            }
+            DropBehavior::Commit => self.commit_or_rollback().await,
             DropBehavior::Rollback => self._rollback().await,
             DropBehavior::Ignore => Ok(()),
             DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
         }
+    }
+
+    #[inline]
+    async fn commit_or_rollback(&mut self) -> Result<()> {
+        let Err(error) = self._commit().await else {
+            return Ok(());
+        };
+
+        // A conflict has already rolled the transaction back. Other
+        // errors, such as a deferred foreign key violation, leave it
+        // open.
+        if !self.conn.is_autocommit()? {
+            self.drop_behavior = DropBehavior::Rollback;
+
+            // The caller needs the error of the COMMIT. If the ROLLBACK
+            // fails too, the connection runs it again before its next
+            // statement and returns its error there.
+            if self._rollback().await.is_err() {
+                return Err(error);
+            }
+        }
+
+        Err(error)
+    }
+
+    #[inline]
+    async fn _commit(&mut self) -> Result<()> {
+        self.conn.execute("COMMIT", ()).await?;
+        self.in_progress = false;
+        Ok(())
+    }
+
+    #[inline]
+    async fn _rollback(&mut self) -> Result<()> {
+        self.conn.execute("ROLLBACK", ()).await?;
+        self.in_progress = false;
+        Ok(())
     }
 }
 
@@ -228,7 +245,11 @@ impl Deref for Transaction<'_> {
 impl Drop for Transaction<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.in_progress {
+        // A conflict has already rolled the transaction back. The connection
+        // must not end the next transaction in its place.
+        let is_open = self.in_progress && !self.conn.is_autocommit().unwrap_or(false);
+
+        if is_open {
             self.conn
                 .dangling_tx
                 .store(self.drop_behavior(), Ordering::SeqCst);

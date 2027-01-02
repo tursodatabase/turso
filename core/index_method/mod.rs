@@ -1,3 +1,4 @@
+use crate::mvcc::database::read_set::CursorMark;
 use std::sync::{Arc, Weak};
 
 use crate::ast;
@@ -744,6 +745,7 @@ fn promote_to_mvcc_cursor(
         root_page,
         cursor_type,
         cursor,
+        CursorMark::TransactionDefault,
     )?))
 }
 

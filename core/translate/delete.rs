@@ -1,5 +1,6 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
+use crate::mvcc::database::read_set::CursorMark;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
@@ -285,7 +286,14 @@ pub(super) fn emit_delete_of_dropped_table(
         // statement counted violations for the keys of this table, and only
         // its rows from a time with foreign keys off stand in the way.
         if is_referenced {
-            let cursor_id = open_read_table(program, &btree, namespace.database_id);
+            // DROP TABLE takes the exclusive lock, so COMMIT checks none of its
+            // reads.
+            let cursor_id = open_read_table(
+                program,
+                &btree,
+                namespace.database_id,
+                CursorMark::TransactionDefault,
+            )?;
             let is_empty = program.allocate_label();
             program.emit_insn(Insn::Rewind {
                 cursor_id,
@@ -553,10 +561,11 @@ fn prepare_delete_plan(
         }
         Command::Select | Command::Insert | Command::Update | Command::Delete => true,
     };
-    let checks_fks = runs_fk_actions
-        && btree_table_for_triggers
-            .as_ref()
-            .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
+    let has_fks = btree_table_for_triggers
+        .as_ref()
+        .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
+
+    let checks_fks = runs_fk_actions && has_fks;
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.
@@ -592,6 +601,7 @@ fn prepare_delete_plan(
         safety,
         checks_fks,
         fires_triggers: has_delete_triggers,
+        checks_new_child_rows_at_commit: !runs_fk_actions && has_fks,
     };
 
     if delete_plan.safety.requires_stable_write_set() {

@@ -1,3 +1,4 @@
+mod attached_commit;
 mod busy_log_storage;
 mod checkpoint;
 mod concurrent_inserts;
@@ -6,6 +7,7 @@ mod concurrent_inserts;
 mod cost_scaling;
 mod cursor_yield_sweep;
 mod database;
+mod foreign_key_reads;
 mod group_commit;
 mod hermitage;
 mod logical_log;

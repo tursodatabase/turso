@@ -216,9 +216,10 @@ pub(crate) struct DecodedBatch {
 /// stops at the first failure. With `wrap` set, the statements are
 /// additionally surrounded by `BEGIN <behavior>`, a `COMMIT` gated on the
 /// last statement succeeding, and a `ROLLBACK` gated on `BEGIN` having
-/// succeeded and `COMMIT` not having succeeded. The extra ok(BEGIN) guard
-/// prevents the ROLLBACK from aborting a transaction the caller opened on
-/// the stream out of band.
+/// succeeded, `COMMIT` not having succeeded, and a transaction still being
+/// open on the stream (a conflict has already rolled the transaction back).
+/// The extra ok(BEGIN) guard prevents the ROLLBACK from aborting a
+/// transaction the caller opened on the stream out of band.
 pub(crate) fn build_batch(
     stmts: Vec<Stmt>,
     wrap: Option<TransactionBehavior>,
@@ -258,6 +259,9 @@ pub(crate) fn build_batch(
                         cond: Box::new(BatchCond::Ok {
                             step: commit as u32,
                         }),
+                    },
+                    BatchCond::Not {
+                        cond: Box::new(BatchCond::IsAutocommit),
                     },
                 ],
             }),
@@ -514,6 +518,7 @@ mod tests {
                 "conds": [
                     {"type": "ok", "step": 0},
                     {"type": "not", "cond": {"type": "ok", "step": 3}},
+                    {"type": "not", "cond": {"type": "is_autocommit"}},
                 ],
             })
         );

@@ -1,13 +1,15 @@
 //! CodSpeed memory benchmarks of the memory that open databases, connections,
-//! prepared statements, sorted rows and joined rows keep. Each benchmark keeps
-//! `count` databases, connections, statements, sorted rows or joined rows in
-//! memory at the same time, so its peak memory grows with `count` times the
-//! memory of one of them. `schema_tables` opens one database that has `count`
-//! tables. `value_lists` prepares statements that have a list of `count`
-//! values. `written_pages` and `large_row_writes` show how many copies of the
-//! pages of a transaction and of a large row a write keeps. `pushed_rows` and
-//! `pushed_blob` show the same for the rows that a sync push sends. The
-//! database files are made before the measurement.
+//! prepared statements, sorted rows, joined rows and foreign key reads keep.
+//! Each benchmark keeps `count` databases, connections, statements, sorted
+//! rows, joined rows or foreign key reads in memory at the same time, so its
+//! peak memory grows with `count` times the memory of one of them.
+//!
+//! `schema_tables` opens one database that has `count` tables. `value_lists`
+//! prepares statements that have a list of `count` values. `written_pages` and
+//! `large_row_writes` show how many copies of the pages of a transaction and of
+//! a large row a write keeps. `pushed_rows` and `pushed_blob` show the same for
+//! the rows that a sync push sends. The database files are made before the
+//! measurement.
 
 use divan::{Bencher, black_box};
 use memory_benchmark::footprint::{DatabaseFiles, FootprintFixture};
@@ -36,6 +38,9 @@ const SPILLED_SORTED_ROWS: &[usize] = &[100_000];
 
 /// Row count of each table that `joined_rows` joins.
 const JOINED_ROWS: &[usize] = &[10_000];
+
+/// Row count of the table whose keys `foreign_key_reads` reads.
+const FOREIGN_KEY_READS: &[usize] = &[10_000];
 
 /// Page counts of the transactions of `written_pages`. All the pages of the
 /// first one fit in the page cache (2,000 pages), and those of the second one
@@ -218,6 +223,25 @@ fn pushed_blob(bencher: Bencher, size: &usize) {
     bencher
         .with_inputs(|| SyncPushFixture::with_blob(*size).unwrap())
         .bench_local_refs(|fixture| fixture.push().unwrap());
+}
+
+#[turso_macros::divan_bench_single_call(args = FOREIGN_KEY_READS, sample_size = 1)]
+fn foreign_key_reads(bencher: Bencher, count: &usize) {
+    let count = *count;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    bencher
+        .with_inputs(|| {
+            let path = format!("{}.db", temp_path("foreign-key-reads"));
+
+            rt.block_on(FootprintFixture::with_parent_rows(&path, count))
+                .unwrap()
+        })
+        .bench_local_refs(|fixture| {
+            black_box(rt.block_on(fixture.read_parent_rows()).unwrap());
+        });
 }
 
 fn benchmark(

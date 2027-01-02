@@ -263,6 +263,7 @@ fn to_sqlite_error(e: turso_core::LimboError) -> napi::Error<String> {
 fn sqlite_result_code_name(code: i32) -> &'static str {
     match code {
         275 => "SQLITE_CONSTRAINT_CHECK",
+        517 => "SQLITE_BUSY_SNAPSHOT",
         787 => "SQLITE_CONSTRAINT_FOREIGNKEY",
         1299 => "SQLITE_CONSTRAINT_NOTNULL",
         1555 => "SQLITE_CONSTRAINT_PRIMARYKEY",

@@ -2493,6 +2493,20 @@ pub enum Insn {
         source_reg: usize,
         dest: usize,
     },
+
+    /// Make COMMIT fail with a read-write conflict when another transaction
+    /// gives a row of the table of `cursor_id` a key, with an INSERT or an
+    /// UPDATE. The key is in the registers from `key_start_reg`, one value for
+    /// each of `columns`. With no `columns`, each new row has the key. See
+    /// `NewRowCheck` in `mvcc::database::read_set`.
+    ///
+    /// The instruction itself reads no row. It does nothing when COMMIT does
+    /// not check the reads of the transaction.
+    CheckNewRowsAtCommit {
+        cursor_id: CursorID,
+        key_start_reg: usize,
+        columns: Box<[crate::mvcc::database::read_set::NewRowCheckColumn]>,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2736,6 +2750,7 @@ impl InsnVariants {
             InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
             InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
             InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
+            InsnVariants::CheckNewRowsAtCommit => execute::op_check_new_rows_at_commit,
         }
     }
 }

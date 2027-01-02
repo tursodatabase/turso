@@ -40,6 +40,18 @@ copy outright. Last-current reclaim is **idle-only** on both Passive and
 Truncate. Under load, Rule 2 still reclaims superseded history; sole currents
 wait for quiescence.
 
+## What COMMIT needs from GC
+
+The readers are not the only users of old versions. When a transaction commits, it can
+check that what it read did not change after its snapshot (see
+[Foreign Key Reads](FOREIGN_KEY_READS.md)). This check reads only the versions in memory.
+So GC keeps each version that began or ended after the `begin_ts` of an open transaction,
+also a version that no snapshot can see. An example is a row that was inserted and deleted
+while the transaction was open: no reader needs it, but it is a change.
+
+Do not remove such versions to save memory. COMMIT would then miss a conflict, and no error
+would show it.
+
 ## Why Rule 3 is idle-only
 
 A dual-cursor scan reads the SkipMap and the B-tree at different moments.

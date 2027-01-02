@@ -84,10 +84,35 @@ impl<State: StateTransition> StateMachine<State> {
         }
     }
 
+    /// Steps until `reached` is true for the state, or until the state machine
+    /// is done. Does nothing when one of the two is already so.
+    pub(crate) fn step_until(
+        &mut self,
+        context: &State::Context,
+        reached: impl Fn(&State) -> bool,
+    ) -> IOResultOr<()> {
+        while !self.is_finalized && !reached(&self.state) {
+            match self.state.step(context)? {
+                TransitionResult::Io(io) => return Ok(IOResult::IO(io)),
+                TransitionResult::Continue => {}
+                TransitionResult::Done(_) => {
+                    assert!(self.state.is_finalized());
+                    self.is_finalized = true;
+                }
+            }
+        }
+
+        Ok(IOResult::Done(()))
+    }
+
     pub(crate) fn finalize(&mut self, context: &State::Context) -> Result<()> {
         self.state.finalize(context)?;
         self.is_finalized = true;
         Ok(())
+    }
+
+    pub(crate) fn inner(&self) -> &State {
+        &self.state
     }
 
     pub(crate) fn inner_mut(&mut self) -> &mut State {

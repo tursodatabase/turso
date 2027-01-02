@@ -2024,6 +2024,291 @@ async fn query_i64(conn: &turso::Connection, sql: &str) -> i64 {
     row.get::<i64>(0).unwrap()
 }
 
+/// A COMMIT that conflicts has already rolled the transaction back. The
+/// application must see the conflict and not the error of a second rollback,
+/// and it must be able to run the transaction again on the same connection.
+#[tokio::test]
+async fn test_transaction_can_run_again_after_its_commit_conflicts() {
+    use turso::transaction::{DropBehavior, TransactionBehavior};
+
+    let (db, _dir) = setup_mvcc_db_with_options(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1), (2), (3);",
+    )
+    .await;
+    let mut conn = db.connect().unwrap();
+    conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+    let other = db.connect().unwrap();
+
+    for (parent, ends_with_finish) in [(1, false), (2, true)] {
+        let mut tx = conn
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
+            .await
+            .unwrap();
+        tx.execute("INSERT INTO child VALUES (10, ?1)", (parent,))
+            .await
+            .unwrap();
+        other
+            .execute("DELETE FROM parent WHERE id = ?1", (parent,))
+            .await
+            .unwrap();
+        let result = if ends_with_finish {
+            tx.set_drop_behavior(DropBehavior::Commit);
+            tx.finish().await
+        } else {
+            tx.commit().await
+        };
+        assert!(
+            matches!(result, Err(Error::BusySnapshot(_))),
+            "finish {ends_with_finish}: {result:?}"
+        );
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Concurrent)
+        .await
+        .unwrap();
+    tx.execute("INSERT INTO child VALUES (10, 3)", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(query_i64(&conn, "SELECT parent_id FROM child").await, 3);
+}
+
+#[tokio::test]
+async fn transaction_that_conflicted_does_not_end_the_next_one() {
+    use turso::transaction::TransactionBehavior;
+
+    let (db, _dir) = setup_mvcc_db_with_options(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1), (2);",
+    )
+    .await;
+    let mut conn = db.connect().unwrap();
+    conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Concurrent)
+        .await
+        .unwrap();
+    tx.execute("INSERT INTO child VALUES (10, 1)", ())
+        .await
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM parent WHERE id = 1", ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap_err();
+
+    let mut begin = conn.prepare("BEGIN CONCURRENT").await.unwrap();
+    begin.execute(()).await.unwrap();
+    conn.execute("INSERT INTO child VALUES (20, 2)", ())
+        .await
+        .unwrap();
+    assert!(!conn.is_autocommit().unwrap());
+    conn.execute("ROLLBACK", ()).await.unwrap();
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
+}
+
+#[tokio::test]
+async fn finish_returns_the_error_of_a_failed_commit() {
+    use turso::transaction::DropBehavior;
+
+    let mut conn = Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .await
+    .unwrap();
+
+    let mut tx = conn.transaction().await.unwrap();
+    tx.execute("INSERT INTO child VALUES (99)", ())
+        .await
+        .unwrap();
+    tx.set_drop_behavior(DropBehavior::Commit);
+    let result = tx.finish().await;
+
+    assert!(matches!(result, Err(Error::Constraint(_))), "{result:?}");
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
+}
+
+#[tokio::test]
+async fn commit_rolls_back_when_commit_leaves_transaction_open() {
+    use turso::transaction::DropBehavior;
+
+    let mut conn = Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .await
+    .unwrap();
+
+    for drop_behavior in [
+        DropBehavior::Rollback,
+        DropBehavior::Commit,
+        DropBehavior::Panic,
+    ] {
+        let mut tx = conn.transaction().await.unwrap();
+        tx.set_drop_behavior(drop_behavior);
+        tx.execute("INSERT INTO child VALUES (99)", ())
+            .await
+            .unwrap();
+        let result = tx.commit().await;
+
+        assert!(
+            matches!(result, Err(Error::Constraint(_))),
+            "{drop_behavior:?}: {result:?}"
+        );
+        assert!(conn.is_autocommit().unwrap(), "{drop_behavior:?}");
+        assert_eq!(
+            query_i64(&conn, "SELECT count(*) FROM child").await,
+            0,
+            "{drop_behavior:?}"
+        );
+    }
+
+    // Dropping a Transaction with DropBehavior::Commit whose deferred COMMIT
+    // fails surfaces the commit error on the next statement and rolls back the
+    // failed transaction so subsequent statements succeed in autocommit mode.
+    {
+        let mut tx = conn.transaction().await.unwrap();
+        tx.set_drop_behavior(DropBehavior::Commit);
+        tx.execute("INSERT INTO child VALUES (99)", ())
+            .await
+            .unwrap();
+    }
+    let deferred_err = conn.execute("SELECT 1", ()).await;
+    assert!(
+        matches!(deferred_err, Err(Error::Constraint(_))),
+        "{deferred_err:?}"
+    );
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM child").await, 0);
+}
+
+#[tokio::test]
+async fn dropped_transaction_is_handled_by_prepared_statements_prepare_and_clones() {
+    let mut conn = Builder::new_local(":memory:")
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap();
+    conn.execute("CREATE TABLE items(x INTEGER)", ())
+        .await
+        .unwrap();
+
+    // 1. Pre-prepared Statement::execute rolls back a dropped Transaction
+    //    first.
+    let mut insert_stmt = conn.prepare("INSERT INTO items VALUES (?1)").await.unwrap();
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("INSERT INTO items VALUES (1)", ())
+            .await
+            .unwrap();
+    }
+    insert_stmt.execute((2,)).await.unwrap();
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT sum(x) FROM items").await, 2);
+
+    // 2. Pre-prepared Statement::query rolls back a dropped Transaction first.
+    let mut count_stmt = conn.prepare("SELECT count(*) FROM items").await.unwrap();
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("INSERT INTO items VALUES (10)", ())
+            .await
+            .unwrap();
+    }
+    let mut rows = count_stmt.query(()).await.unwrap();
+    let count = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+    drop(rows);
+    assert_eq!(count, 1);
+    assert!(conn.is_autocommit().unwrap());
+
+    // 3. Connection::prepare and prepare_cached roll back a dropped Transaction
+    // before compiling against uncommitted DDL.
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("CREATE TABLE dropped_ddl(x INTEGER)", ())
+            .await
+            .unwrap();
+    }
+    assert!(conn.prepare("SELECT x FROM dropped_ddl").await.is_err());
+    assert!(conn.is_autocommit().unwrap());
+
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("CREATE TABLE dropped_cached_ddl(x INTEGER)", ())
+            .await
+            .unwrap();
+    }
+    assert!(conn
+        .prepare_cached("SELECT x FROM dropped_cached_ddl")
+        .await
+        .is_err());
+    assert!(conn.is_autocommit().unwrap());
+
+    // 4. A Connection cloned before the Transaction was created shares
+    // dangling_tx and rolls back the dropped Transaction before running.
+    let cloned = conn.clone();
+    {
+        let tx = conn.transaction().await.unwrap();
+        tx.execute("INSERT INTO items VALUES (100)", ())
+            .await
+            .unwrap();
+    }
+    cloned
+        .execute("INSERT INTO items VALUES (3)", ())
+        .await
+        .unwrap();
+    assert!(conn.is_autocommit().unwrap());
+    assert_eq!(query_i64(&conn, "SELECT sum(x) FROM items").await, 5);
+}
+
+/// The COMMIT of a batch fails while another connection holds the exclusive
+/// lock. The error of the batch is that conflict.
+#[tokio::test]
+async fn test_transactional_batch_returns_the_conflict_of_its_commit() {
+    use turso::transaction::TransactionBehavior;
+
+    let (db, _dir) = setup_mvcc_db_with_options("CREATE TABLE t(x INTEGER)").await;
+    let conn = db.connect().unwrap();
+    let other = db.connect().unwrap();
+    other.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+
+    let result = conn
+        .transactional_batch(
+            [("INSERT INTO t VALUES (?1)", (1,))],
+            TransactionBehavior::Concurrent,
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Error(message)) if message == "Write-write conflict"),
+        "{result:?}"
+    );
+
+    other.execute("COMMIT", ()).await.unwrap();
+    conn.execute("INSERT INTO t VALUES (2)", ()).await.unwrap();
+    assert_eq!(query_i64(&conn, "SELECT x FROM t").await, 2);
+}
+
 #[tokio::test]
 async fn test_mvcc_reopen_rollback_does_not_reuse_restored_rowid() {
     let dir = tempdir().unwrap();

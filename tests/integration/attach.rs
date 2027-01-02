@@ -1470,3 +1470,44 @@ fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// A COMMIT writes the temp database before an attached one. When the write of
+/// the attached one fails, the temp database is committed, so its new table
+/// must stay.
+#[test]
+fn failed_commit_of_an_attached_database_keeps_a_new_temp_table() {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+    use turso_core::io::PlatformIO;
+
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(PlatformIO::new().unwrap())));
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Database::open_file_with_flags(
+        io.clone(),
+        dir.path().join("main.db").to_str().unwrap(),
+        OpenFlags::default(),
+        DatabaseOpts::new().with_attach(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap()
+    .connect(ConnectOpts::new(SessionRole::Superuser))
+    .unwrap();
+
+    for sql in [
+        format!("ATTACH '{}' AS aux", dir.path().join("aux.db").display()),
+        "CREATE TABLE aux.t(v INTEGER)".to_string(),
+        "BEGIN".to_string(),
+        "CREATE TEMP TABLE fresh(v INTEGER)".to_string(),
+        "INSERT INTO fresh VALUES (7)".to_string(),
+        "INSERT INTO aux.t VALUES (1)".to_string(),
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    io.fault_after("aux.db-wal", QueuedIoOpKind::Pwritev, 0);
+    conn.execute("COMMIT").unwrap_err();
+    io.clear_fault();
+
+    conn.execute("INSERT INTO temp.fresh VALUES (8)").unwrap();
+    conn.execute("CREATE TEMP TABLE later(v INTEGER)").unwrap();
+}

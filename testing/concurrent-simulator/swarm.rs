@@ -145,8 +145,9 @@ mod tests {
 
     use super::*;
     use crate::workloads::{
-        CurrValWorkload, DeleteWorkload, FtsMatchWorkload, IntegrityCheckWorkload, NextValWorkload,
-        SimpleInsertWorkload, SimpleSelectWorkload, WalCheckpointWorkload,
+        CurrValWorkload, DeleteWorkload, ForeignKeyCheckWorkload, FtsMatchWorkload,
+        IntegrityCheckWorkload, NextValWorkload, SimpleInsertWorkload, SimpleSelectWorkload,
+        WalCheckpointWorkload,
     };
 
     fn workloads() -> Vec<(u32, Box<dyn Workload>)> {
@@ -239,11 +240,12 @@ mod tests {
 
     #[test]
     fn only_read_workloads_that_check_results_always_stay_on() {
-        let reads: [&dyn Workload; 4] = [
+        let reads: [&dyn Workload; 5] = [
             &IntegrityCheckWorkload,
             &SimpleSelectWorkload,
             &FtsMatchWorkload,
             &CurrValWorkload,
+            &ForeignKeyCheckWorkload,
         ];
         for workload in reads {
             assert!(workload.checks_results(), "{}", workload.name());

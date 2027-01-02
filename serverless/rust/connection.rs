@@ -486,16 +486,23 @@ impl Connection {
     /// because silently losing a commit would be a durability violation.
     async fn maybe_handle_dangling_tx(&self, session: &mut Session) -> Result<()> {
         let behavior: DropBehavior = self.dangling_tx.load(Ordering::SeqCst).into();
-        let sql = match behavior {
-            DropBehavior::Ignore => return Ok(()),
-            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
-            DropBehavior::Rollback => "ROLLBACK",
-            DropBehavior::Commit => "COMMIT",
-        };
+
+        if behavior == DropBehavior::Ignore {
+            return Ok(());
+        }
+
         self.set_dangling_tx(DropBehavior::Ignore);
         if self.shared.autocommit.load(Ordering::Relaxed) {
             return Ok(());
         }
+
+        let sql = match behavior {
+            DropBehavior::Ignore => unreachable!(),
+            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+            DropBehavior::Rollback => "ROLLBACK",
+            DropBehavior::Commit => "COMMIT",
+        };
+
         let stmt = Stmt::new(sql, false);
         let results = session
             .pipeline(vec![StreamRequest::Execute { stmt }], true)
@@ -503,7 +510,22 @@ impl Connection {
         if behavior == DropBehavior::Commit {
             match results?.into_iter().next() {
                 Some(StreamResult::Ok { .. }) => {}
-                Some(StreamResult::Error { error }) => return Err(error.into()),
+                Some(StreamResult::Error { error }) => {
+                    if !self.shared.autocommit.load(Ordering::Relaxed) {
+                        let rollback = Stmt::new("ROLLBACK", false);
+
+                        if session
+                            .pipeline(vec![StreamRequest::Execute { stmt: rollback }], true)
+                            .await
+                            .is_err()
+                            || !self.shared.autocommit.load(Ordering::Relaxed)
+                        {
+                            self.set_dangling_tx(DropBehavior::Rollback);
+                        }
+                    }
+
+                    return Err(error.into());
+                }
                 None => {
                     return Err(Error::Http(
                         "missing execute result in pipeline response".to_string(),
@@ -641,5 +663,441 @@ mod tests {
                 results,
             } if matches!(*error, Error::Misuse(_)) && results.is_empty()
         ));
+    }
+
+    #[tokio::test]
+    async fn transactional_batch_skips_rollback_when_conflict_ends_transaction() {
+        let server = PipelineTestServer::start().await;
+        let conn = crate::Builder::new_remote(server.url())
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+
+        let stmt_conflict = conn
+            .transactional_batch(
+                ["INSERT_CONFLICT", "SELECT 1"],
+                TransactionBehavior::Concurrent,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(stmt_conflict, Error::BatchStatementFailed { index: 0, .. }),
+            "expected statement conflict, got {stmt_conflict:?}"
+        );
+
+        let commit_conflict = conn
+            .transactional_batch(
+                ["FAIL_COMMIT_WITH_CONFLICT"],
+                TransactionBehavior::Concurrent,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !matches!(commit_conflict, Error::BatchRollbackFailed { .. }),
+            "expected commit conflict without rollback failure, got {commit_conflict:?}"
+        );
+        assert!(conn.is_autocommit().unwrap());
+        assert!(
+            !server.executed_sql().iter().any(|sql| sql == "ROLLBACK"),
+            "no ROLLBACK should run after conflict already ended the transaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicted_transaction_drop_does_not_panic_or_end_next_transaction() {
+        let server = PipelineTestServer::start().await;
+        let mut conn = crate::Builder::new_remote(server.url())
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+
+        {
+            let mut tx = conn
+                .transaction_with_behavior(TransactionBehavior::Concurrent)
+                .await
+                .unwrap();
+            tx.set_drop_behavior(DropBehavior::Panic);
+            tx.execute("INSERT_CONFLICT", ()).await.unwrap_err();
+            assert!(tx.is_autocommit().unwrap());
+        }
+        conn.execute("SELECT 1", ()).await.unwrap();
+
+        // Even if `dangling_tx` was already armed before the server reported
+        // autocommit, `maybe_handle_dangling_tx` must not panic.
+        conn.set_dangling_tx(DropBehavior::Panic);
+        conn.execute("SELECT 1", ()).await.unwrap();
+
+        {
+            let mut tx = conn
+                .transaction_with_behavior(TransactionBehavior::Concurrent)
+                .await
+                .unwrap();
+            tx.set_drop_behavior(DropBehavior::Rollback);
+            tx.execute("INSERT_CONFLICT", ()).await.unwrap_err();
+        }
+        conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        assert!(!conn.is_autocommit().unwrap());
+        conn.execute("SELECT 1", ()).await.unwrap();
+        assert!(!conn.is_autocommit().unwrap());
+        conn.execute("ROLLBACK", ()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn commit_rolls_back_when_commit_leaves_transaction_open() {
+        let server = PipelineTestServer::start().await;
+        let mut conn = crate::Builder::new_remote(server.url())
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+
+        for drop_behavior in [
+            DropBehavior::Rollback,
+            DropBehavior::Commit,
+            DropBehavior::Panic,
+        ] {
+            let mut tx = conn.transaction().await.unwrap();
+            tx.set_drop_behavior(drop_behavior);
+            tx.execute("FAIL_COMMIT_DEFERRED_FK", ()).await.unwrap();
+            let result = tx.commit().await;
+
+            assert!(
+                matches!(result, Err(Error::Constraint(_))),
+                "{drop_behavior:?}: {result:?}"
+            );
+            assert!(conn.is_autocommit().unwrap(), "{drop_behavior:?}");
+            conn.execute("SELECT 1", ()).await.unwrap();
+        }
+
+        {
+            let mut tx = conn.transaction().await.unwrap();
+            tx.set_drop_behavior(DropBehavior::Commit);
+            tx.execute("FAIL_COMMIT_DEFERRED_FK", ()).await.unwrap();
+        }
+        let deferred_err = conn.execute("SELECT 1", ()).await;
+        assert!(
+            matches!(deferred_err, Err(Error::Constraint(_))),
+            "{deferred_err:?}"
+        );
+        assert!(conn.is_autocommit().unwrap());
+        conn.execute("SELECT 1", ()).await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct PipelineStreamState {
+        autocommit: bool,
+        fail_commit_with_conflict: bool,
+        fail_commit_keeping_tx_open: bool,
+        executed_sql: Vec<String>,
+    }
+
+    struct PipelineTestServer {
+        addr: std::net::SocketAddr,
+        state: Arc<std::sync::Mutex<PipelineStreamState>>,
+    }
+
+    impl PipelineTestServer {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::new(std::sync::Mutex::new(PipelineStreamState {
+                autocommit: true,
+                ..Default::default()
+            }));
+
+            let server_state = state.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let conn_state = server_state.clone();
+                    tokio::spawn(async move {
+                        let _ = serve_pipeline_http(stream, conn_state).await;
+                    });
+                }
+            });
+
+            Self { addr, state }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn executed_sql(&self) -> Vec<String> {
+            self.state.lock().unwrap().executed_sql.clone()
+        }
+    }
+
+    async fn serve_pipeline_http(
+        mut stream: tokio::net::TcpStream,
+        state: Arc<std::sync::Mutex<PipelineStreamState>>,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut buf = Vec::new();
+
+        loop {
+            let head_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await?;
+
+                if n == 0 {
+                    return Ok(());
+                }
+
+                buf.extend_from_slice(&chunk[..n]);
+            };
+
+            let head = String::from_utf8_lossy(&buf[..head_end]);
+            let content_length = head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, val)| val.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+
+            while buf.len() < body_start + content_length {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await?;
+
+                if n == 0 {
+                    return Ok(());
+                }
+
+                buf.extend_from_slice(&chunk[..n]);
+            }
+
+            let body: serde_json::Value =
+                serde_json::from_slice(&buf[body_start..body_start + content_length]).unwrap();
+            buf.drain(..body_start + content_length);
+
+            let response = handle_pipeline_body(&mut state.lock().unwrap(), &body);
+            let payload = serde_json::to_vec(&response).unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&payload).await?;
+        }
+    }
+
+    fn handle_pipeline_body(
+        state: &mut PipelineStreamState,
+        body: &serde_json::Value,
+    ) -> serde_json::Value {
+        let requests = body["requests"].as_array().unwrap();
+        let mut results = Vec::with_capacity(requests.len());
+
+        for req in requests {
+            match req["type"].as_str().unwrap() {
+                "execute" => {
+                    let sql = req["stmt"]["sql"].as_str().unwrap();
+
+                    match eval_sql(state, sql) {
+                        Ok(res) => results.push(serde_json::json!({
+                            "type": "ok",
+                            "response": { "type": "execute", "result": res },
+                        })),
+                        Err(err) => results.push(serde_json::json!({
+                            "type": "error",
+                            "error": err,
+                        })),
+                    }
+                }
+                "batch" => {
+                    let steps = req["batch"]["steps"].as_array().unwrap();
+                    let mut step_results = Vec::with_capacity(steps.len());
+                    let mut step_errors = Vec::with_capacity(steps.len());
+
+                    for step in steps {
+                        let should_run = step
+                            .get("condition")
+                            .is_none_or(|cond| eval_cond(cond, &step_results, &step_errors, state));
+
+                        if !should_run {
+                            step_results.push(serde_json::Value::Null);
+                            step_errors.push(serde_json::Value::Null);
+                            continue;
+                        }
+
+                        let sql = step["stmt"]["sql"].as_str().unwrap();
+
+                        match eval_sql(state, sql) {
+                            Ok(res) => {
+                                step_results.push(res);
+                                step_errors.push(serde_json::Value::Null);
+                            }
+                            Err(err) => {
+                                step_results.push(serde_json::Value::Null);
+                                step_errors.push(err);
+                            }
+                        }
+                    }
+
+                    results.push(serde_json::json!({
+                        "type": "ok",
+                        "response": {
+                            "type": "batch",
+                            "result": {
+                                "step_results": step_results,
+                                "step_errors": step_errors,
+                            },
+                        },
+                    }));
+                }
+                "get_autocommit" => {
+                    results.push(serde_json::json!({
+                        "type": "ok",
+                        "response": {
+                            "type": "get_autocommit",
+                            "is_autocommit": state.autocommit,
+                        },
+                    }));
+                }
+                "close" => {
+                    state.autocommit = true;
+                    results.push(serde_json::json!({
+                        "type": "ok",
+                        "response": { "type": "close" },
+                    }));
+                }
+                other => panic!("unexpected request type: {other}"),
+            }
+        }
+
+        serde_json::json!({
+            "baton": "test-baton",
+            "base_url": serde_json::Value::Null,
+            "results": results,
+        })
+    }
+
+    fn eval_cond(
+        cond: &serde_json::Value,
+        step_results: &[serde_json::Value],
+        step_errors: &[serde_json::Value],
+        state: &PipelineStreamState,
+    ) -> bool {
+        match cond["type"].as_str().unwrap() {
+            "ok" => {
+                let idx = cond["step"].as_u64().unwrap() as usize;
+                !step_results[idx].is_null()
+            }
+            "error" => {
+                let idx = cond["step"].as_u64().unwrap() as usize;
+                !step_errors[idx].is_null()
+            }
+            "not" => !eval_cond(&cond["cond"], step_results, step_errors, state),
+            "and" => cond["conds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| eval_cond(c, step_results, step_errors, state)),
+            "or" => cond["conds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| eval_cond(c, step_results, step_errors, state)),
+            "is_autocommit" => state.autocommit,
+            other => panic!("unexpected batch condition: {other}"),
+        }
+    }
+
+    fn eval_sql(
+        state: &mut PipelineStreamState,
+        sql: &str,
+    ) -> std::result::Result<serde_json::Value, serde_json::Value> {
+        state.executed_sql.push(sql.to_string());
+        let upper = sql.trim().to_ascii_uppercase();
+
+        if upper.starts_with("BEGIN") {
+            if !state.autocommit {
+                return Err(sql_err(
+                    "cannot start a transaction within a transaction",
+                    None,
+                ));
+            }
+
+            state.autocommit = false;
+            return Ok(empty_stmt_result());
+        }
+
+        if upper == "ROLLBACK" {
+            if state.autocommit {
+                return Err(sql_err("cannot rollback - no transaction is active", None));
+            }
+
+            state.autocommit = true;
+            state.fail_commit_with_conflict = false;
+            state.fail_commit_keeping_tx_open = false;
+            return Ok(empty_stmt_result());
+        }
+
+        if upper == "COMMIT" {
+            if state.autocommit {
+                return Err(sql_err("cannot commit - no transaction is active", None));
+            }
+
+            if state.fail_commit_with_conflict {
+                state.fail_commit_with_conflict = false;
+                state.autocommit = true;
+                return Err(sql_err("database is locked", Some("SQLITE_BUSY_SNAPSHOT")));
+            }
+
+            if state.fail_commit_keeping_tx_open {
+                state.fail_commit_keeping_tx_open = false;
+                return Err(sql_err(
+                    "FOREIGN KEY constraint failed",
+                    Some("SQLITE_CONSTRAINT_FOREIGNKEY"),
+                ));
+            }
+
+            state.autocommit = true;
+            return Ok(empty_stmt_result());
+        }
+
+        match upper.as_str() {
+            "INSERT_CONFLICT" => {
+                state.autocommit = true;
+                Err(sql_err("Write-write conflict", None))
+            }
+            "FAIL_COMMIT_WITH_CONFLICT" => {
+                state.fail_commit_with_conflict = true;
+                Ok(empty_stmt_result())
+            }
+            "FAIL_COMMIT_DEFERRED_FK" => {
+                state.fail_commit_keeping_tx_open = true;
+                Ok(empty_stmt_result())
+            }
+            _ => Ok(empty_stmt_result()),
+        }
+    }
+
+    fn empty_stmt_result() -> serde_json::Value {
+        serde_json::json!({
+            "cols": [],
+            "rows": [],
+            "affected_row_count": 0,
+            "last_insert_rowid": serde_json::Value::Null,
+        })
+    }
+
+    fn sql_err(message: &str, extended_code: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "message": message,
+            "code": extended_code.unwrap_or("SQLITE_ERROR"),
+            "extended_code": extended_code,
+        })
     }
 }

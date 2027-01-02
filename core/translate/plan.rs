@@ -1516,6 +1516,11 @@ pub(crate) struct DeletePlan {
     /// [crate::translate::emitter::delete::delete_fires_triggers]). False for
     /// a TRUNCATE: PostgreSQL never fires row triggers for TRUNCATE.
     pub(super) fires_triggers: bool,
+
+    /// Whether COMMIT checks that no other transaction added a row to a table
+    /// that references this one. True for a TRUNCATE of a table with foreign
+    /// keys, which does not check them itself.
+    pub(super) checks_new_child_rows_at_commit: bool,
 }
 
 #[derive(Debug, Clone)]

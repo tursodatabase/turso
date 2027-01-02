@@ -8,6 +8,7 @@ use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
+use crate::mvcc::database::read_set::{CursorMark, ReadTracking};
 use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
@@ -1356,6 +1357,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         index,
                         btree_cursor,
+                        program.commit_checks.mark_of(*cursor_id),
                     )?,
                     None => MvCursor::new(
                         mv_store,
@@ -1364,6 +1366,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         MvccCursorType::Table,
                         btree_cursor,
+                        program.commit_checks.mark_of(*cursor_id),
                     )?,
                 };
                 Ok(OpenedBTree::Mvcc(Box::new(
@@ -3320,7 +3323,25 @@ pub(crate) fn halt(
             connection.set_changes(state.n_change.load(Ordering::SeqCst));
             connection.add_total_changes(state.n_total_change.load(Ordering::SeqCst));
         }
+
+        stop_recording_reads(program, state);
         Ok(InsnFunctionStepResult::Done)
+    }
+}
+
+/// Ends the recording of the reads of a statement that is done. Its cursors can
+/// stay open until the application resets it, also while the
+/// transaction commits.
+fn stop_recording_reads(program: &Program, state: &mut ProgramState) {
+    for cursor_id in program.commit_checks.cursor_ids() {
+        // A check that did not run did not open its cursor.
+        let Some(cursor) = &mut state.cursors[cursor_id] else {
+            continue;
+        };
+
+        if let Some(cursor) = (cursor.as_btree_mut() as &mut dyn Any).downcast_mut::<MvCursor>() {
+            cursor.stop_recording_reads();
+        }
     }
 }
 
@@ -3851,6 +3872,7 @@ fn begin_mvcc_tx(
                 expected_schema_generation,
                 checkpoint_read_guard,
                 connection.portable_logical_changes_enabled(),
+                ReadTracking::at_begin(*mode),
             ),
         TransactionMode::Write => mv_store.begin_exclusive_tx_with_checkpoint_read_guard(
             pager.clone(),
@@ -4252,20 +4274,22 @@ fn op_transaction_inner(
 
                         let current_mv_tx = conn.get_mv_tx_for_db(*db);
                         if current_mv_tx.is_none() {
-                            // Use the same tx_mode as the main DB's active
-                            // transaction when available, so BEGIN CONCURRENT
-                            // applies to all databases uniformly — including
-                            // when the main DB has not materialized its
-                            // transaction yet and only the BEGIN CONCURRENT
-                            // flag records the intent.
-                            let effective_mode =
-                                conn.get_mv_tx().map(|(_, mode)| mode).unwrap_or_else(|| {
-                                    if conn.begin_concurrent_is_pending() {
-                                        TransactionMode::Concurrent
-                                    } else {
-                                        *tx_mode
-                                    }
-                                });
+                            // BEGIN CONCURRENT applies to all databases,
+                            // also before the main DB starts its transaction.
+                            // In other transactions, use the mode that this
+                            // statement needs, and not the mode of the main
+                            // DB. That mode can be Read, and a write in a Read
+                            // transaction takes no exclusive lock, so it could
+                            // run on an old snapshot.
+                            let is_concurrent = match conn.get_mv_tx() {
+                                Some((_, mode)) => mode == TransactionMode::Concurrent,
+                                None => conn.begin_concurrent_is_pending(),
+                            };
+                            let effective_mode = if is_concurrent {
+                                TransactionMode::Concurrent
+                            } else {
+                                *tx_mode
+                            };
                             #[cfg(any(test, injected_yields))]
                             {
                                 if let Some(IOResult::IO(io)) =
@@ -4762,8 +4786,8 @@ pub(super) fn op_auto_commit(
 
     // Drive any multi-step commit/rollback that's already in progress.
     // This handles main DB commits (Committing), attached DB commits
-    // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
-    // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
+    // (CommittingAttached) and the MVCC commits of all databases
+    // (CommittingMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
         let res = program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback);
         let res = state.done_or_suspend(res);
@@ -12407,6 +12431,10 @@ pub(super) fn op_open_write(
         let maybe_promote_to_mvcc_cursor =
             |btree_cursor: Box<BTreeCursor>, index: Option<&Index>| -> Result<OpenedBTree> {
                 if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
+                    turso_assert!(
+                        program.commit_checks.mark_of(*cursor_id) == CursorMark::TransactionDefault,
+                        "a foreign key check opens its cursors with OpenRead"
+                    );
                     let mv_store = mv_store
                         .as_ref()
                         .expect("mv_store should be Some when MVCC transaction is active")
@@ -12419,6 +12447,7 @@ pub(super) fn op_open_write(
                             root_page,
                             index,
                             btree_cursor,
+                            CursorMark::TransactionDefault,
                         )?,
                         None => MvCursor::new(
                             mv_store,
@@ -12427,6 +12456,7 @@ pub(super) fn op_open_write(
                             root_page,
                             MvccCursorType::Table,
                             btree_cursor,
+                            CursorMark::TransactionDefault,
                         )?,
                     };
                     Ok(OpenedBTree::Mvcc(Box::new(
@@ -13538,6 +13568,8 @@ pub(super) fn op_sequence_begin_inner_tx(
         None,
         CheckpointReadLockState::NotHeld,
         conn.portable_logical_changes_enabled(),
+        // A separate internal transaction, not the user's.
+        ReadTracking::Off,
     )?;
     conn.set_mv_tx_for_db(
         *db,
@@ -15220,6 +15252,9 @@ pub(super) fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
+                            // The copy reads for the same purpose as the cursor
+                            // it copies.
+                            program.commit_checks.mark_of(*original_cursor_id),
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))
@@ -16982,6 +17017,43 @@ pub(super) fn op_dialect_array_close(
     )?;
     value.check_length_limit()?;
     state.registers.set_value(*dest, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_check_new_rows_at_commit(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        CheckNewRowsAtCommit {
+            cursor_id,
+            key_start_reg,
+            columns,
+        },
+        insn
+    );
+    // Only an MVCC cursor of a transaction that checks its reads at COMMIT
+    // records the scan.
+    let cursor = get_cursor!(state, *cursor_id).as_btree_mut() as &mut dyn Any;
+
+    if let Some(cursor) = cursor
+        .downcast_mut::<MvCursor>()
+        .filter(|cursor| cursor.checks_reads_at_commit())
+    {
+        let mut key = Vec::new();
+        key.try_reserve_exact(columns.len())?;
+
+        for reg in *key_start_reg..*key_start_reg + columns.len() {
+            key.push(state.registers[reg].get_value().try_clone()?);
+        }
+
+        cursor.add_new_row_check(columns, key.into_boxed_slice());
+    }
+
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
