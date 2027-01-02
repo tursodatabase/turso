@@ -68,8 +68,8 @@ pub(super) fn translate_select(
     compile_query(query, resolver, program, connection)
 }
 
-/// Who reads the result columns of a query. This decides the type of a column that has none, such
-/// as the `NULL` in `SELECT NULL`.
+/// Who reads the result columns of a query. This decides the type of a column that has none:
+/// `SELECT NULL` returns text, but `INSERT INTO t (int_col) SELECT NULL` stores an integer NULL.
 #[derive(Clone, Copy)]
 pub(super) enum QueryUse<'a, 'c> {
     /// See [ResultListUse::Query].
@@ -1154,7 +1154,8 @@ fn bind_select_clauses(
             key.push((o.expr, o.order.unwrap_or(ast::SortOrder::Asc), o.nulls));
             order_by_errors.push(order_by_codegen_error.take());
         }
-        // SQLite and PostgreSQL bind GROUP BY after ORDER BY.
+        // SQLite and PostgreSQL bind GROUP BY after ORDER BY. So
+        // `SELECT 1 FROM t GROUP BY nosuch1 ORDER BY nosuch2` reports `nosuch2`.
         if let Some(group_by) = &mut group_by {
             bind_group_by(
                 group_by, &mut plan, &query, scope, resolver, binder, connection,
@@ -1509,7 +1510,8 @@ pub(super) fn plan_bound_select(
         let is_aggregate_query = has_group_by
             || plan.has_one_group()
             || plan.result_columns.iter().any(|c| c.contains_aggregates);
-        // Check these terms here, because an EXISTS query drops them later.
+        // DISTINCT ON cannot have an aggregate here. Check it now, because an EXISTS query
+        // drops DISTINCT ON below.
         if !is_aggregate_query {
             for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
                 if let Some(name) = first_aggregate_without_over_clause(expr, resolver)? {
@@ -1691,7 +1693,6 @@ pub(super) fn plan_bound_select(
     Ok(())
 }
 
-/// Binds the terms of GROUP BY.
 #[inline(never)]
 fn bind_group_by(
     group_by: &mut ast::GroupBy,

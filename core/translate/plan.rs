@@ -1413,9 +1413,10 @@ impl SelectPlan {
         self.table_references.joined_tables()
     }
 
-    /// Whether all rows are one group, so that the query returns one row, also for an empty table.
-    /// This is so for a query with an aggregate and no GROUP BY. In PostgreSQL it is also so for
-    /// HAVING: `SELECT 1 FROM t HAVING true`.
+    /// Whether all rows are one group. Then `SELECT count(*) FROM t` returns one row, even for an
+    /// empty table. This is so for a query with an aggregate and no GROUP BY. In PostgreSQL it is
+    /// also so for HAVING alone: `SELECT 1 FROM t HAVING true` returns one row, and `HAVING false`
+    /// returns none.
     pub(super) fn has_one_group(&self) -> bool {
         match &self.group_by {
             Some(group_by) => group_by.exprs.is_empty(),
@@ -2228,9 +2229,8 @@ pub struct TableReferences {
     records: Option<Box<ScopeRecords>>,
 }
 
-/// The records of a [TableReferences] that only scalar subqueries add. Each
-/// plan, program builder and prepared program keeps a [TableReferences], and
-/// most queries add no record, so the list is boxed at the first record.
+/// The affinities of the scalar subqueries of a [TableReferences]. They are in a
+/// box, because most queries have none.
 #[derive(Debug, Clone, Default)]
 struct ScopeRecords {
     /// The affinity of each single-column scalar subquery in this query scope.
