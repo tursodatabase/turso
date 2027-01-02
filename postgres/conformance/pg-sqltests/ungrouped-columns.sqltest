@@ -485,3 +485,30 @@ expect @tursopg {
     3
     6
 }
+
+@setup t_and_u
+test the-operator-of-any-and-all-decides-if-a-group-by-subquery-is-the-same {
+    SELECT v.a < ANY (SELECT a FROM t), count(*) FROM u v GROUP BY v.a < ANY (SELECT a FROM t) ORDER BY 1;
+}
+expect {
+    f|2
+    t|1
+}
+
+@setup t_and_u
+test error-ungrouped-column-any-with-another-operator-in-group-by {
+    SELECT v.a < ANY (SELECT a FROM t), count(*) FROM u v GROUP BY v.a > ANY (SELECT a FROM t);
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup t_and_u
+test error-ungrouped-column-any-is-not-all-in-group-by {
+    SELECT v.a = ANY (SELECT a FROM t), count(*) FROM u v GROUP BY v.a = ALL (SELECT a FROM t);
+}
+@sqlstate 42803
+expect error {
+    column "v\.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
