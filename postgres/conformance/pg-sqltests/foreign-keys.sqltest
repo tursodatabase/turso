@@ -967,6 +967,72 @@ test fk-generated-column-table-constraint-on-update-cascade-fails {
 @sqlstate 42601
 expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
 
+# PostgreSQL looks up the referenced table first, then the columns of the key,
+# then the referenced columns. It checks the actions of a key with a generated
+# column after them.
+test fk-missing-table-before-missing-key-column {
+    CREATE TABLE c (x int, FOREIGN KEY (zz) REFERENCES nope);
+}
+@sqlstate 42P01
+expect error {relation "nope" does not exist}
+
+test fk-add-missing-table-before-missing-key-column {
+    CREATE TABLE c (x int);
+    ALTER TABLE c ADD FOREIGN KEY (zz) REFERENCES nope;
+}
+@sqlstate 42P01
+expect error {relation "nope" does not exist}
+
+test fk-missing-key-column-before-missing-referenced-column {
+    CREATE TABLE p (a int PRIMARY KEY);
+    CREATE TABLE c (x int, FOREIGN KEY (zz) REFERENCES p (nope));
+}
+@sqlstate 42703
+expect error {column "zz" referenced in foreign key constraint does not exist}
+
+test fk-add-missing-key-column {
+    CREATE TABLE p (a int PRIMARY KEY);
+    CREATE TABLE c (x int);
+    ALTER TABLE c ADD FOREIGN KEY (zz) REFERENCES p;
+}
+@sqlstate 42703
+expect error {column "zz" referenced in foreign key constraint does not exist}
+
+test fk-first-key-fails-before-missing-column-of-second-key {
+    CREATE TABLE p (a int PRIMARY KEY);
+    CREATE TABLE c (x int, FOREIGN KEY (x) REFERENCES nope, FOREIGN KEY (zz) REFERENCES p);
+}
+@sqlstate 42P01
+expect error {relation "nope" does not exist}
+
+test fk-missing-table-before-action-on-generated-column {
+    CREATE TABLE c (x int, g int GENERATED ALWAYS AS (x + 1) STORED, FOREIGN KEY (g) REFERENCES nope ON DELETE SET NULL);
+}
+@sqlstate 42P01
+expect error {relation "nope" does not exist}
+
+test fk-missing-referenced-column-before-action-on-generated-column {
+    CREATE TABLE p (a int PRIMARY KEY);
+    CREATE TABLE c (x int, g int GENERATED ALWAYS AS (x + 1) STORED REFERENCES p (nope) ON DELETE SET NULL);
+}
+@sqlstate 42703
+expect error {column "nope" referenced in foreign key constraint does not exist}
+
+test fk-action-on-generated-column-before-number-of-columns {
+    CREATE TABLE p (a int PRIMARY KEY);
+    CREATE TABLE c (x int, g int GENERATED ALWAYS AS (x + 1) STORED, FOREIGN KEY (g, x) REFERENCES p (a) ON UPDATE CASCADE);
+}
+@sqlstate 42601
+expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
+
+test fk-add-action-on-generated-column-fails {
+    CREATE TABLE p (a int PRIMARY KEY);
+    CREATE TABLE c (x int, g int GENERATED ALWAYS AS (x + 1) STORED);
+    ALTER TABLE c ADD FOREIGN KEY (g) REFERENCES p ON DELETE SET DEFAULT;
+}
+@sqlstate 42601
+expect error {invalid ON DELETE action for foreign key constraint containing generated column}
+
 test fk-drop-unrelated-parent-column-preserves-constraint {
     CREATE TABLE p (x int, id int PRIMARY KEY);
     CREATE TABLE c (pid int REFERENCES p (id));

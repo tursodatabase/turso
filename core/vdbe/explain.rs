@@ -885,12 +885,13 @@ fn insn_to_row(
                         (0, 0, Value::build_text(""), "RAISE(IGNORE)".to_string())
                     }
                     HaltOutcome::Fail(error) => {
-                        let message_reg = match **error {
+                        let text_reg = match **error {
                             HaltError::Raise { message_reg, .. } => message_reg,
+                            HaltError::Dialect { start_reg, .. } => start_reg,
                             HaltError::Known(_) | HaltError::Constraint { .. } => 0,
                         };
                         let (p1, p4, comment) = halt_error_to_row(error);
-                        (p1, message_reg as i64, p4, comment)
+                        (p1, text_reg as i64, p4, comment)
                     }
                 };
                 ("Halt", p1, 0, p3, p4, 0, comment)
@@ -2860,13 +2861,16 @@ fn halt_error_to_row(error: &HaltError) -> (i64, Value, String) {
     let text = match error {
         HaltError::Known(error) => error.to_string(),
         HaltError::Constraint { description, .. } => description.to_string(),
-        HaltError::Raise { .. } => String::new(),
+        HaltError::Raise { .. } | HaltError::Dialect { .. } => String::new(),
     };
     let action = error.action();
     let comment = match error {
         HaltError::Raise { .. } | HaltError::Known(LimboError::Raise(..)) => {
             format!("RAISE({action})")
         }
+        HaltError::Dialect {
+            start_reg, count, ..
+        } => format!("{action} with r[{start_reg}..{}]", start_reg + count - 1),
         HaltError::Known(_) | HaltError::Constraint { .. } => action.to_string(),
     };
     (

@@ -130,3 +130,15 @@ test alter-table-checks-the-privilege-after-a-missing-primary-key {
 expect error {
     there is no primary key for referenced table "fkp_p"
 }
+
+test create-table-checks-the-privilege-before-an-action-on-a-generated-column {
+    CREATE TABLE fkp_p (a int PRIMARY KEY);
+    CREATE ROLE fkp_role_11;
+    GRANT CREATE ON SCHEMA public TO fkp_role_11;
+    SET ROLE fkp_role_11;
+    CREATE TABLE fkp_c (x int, g int GENERATED ALWAYS AS (x + 1) STORED REFERENCES fkp_p ON DELETE SET NULL);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table fkp_p
+}

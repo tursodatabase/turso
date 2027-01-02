@@ -6,7 +6,7 @@ use crate::pg_query;
 use pg_query::protobuf::{Node, SelectStmt};
 use pg_query::NodeEnum;
 
-use crate::translator::PostgreSQLTranslator;
+use crate::translator::{is_equals_any, PostgreSQLTranslator};
 use crate::ParseError;
 
 /// The text of `condition`, the `USING` or `WITH CHECK` condition of a
@@ -172,8 +172,10 @@ pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         })
 }
 
-/// Rewrites `x IN (SELECT v)` with no FROM or other clause to `x = (SELECT v)`, which the
-/// core computes once per statement. The two are equal, also for NULL. Stored text keeps IN.
+/// Rewrites `x IN (SELECT v)` and `x = ANY (SELECT v)` with no FROM or other clause to
+/// `x = (SELECT v)`, which the core computes once per statement. They are equal, also for NULL.
+/// The stored text keeps what was written. For the other operators and for ALL, the typer makes
+/// the comparison with the one value.
 pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> {
     use pg_query::protobuf::{AExpr, AExprKind, SubLink, SubLinkType};
 
@@ -181,12 +183,11 @@ pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> 
         let NodeEnum::SubLink(link) = node else {
             return;
         };
-        let is_in = link.sub_link_type() == SubLinkType::AnySublink && link.oper_name.is_empty();
         let has_one_value = matches!(
             link.subselect.as_deref().and_then(|select| select.node.as_ref()),
             Some(NodeEnum::SelectStmt(select)) if is_one_value(select)
         );
-        if !is_in || !has_one_value {
+        if !is_equals_any(link) || !has_one_value {
             return;
         }
         let scalar = SubLink {
