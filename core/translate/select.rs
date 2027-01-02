@@ -117,12 +117,12 @@ pub(super) fn compile_query(
     emit_select_plan(plan, resolver, program, connection)
 }
 
-/// Casts each value of an INSERT source to the type of its target column, with the typer.
-/// Example: `INSERT INTO t (i) SELECT 1.6` stores 2 in an int4 column.
+/// Converts each value of an INSERT source to the type of its target column.
+/// Example: `INSERT INTO t (int_col) SELECT 1.6` stores 2.
 ///
-/// The cast comes after a set operation and after DISTINCT, as in PostgreSQL: `SELECT 1.4 UNION
-/// SELECT 1.2` inserts 1 twice into an int4 column. So these sources become a subquery, and the
-/// INSERT casts the columns that it reads from there.
+/// UNION and DISTINCT run before the conversion. Example: `SELECT 1.4 UNION SELECT 1.2` stores 1
+/// two times in an integer column. So such a source becomes a FROM subquery, and the values are
+/// converted outside it.
 pub(super) fn assign_insert_source(
     source: Plan,
     target_column: InsertTargetColumn<'_, '_>,
@@ -165,7 +165,7 @@ pub(super) fn assign_insert_source(
     Ok(Plan::Select(select))
 }
 
-/// Returns a SELECT of all columns of the bound query `source`, which becomes a FROM subquery.
+/// Returns `SELECT * FROM (source)`.
 fn select_all_from(
     mut source: Plan,
     subquery_id: TableInternalId,

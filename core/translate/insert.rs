@@ -513,8 +513,8 @@ pub(super) fn bind_insert_statement(
             let plan = resolver.typing.assign_insert_source(
                 query.plan,
                 &|position| {
-                    // The row computes a generated column. The source has a NULL there, which a
-                    // domain can refuse.
+                    // The INSERT computes a generated column. The source has a NULL there, so do
+                    // not convert it: a domain can refuse NULL.
                     targets
                         .get(position)
                         .and_then(|target| target.column(&table))
@@ -2530,7 +2530,7 @@ fn bind_insert_values(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            if !is_query_source(select, resolver) {
+            if !source_is_already_typed(select, resolver) {
                 // DEFAULT is a value only in a VALUES list that is the source
                 // itself. In a compound SELECT it stays, and binding refuses it.
                 if let OneSelect::Values(values_expr) = &mut select.body.select {
@@ -2645,7 +2645,7 @@ fn bind_insert_source(
         InsertBody::DefaultValues => Ok(InsertSource::SingleRow),
         InsertBody::Select(_, _) if !multiple => Ok(InsertSource::SingleRow),
         InsertBody::Select(select, _) => {
-            let is_insert_source = !is_query_source(&select, resolver);
+            let is_insert_source = !source_is_already_typed(&select, resolver);
             Ok(InsertSource::Query(Box::new(bind_query(
                 select,
                 resolver,
@@ -2659,11 +2659,13 @@ fn bind_insert_source(
     }
 }
 
-/// Whether the values of `source` get their types before the INSERT converts them. So `'9'` is
-/// text in these sources, and DEFAULT is not a value: a set operation, a SELECT DISTINCT, and in
-/// some dialects a VALUES list with a WITH clause
-/// ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
-fn is_query_source(source: &ast::Select, resolver: &Resolver) -> bool {
+/// Returns true if the values already have a type before the INSERT converts them. Examples:
+///
+/// INSERT INTO t (int_col) SELECT '9';                  -- false: '9' becomes the integer 9
+/// INSERT INTO t (int_col) SELECT '9' UNION SELECT '8'; -- true: '9' is already text, an error
+///
+/// It is true for UNION, INTERSECT, EXCEPT and DISTINCT, and in PostgreSQL for WITH .. VALUES.
+fn source_is_already_typed(source: &ast::Select, resolver: &Resolver) -> bool {
     !source.body.compounds.is_empty()
         || match &source.body.select {
             OneSelect::Select { distinctness, .. } => matches!(
