@@ -988,7 +988,7 @@ pub(super) fn declare_recursive_cte_columns(
     initial_query: &mut Plan,
     typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
-    for select in selects_of_recursive_cte_query(initial_query) {
+    for select in initial_query.selects_mut() {
         for column in select.result_columns.iter_mut() {
             let non_recursive = column
                 .value_type
@@ -1015,7 +1015,7 @@ pub(super) fn unify_recursive_cte_columns(
         ));
     };
     let place = crate::translate::collate::unify_place(operator);
-    let mut initial = selects_of_recursive_cte_query(initial_query);
+    let mut initial = initial_query.selects_mut();
     for index in 0..recursive.result_columns.len() {
         let declared = initial[0].result_columns[index]
             .value_type
@@ -1036,25 +1036,6 @@ pub(super) fn unify_recursive_cte_columns(
         recursive.result_columns[index].value_type = Some(overall);
     }
     Ok(())
-}
-
-/// The SELECTs of a recursive CTE's initial query: the query, or each arm of a set operation.
-fn selects_of_recursive_cte_query(
-    query: &mut Plan,
-) -> Vec<&mut crate::translate::plan::SelectPlan> {
-    match query {
-        Plan::Select(select) => vec![&mut **select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter_mut()
-            .map(|(select, _)| select)
-            .chain([&mut **right_most])
-            .collect(),
-        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("the query of a recursive CTE is a SELECT")
-        }
-    }
 }
 
 /// Makes the plan of a recursive CTE from the plans of its initial and
@@ -1136,7 +1117,7 @@ fn reject_aggregates_and_windows_in_recursive_query(
     query: &mut Plan,
     resolver: &Resolver,
 ) -> Result<()> {
-    let selects = selects_of_recursive_cte_query(query);
+    let selects = query.selects_mut();
     let aggregates = selects.iter().any(|select| !select.aggregates.is_empty());
     if aggregates || selects.iter().any(|select| select.group_by.is_some()) {
         return Err(resolver
@@ -1804,6 +1785,7 @@ fn add_join_group_table(
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            row_id_column: None,
             rules: resolver.schema().ident_rules(),
         },
     );

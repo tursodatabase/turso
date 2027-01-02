@@ -6,6 +6,7 @@ use crate::ast::{
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
+use crate::translate::before_statement::TargetBeforeStatement;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -668,6 +669,13 @@ pub(super) fn compile_insert(
         |_| true,
     )?;
 
+    let mut before_statement = TargetBeforeStatement::of_statement(target, resolver);
+    if let Some(before_statement) = &mut before_statement {
+        before_statement.read_copy(&mut returning.subqueries, program, resolver)?;
+        for update in do_updates.iter_mut().flatten() {
+            update.read_copy(before_statement, program, resolver)?;
+        }
+    }
     returning.plan(program, &mut table_references, resolver)?;
     let BoundReturning {
         columns: result_columns,
@@ -1463,15 +1471,14 @@ fn emit_returning_subqueries(
             .iter_mut()
             .filter(|s| !s.has_been_evaluated())
         {
-            let rerun_for_target_scan =
-                subquery.reads_table(target_table.namespace, target_table.table.name());
+            let runs_for_each_row = subquery.runs_for_each_returned_row(target_table, resolver);
             let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
             emit_non_from_clause_subquery(
                 program,
                 resolver,
                 *subquery_plan,
                 &subquery.query_type,
-                subquery.correlated || rerun_for_target_scan,
+                runs_for_each_row,
             )?;
         }
         Ok(())

@@ -10,6 +10,7 @@ use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
+use crate::translate::before_statement::TargetBeforeStatement;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
@@ -421,10 +422,10 @@ fn prepare_update_plan(
         mut where_clause,
         where_terms_from_on,
         on_queries,
-        set_queries,
+        mut set_queries,
         where_queries,
         set_aggregates,
-        returning,
+        mut returning,
     } = bound;
     let target = &read_scope_tables.joined_tables()[0];
     let namespace = target.namespace;
@@ -432,6 +433,23 @@ fn prepare_update_plan(
     let table_name = table.legacy_name_ref();
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let is_update_from = read_scope_tables.joined_tables().len() > 1;
+    let mut before_statement = TargetBeforeStatement::of_statement(target, resolver)
+        .filter(|_| !is_internal_schema_change);
+    // A SELECT computes the SET values before the first write. UPDATE ... FROM always does
+    // this, because the row that it writes cannot read the FROM tables.
+    let selects_set_values = is_update_from
+        || before_statement
+            .as_ref()
+            .is_some_and(|before_statement| before_statement.is_read_by(&set_queries));
+    if selects_set_values {
+        for query in &mut set_queries {
+            query.origin = SubqueryOrigin::SelectList;
+        }
+    }
+    if let (Some(before_statement), Some((_, returning))) = (&mut before_statement, &mut returning)
+    {
+        before_statement.read_copy(&mut returning.subqueries, program, resolver)?;
+    }
     let mut non_from_clause_subqueries = vec![];
     let mut select_subqueries = vec![];
     if is_update_from {
@@ -452,7 +470,7 @@ fn prepare_update_plan(
     }
     plan_clause_subqueries(
         program,
-        if is_update_from {
+        if selects_set_values {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
@@ -462,7 +480,6 @@ fn prepare_update_plan(
         set_queries,
         resolver,
     )?;
-
     // Plan every written value before a later assignment can replace it.
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(assignments.len());
     for set in assignments {
@@ -489,7 +506,7 @@ fn prepare_update_plan(
     let columns = table.columns();
     plan_clause_subqueries(
         program,
-        if is_update_from {
+        if selects_set_values {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
@@ -535,8 +552,8 @@ fn prepare_update_plan(
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
     let from_tables = read_scope_tables;
 
-    let write_set_plan = if is_update_from {
-        Some(build_update_from_select(
+    let write_set_plan = if selects_set_values {
+        Some(build_set_values_select(
             program,
             resolver,
             &target_table,
@@ -549,7 +566,7 @@ fn prepare_update_plan(
     } else {
         turso_assert!(
             set_aggregates.is_empty() && select_subqueries.is_empty(),
-            "a plain UPDATE has no SELECT to compute aggregates or run subqueries"
+            "this UPDATE has no SELECT to compute aggregates or run subqueries"
         );
         None
     };
@@ -697,7 +714,6 @@ fn bind_update_clauses(
                     completion: crate::translate::expr::FinishMode::ByCaller,
                     ..where_scope.in_clause(set_origin)
                 };
-                let mut row_subqueries = Vec::new();
                 for set in &mut body.sets {
                     bind_set_expr(&mut set.expr, &mut |expr| {
                         bind_names_and_subqueries(
@@ -709,30 +725,11 @@ fn bind_update_clauses(
                             connection,
                         )
                     })?;
-                    row_subqueries.extend(set_row_subquery(set));
                     resolver.typing.assign_set_values(
                         set,
                         &read_scope_tables,
                         &*resolver.catalog.dialect,
                     )?;
-                }
-                // UPDATE ... FROM computes all values before it writes the first row.
-                if !is_update_from {
-                    let subqueries = query.subqueries.borrow();
-                    let target = &read_scope_tables.joined_tables()[0];
-                    resolver
-                        .catalog
-                        .dialect
-                        .checks()
-                        .check_set_row_subquery(&|| {
-                            Ok(set_row_subqueries_read_changed_rows(
-                                subqueries
-                                    .iter()
-                                    .filter(|s| row_subqueries.contains(&s.internal_id)),
-                                target,
-                                true,
-                            ))
-                        })?;
                 }
                 set_aggregates = query.aggregates.take();
                 set_queries = query.subqueries.take();
@@ -882,13 +879,13 @@ fn apply_update_policies(
     Ok(row_checks)
 }
 
-/// Builds the SELECT of `UPDATE ... FROM`, as SQLite's updateFromSelect does
-/// (update.c). Its result columns are the SET values and then the rowid of
-/// the target. It reads the FROM tables joined with the target, and it writes
-/// each row to a scratch table. Each SET value then reads its column of the
-/// scratch table.
+/// Builds the SELECT that computes the SET values before the first write, as
+/// SQLite's updateFromSelect does for `UPDATE ... FROM` (update.c). Its result
+/// columns are the SET values and then the rowid of the target. It reads the
+/// FROM tables, if any, joined with the target, and it writes each row to a
+/// scratch table. Each SET value then reads its column of the scratch table.
 #[expect(clippy::too_many_arguments)]
-fn build_update_from_select(
+fn build_set_values_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     target_table: &JoinedTable,
@@ -1016,40 +1013,6 @@ pub(super) fn assign_set_values(
     }
     *set.expr = Expr::Parenthesized(values.into_vec());
     Ok(())
-}
-
-/// The subquery of `SET (a, b) = (SELECT ...)`, whose value is bound.
-pub(super) fn set_row_subquery(set: &ast::Set) -> Option<ast::TableInternalId> {
-    let mut expr = set.expr.as_ref();
-    while let Expr::Parenthesized(exprs) = expr {
-        let [inner] = exprs.as_slice() else {
-            return None;
-        };
-        expr = inner;
-    }
-    if let Expr::SubqueryResult { subquery_id, .. } = expr {
-        return (set.col_names.len() > 1).then_some(*subquery_id);
-    }
-    None
-}
-
-/// Whether one of `subqueries`, each written as `SET (a, b) = (SELECT ...)`, can read rows of
-/// `target` that the statement has already changed. In a dialect that refuses this, the statement
-/// changes no other table before its last row
-/// (see [crate::dialect::ForeignKeyFacts::runs_actions_after_last_row]).
-/// - `first_run_is_before_first_write`: false for ON CONFLICT DO UPDATE, which runs a subquery at
-///   the first conflict, when earlier rows can already be inserted.
-///
-/// A subquery that reads no column of the updated row runs once. Another one runs for each row.
-pub(super) fn set_row_subqueries_read_changed_rows<'a>(
-    mut subqueries: impl Iterator<Item = &'a NonFromClauseSubquery>,
-    target: &JoinedTable,
-    first_run_is_before_first_write: bool,
-) -> bool {
-    subqueries.any(|subquery| {
-        (subquery.reads_outer_row() || !first_run_is_before_first_write)
-            && subquery.reads_table(target.namespace, target.table.name())
-    })
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.

@@ -4735,6 +4735,7 @@ impl TryClone for FromClauseSubquery {
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
             cte: self.cte,
+            row_id_column: self.row_id_column,
             rules: self.rules,
         })
     }
@@ -6165,6 +6166,9 @@ pub struct FromClauseSubquery {
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
     pub(crate) cte: Option<FromClauseSubqueryCteMetadata>,
+    /// The column with the row ids of the table that this derived table copies. None when it is
+    /// not a copy: a read of its row id then only tells whether an outer join left out the row.
+    pub(crate) row_id_column: Option<usize>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
 }

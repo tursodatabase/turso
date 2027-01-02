@@ -246,7 +246,7 @@ fn translate_expr_by_kind(
             translate_self_table_rowid_expr(program, target_register, resolver)
         }
         ast::Expr::RowId { .. } => {
-            translate_rowid_expr(program, referenced_tables, expr, target_register)
+            translate_rowid_expr(program, referenced_tables, expr, target_register, resolver)
         }
         ast::Expr::InList { .. } => {
             translate_in_list_expr(program, referenced_tables, expr, target_register, resolver)
@@ -2179,6 +2179,7 @@ fn translate_rowid_expr(
     referenced_tables: Option<&TableReferences>,
     expr: &ast::Expr,
     target_register: usize,
+    resolver: &Resolver,
 ) -> Result<usize> {
     let ast::Expr::RowId {
         database: _,
@@ -2200,7 +2201,22 @@ fn translate_rowid_expr(
         });
         return Ok(target_register);
     }
-    if let Table::FromClauseSubquery(_) = table {
+    if let Table::FromClauseSubquery(subquery) = table {
+        if let Some(column) = subquery.row_id_column {
+            let row_id = ast::Expr::Column {
+                database: None,
+                table: *table_ref_id,
+                column,
+                is_rowid_alias: false,
+            };
+            return translate_column_expr(
+                program,
+                Some(referenced_tables),
+                &row_id,
+                target_register,
+                resolver,
+            );
+        }
         emit_subquery_row_read(program, *table_ref_id, target_register);
         return Ok(target_register);
     }

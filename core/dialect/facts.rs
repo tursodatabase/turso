@@ -195,6 +195,12 @@ pub struct WriteFacts {
     /// functions are not allowed in UPDATE.
     pub update_from_set_computes_aggregates: bool,
 
+    /// Whether the subqueries of an INSERT, UPDATE or DELETE read every table as it was before the
+    /// statement. Example: with one row in `t`, `INSERT INTO t VALUES (2) RETURNING (SELECT
+    /// count(*) FROM t)` returns 1 in PostgreSQL, which runs the statement on the snapshot that it
+    /// takes at the start. SQLite has no such snapshot, and returns 2.
+    pub subqueries_read_tables_before_statement: bool,
+
     /// Whether an ON CONFLICT target names a unique index when the targets and
     /// the index keys are the same set. PostgreSQL compares the sets, as
     /// `infer_arbiter_indexes` does, so a key that repeats a column counts
@@ -334,6 +340,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Where,
         ],
         update_from_set_computes_aggregates: true,
+        subqueries_read_tables_before_statement: false,
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,

@@ -447,10 +447,6 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
-        Ok(())
-    }
-
     fn check_second_row_of_scalar_subquery(&self) -> Result<()> {
         Ok(())
     }

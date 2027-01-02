@@ -799,6 +799,27 @@ impl Plan {
         ids
     }
 
+    /// The SELECTs that this query consists of, without the SELECTs of its subqueries.
+    /// Empty for a DELETE or UPDATE.
+    pub(super) fn selects_mut(&mut self) -> Vec<&mut SelectPlan> {
+        match self {
+            Plan::Select(select) => vec![select],
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => left
+                .iter_mut()
+                .map(|(select, _)| select)
+                .chain(std::iter::once(&mut **right_most))
+                .collect(),
+            Plan::RecursiveCte(cte) => {
+                let mut selects = cte.initial_query.selects_mut();
+                selects.extend(cte.recursive_query.selects_mut());
+                selects
+            }
+            Plan::Delete(_) | Plan::Update(_) => vec![],
+        }
+    }
+
     /// Returns true if this plan or any of its subplans read from the given table.
     /// (Not for Delete/Update plans)
     fn reads_table(&self, namespace: NamespaceRef, table_name: &str) -> bool {
@@ -1374,6 +1395,39 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// The query `SELECT result_columns FROM table_references`, which joins the
+    /// tables in the order of the FROM clause.
+    pub(super) fn of_tables(
+        table_references: TableReferences,
+        result_columns: Vec<ResultSetColumn>,
+        query_destination: QueryDestination,
+    ) -> Self {
+        Self {
+            join_order: default_join_order(&table_references),
+            table_references,
+            result_columns,
+            where_clause: vec![],
+            group_by: None,
+            order_by: vec![],
+            aggregates: vec![],
+            limit: None,
+            offset: None,
+            contains_constant_false_condition: false,
+            query_destination,
+            distinctness: Distinctness::NonDistinct,
+            values: vec![],
+            window: None,
+            constant_frame_offsets: vec![],
+            non_from_clause_subqueries: vec![],
+            input_cardinality_hint: None,
+            estimated_output_rows: None,
+            estimated_cost: None,
+            simple_aggregate: None,
+            codegen_error: None,
+            bound_clauses: None,
+        }
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -1427,11 +1481,29 @@ impl SelectPlan {
     }
 }
 
+/// The join order of the tables in the order of the FROM clause.
+pub(super) fn default_join_order(table_references: &TableReferences) -> JoinOrder {
+    table_references
+        .joined_tables()
+        .iter()
+        .enumerate()
+        .map(|(i, t)| JoinOrderMember {
+            table_id: t.internal_id,
+            original_idx: i,
+            is_outer: t
+                .join_info
+                .as_ref()
+                .is_some_and(|join_info| join_info.is_outer()),
+        })
+        .collect()
+}
+
 /// Why an UPDATE/DELETE must gather target rowids first, then apply writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DmlSafetyReason {
-    /// UPDATE ... FROM computes writes from the materialized result of the FROM clause.
-    UpdateFrom,
+    /// The SET values are computed before the first write: in UPDATE ... FROM, and when a
+    /// subquery in SET must read a table as it was before the statement.
+    SetValuesBeforeWrites,
     /// Triggers exist, so we lock in target rows before writing.
     Trigger,
     /// The statement has a RETURNING clause. SQLite implements RETURNING as a
@@ -1526,8 +1598,8 @@ pub struct UpdateSetClause {
     /// the INTEGER PRIMARY KEY. Most columns are named once, so the list keeps
     /// one name inline.
     pub(super) column_names: smallvec::SmallVec<[ast::Name; 1]>,
-    /// The SET value. In UPDATE ... FROM, this reads the column of the
-    /// scratch table that the write-set SELECT fills with the value.
+    /// The SET value. If a write-set SELECT computes the value, this reads the
+    /// column of the scratch table that the SELECT fills.
     pub expr: Box<ast::Expr>,
 }
 
@@ -1554,7 +1626,8 @@ pub(super) fn update_changes_key(
     set_columns.into_iter().any(is_key) || columns_modified_by_triggers.iter().any(is_key)
 }
 
-/// The SELECT plan that is used for either a) UPDATE...FROM or b) a normal UPDATE where the write set must be prematerialized;
+/// The SELECT plan that is used for either a) an UPDATE whose SET values must be computed before
+/// the first write, as in UPDATE...FROM, or b) a normal UPDATE where the write set must be prematerialized;
 /// see [crate::translate::plan::DmlSafety].
 #[derive(Debug, Clone)]
 pub(super) struct WriteSetPlan {
@@ -2535,6 +2608,11 @@ impl TableReferences {
                     only_proves_partial_index: proves_partial_index,
                 });
         }
+    }
+
+    /// Returns a mutable reference to the [OuterQueryReference]s in the query plan.
+    pub(super) fn outer_query_refs_mut(&mut self) -> &mut [OuterQueryReference] {
+        &mut self.outer_query_refs
     }
 
     /// Returns an immutable reference to the [OuterQueryReference]s in the query plan.
@@ -3956,7 +4034,7 @@ impl JoinedTable {
         }
     }
 
-    fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
+    pub(super) fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
             && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
@@ -3983,6 +4061,7 @@ impl JoinedTable {
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            row_id_column: None,
             rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
@@ -4046,6 +4125,7 @@ impl JoinedTable {
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
                 cte,
+                row_id_column: None,
                 rules: resolver.schema().ident_rules(),
             },
         ))
@@ -5347,10 +5427,20 @@ impl NonFromClauseSubquery {
         }
     }
 
-    /// Whether the value of the bound subquery depends on a row of the enclosing query.
-    pub(super) fn reads_outer_row(&self) -> bool {
-        matches!(&self.state, SubqueryState::Unevaluated { plan: Some(plan) }
-            if plan_has_outer_scope_dependency(plan))
+    /// Whether this RETURNING subquery runs again for each row that the
+    /// statement writes to `target`, and not only for the first row. It does
+    /// when its result can change between the rows.
+    pub(super) fn runs_for_each_returned_row(
+        &self,
+        target: &JoinedTable,
+        resolver: &Resolver,
+    ) -> bool {
+        self.correlated
+            || (!resolver
+                .facts()
+                .writes
+                .subqueries_read_tables_before_statement
+                && self.reads_table(target.namespace, target.table.name()))
     }
 
     /// Returns the loop index where the subquery should be evaluated in this join order.

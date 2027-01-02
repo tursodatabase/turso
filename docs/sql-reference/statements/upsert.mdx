@@ -96,6 +96,8 @@ ON CONFLICT (sku) DO UPDATE
 
 In this example, the price is only updated if the new price is lower than the existing price.
 
+In the PostgreSQL frontend, a subquery in `DO UPDATE` sees every table as it was before the statement, as in PostgreSQL.
+
 ### Multiple ON CONFLICT Clauses
 
 An `INSERT` statement can have multiple `ON CONFLICT` clauses, each targeting a different constraint. The clauses are evaluated in order. When a constraint violation occurs, the first matching clause is used.

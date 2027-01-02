@@ -308,7 +308,6 @@ expect {
 }
 
 # In PostgreSQL the subquery reads the rows as they were before the statement.
-@compat-gap "syntax:scalar-subquery"
 @setup targets_and_sources
 test set-columns-from-other-rows-of-the-updated-table {
     UPDATE t SET (a, b) = (SELECT u.a, u.b FROM t u WHERE u.id = t.id - 1);
@@ -319,12 +318,7 @@ expect {
     2|1|a
     3|2|b
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
-}
 
-@compat-gap "syntax:scalar-subquery"
 @setup targets_and_sources
 test set-columns-from-other-rows-read-through-a-cte-and-a-nested-subquery {
     UPDATE t SET (a, b) = (WITH w AS (SELECT * FROM t)
@@ -335,10 +329,6 @@ expect {
     1||n
     2|1|n
     3|2|n
-}
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
 }
 
 test set-columns-from-a-child-table-that-the-update-changes {
@@ -383,7 +373,6 @@ expect {
     12|2|2
 }
 
-@compat-gap "syntax:scalar-subquery"
 test set-columns-in-on-conflict-from-the-target-table {
     CREATE TABLE t (id int PRIMARY KEY, a int, b int);
     INSERT INTO t VALUES (1, 1, 1);
@@ -394,10 +383,6 @@ test set-columns-in-on-conflict-from-the-target-table {
 expect {
     1|1|1
     2|2|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    SET of several columns to a subquery that reads a table that the statement changes is not supported
 }
 
 # These read the updated table before the first write.
@@ -537,6 +522,20 @@ expect {
     11|11|3
     12|11|3
     13|11|3
+}
+
+test set-a-foreign-key-from-one-subquery-and-a-column-from-another {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int, b int);
+    CREATE TABLE src (id int, x int);
+    INSERT INTO t VALUES (1, NULL, 0, 0), (2, 1, 0, 0);
+    INSERT INTO src VALUES (1, 11), (2, 12);
+    UPDATE t SET id = id + 10, b = (SELECT p.id FROM t p WHERE p.id = t.id - 1),
+        (up, a) = (SELECT 11, x FROM src WHERE src.id = t.id);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11|11|11|
+    12|11|12|1
 }
 
 test set-a-foreign-key-and-another-column-from-the-foreign-key {

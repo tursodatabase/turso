@@ -79,6 +79,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Set,
         ],
         update_from_set_computes_aggregates: false,
+        subqueries_read_tables_before_statement: true,
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
