@@ -468,7 +468,7 @@ pub(super) fn bind_insert_statement(
         do_updates.push(Some(do_update));
     }
 
-    let mut source = bind_insert_source(
+    let source = bind_insert_source(
         body,
         inserting_multiple_rows,
         binder,
@@ -507,19 +507,26 @@ pub(super) fn bind_insert_statement(
         },
         &roles::ColumnsRead::default(),
     );
-    if let InsertSource::Query(query) = &mut source {
+    let source = match source {
         // The typer converts each value to its column's type, for any table.
-        resolver
-            .typing
-            .assign_insert_source(&mut query.plan, &|position| {
-                // The row computes a generated column. The source has a NULL there, which a
-                // domain can refuse.
-                targets
-                    .get(position)
-                    .and_then(|target| target.column(&table))
-                    .filter(|column| !column.is_generated())
-            })?;
-    }
+        InsertSource::Query(query) => {
+            let plan = resolver.typing.assign_insert_source(
+                query.plan,
+                &|position| {
+                    // The row computes a generated column. The source has a NULL there, which a
+                    // domain can refuse.
+                    targets
+                        .get(position)
+                        .and_then(|target| target.column(&table))
+                        .filter(|column| !column.is_generated())
+                },
+                || binder.table_reference_counter.next(),
+                resolver,
+            )?;
+            InsertSource::Query(Box::new(BoundQuery { plan }))
+        }
+        InsertSource::SingleRow => InsertSource::SingleRow,
+    };
     let columns = InsertColumns::bind(&table, targets, rowid, resolver)?;
     let upserts = if upsert_actions.is_empty() {
         turso_assert!(
@@ -2520,7 +2527,7 @@ fn bind_insert_values(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            if select.body.compounds.is_empty() {
+            if !is_query_source(select, resolver) {
                 // DEFAULT is a value only in a VALUES list that is the source
                 // itself. In a compound SELECT it stays, and binding refuses it.
                 if let OneSelect::Values(values_expr) = &mut select.body.select {
@@ -2622,16 +2629,36 @@ fn bind_insert_source(
     match body {
         InsertBody::DefaultValues => Ok(InsertSource::SingleRow),
         InsertBody::Select(_, _) if !multiple => Ok(InsertSource::SingleRow),
-        InsertBody::Select(select, _) => Ok(InsertSource::Query(Box::new(bind_query(
-            select,
-            resolver,
-            binder,
-            QueryDestination::Unset,
-            connection,
-            scope,
-            true,
-        )?))),
+        InsertBody::Select(select, _) => {
+            let is_insert_source = !is_query_source(&select, resolver);
+            Ok(InsertSource::Query(Box::new(bind_query(
+                select,
+                resolver,
+                binder,
+                QueryDestination::Unset,
+                connection,
+                scope,
+                is_insert_source,
+            )?)))
+        }
     }
+}
+
+/// Whether the values of `source` get their types before the INSERT converts them. So `'9'` is
+/// text in these sources, and DEFAULT is not a value: a set operation, a SELECT DISTINCT, and in
+/// some dialects a VALUES list with a WITH clause
+/// ([crate::dialect::WriteFacts::insert_values_with_ctes_is_query]).
+fn is_query_source(source: &ast::Select, resolver: &Resolver) -> bool {
+    !source.body.compounds.is_empty()
+        || match &source.body.select {
+            OneSelect::Select { distinctness, .. } => matches!(
+                distinctness,
+                Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::DistinctOn(_))
+            ),
+            OneSelect::Values(_) => {
+                resolver.facts().writes.insert_values_with_ctes_is_query && source.with.is_some()
+            }
+        }
 }
 
 /// Depending on the InsertBody, we begin to initialize the source of the insert values
