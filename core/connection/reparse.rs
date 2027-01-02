@@ -3,13 +3,14 @@ use crate::alloc::TryClone;
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
 use crate::schema::SequencesByNamespace;
+use crate::storage::sqlite3_ondisk::DatabaseHeader;
 use crate::sync::Arc;
 use crate::util::IOExt;
 use crate::{Result, Schema};
 
 /// Re-entrant state for [`Connection::reparse_schema_nonblock`] and the
-/// VACUUM-only [`Connection::reparse_schema_with_cookie_keeping_sequences`].
-/// `Start` is the fresh state (cookie not yet read / schema build not yet
+/// VACUUM-only [`Connection::reparse_schema_keeping_sequences`].
+/// `Start` is the fresh state (header not yet read / schema build not yet
 /// begun); `Building` carries the schema loader with the half-built schema,
 /// the held reparse guard, and the current phase across IO yields.
 #[derive(Default)]
@@ -57,11 +58,11 @@ impl Connection {
     /// does not thread IO out), so it drives the non-blocking reparse to
     /// completion here, passing the preserved map to the sequences step so
     /// it grafts rather than re-reading each backing table.
-    pub(crate) fn reparse_schema_with_cookie_keeping_sequences(
+    pub(crate) fn reparse_schema_keeping_sequences(
         self: &Arc<Connection>,
-        cookie: u32,
         sequences: SequencesByNamespace,
     ) -> Result<()> {
+        use crate::types::IOResult;
         let io = self.pager.load().io.clone();
         let mut state = ReparseSchemaState::default();
         // `init_reparse_building` consumes the preserved map exactly once, on
@@ -70,8 +71,9 @@ impl Connection {
         let mut preserved = Some(sequences);
         io.block(|| {
             if matches!(state, ReparseSchemaState::Start) {
+                let header = crate::return_if_io!(self.read_current_header_nonblock());
                 state = ReparseSchemaState::Building(Box::new(
-                    self.init_reparse_building(cookie, preserved.take())?,
+                    self.init_reparse_building(&header, preserved.take())?,
                 ));
             }
             self.drive_reparse_building(&mut state)
@@ -87,30 +89,32 @@ impl Connection {
     ) -> crate::types::IOResultOr<()> {
         use crate::types::IOResult;
         if matches!(state, ReparseSchemaState::Start) {
-            // read cookie before consuming statement program - otherwise we can
-            // end up reading cookie with closed transaction state
-            let cookie = crate::return_if_io!(self.read_current_schema_cookie_nonblock());
+            // read header before consuming statement program - otherwise we can
+            // end up reading header with closed transaction state
+            let header = crate::return_if_io!(self.read_current_header_nonblock());
             *state =
-                ReparseSchemaState::Building(Box::new(self.init_reparse_building(cookie, None)?));
+                ReparseSchemaState::Building(Box::new(self.init_reparse_building(&header, None)?));
         }
         self.drive_reparse_building(state)
     }
 
-    /// Synchronous setup shared by the reparse entry points: install the cookie,
+    /// Synchronous setup shared by the reparse entry points: install the cookie of `header`,
     /// build a fresh schema, capture table-valued functions, install the empty
     /// schema (the reprepare hack), and prepare the sqlite_schema scan.
     /// `preserved_sequences` is `Some` only for VACUUM, which grafts the map in
     /// the sequences step instead of re-reading the backing tables.
     fn init_reparse_building(
         self: &Arc<Connection>,
-        cookie: u32,
+        header: &DatabaseHeader,
         preserved_sequences: Option<SequencesByNamespace>,
     ) -> Result<ReparseSchemaInner> {
         let guard = self.schema_reparse_guard();
+        let cookie = header.schema_cookie.get();
         self.pager.load().set_schema_cookie(Some(cookie));
         // create fresh schema as some objects can be deleted
         let mut fresh = self.db.new_schema()?;
         fresh.schema_version = cookie;
+        fresh.ignores_index_desc = header.ignores_index_desc();
 
         fresh.copy_table_valued_functions(&self.schema.read());
 

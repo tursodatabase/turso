@@ -1814,8 +1814,7 @@ impl Database {
                         .pager
                         .as_ref()
                         .expect("pager must be initialized in Init phase");
-                    let header_schema_cookie =
-                        return_if_io!(pager.with_header(|header| header.schema_cookie.get()));
+                    let header = return_if_io!(pager.with_header(|header| *header));
                     let guard = state
                         .schema_guard
                         .as_mut()
@@ -1827,7 +1826,8 @@ impl Database {
                     //
                     // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
                     let schema = Schema::try_make_mut(guard)?;
-                    schema.schema_version = header_schema_cookie;
+                    schema.schema_version = header.schema_cookie.get();
+                    schema.ignores_index_desc = header.ignores_index_desc();
 
                     state.phase = OpenDbAsyncPhase::LoadingSchema;
                 }

@@ -187,14 +187,14 @@ pub trait Catalog: Send + Sync {
     /// each passive checkpoint and for the schema after log recovery. Log recovery also
     /// calls it with the rows of one table and its indexes, to get the order of the keys
     /// of an index. It must not run SQL, because no caller can run a statement.
-    // FIXME: the catalog must also put `stored.schema_cookie` and
-    // `stored.table_valued_functions` into the schema. No stored row describes them,
+    // FIXME: the catalog must also put `stored.schema_cookie`, `stored.ignores_index_desc`
+    // and `stored.table_valued_functions` into the schema. No stored row describes them,
     // and they are not decisions of a catalog. A catalog that does not add the functions
     // loses `generate_series` after log recovery, with no error. A catalog outside core
     // cannot add them, because `Schema::add_table_valued_functions` is not public.
     // Only the catalog of SQLite builds a schema now, and each other catalog forwards to
     // it, so no database is affected. Before a catalog outside core builds a schema
-    // itself, let the caller make the schema with these two parts and give it to this
+    // itself, let the caller make the schema with these parts and give it to this
     // method as `&mut Schema`. When each frontend adds its own table-valued functions
     // to a new schema, the list of functions is not needed here at all.
     fn build_schema(
@@ -219,6 +219,8 @@ pub struct StoredSchema<'a> {
     /// The table-valued functions of the schema.
     #[keep_visibility("a catalog outside core reads it to build the schema")]
     pub table_valued_functions: &'a [crate::sync::Arc<VirtualTable>],
+    /// See [Schema::ignores_index_desc].
+    pub(crate) ignores_index_desc: bool,
 }
 
 /// Says which expression of a table [`Catalog::stored_analysis`] asks for.

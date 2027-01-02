@@ -10376,6 +10376,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 state_rows,
                 schema_cookie,
                 table_valued_functions: preserved_table_valued_functions,
+                // Until the store has a header, the header is the one that the connection's
+                // schema was read with.
+                ignores_index_desc: self.global_header.read().as_ref().map_or_else(
+                    || connection.schema.read().ignores_index_desc,
+                    DatabaseHeader::ignores_index_desc,
+                ),
             },
         )
     }

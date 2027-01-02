@@ -1177,7 +1177,7 @@ fn resolve_sorted_columns_with_catalog(
             cols.len(),
         )?;
     for sc in cols {
-        let order = sc.order.unwrap_or(SortOrder::Asc);
+        let order = table.stored_key_order(sc.order.unwrap_or(SortOrder::Asc));
         let nulls = sc.nulls;
         let (collation_name, base_expr) = extract_collation(sc.expr.as_ref())?;
         let typer = dialect.typer(Some(schema));

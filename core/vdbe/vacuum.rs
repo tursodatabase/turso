@@ -1679,10 +1679,7 @@ fn capture_target_metadata(
         let header = temp_pager
             .io
             .block(|| temp_pager.with_header(|header| *header))?;
-        temp_conn.reparse_schema_with_cookie_keeping_sequences(
-            header.schema_cookie.get(),
-            source_sequences,
-        )?;
+        temp_conn.reparse_schema_keeping_sequences(source_sequences)?;
         Ok(VacuumCommittedImageMeta {
             header,
             schema: temp_conn.schema.read().clone(),
@@ -1738,9 +1735,7 @@ fn reload_physical_schema_for_mvcc_vacuum(
     // helpers, which violate the vdbe async contract from inside the
     // VACUUM state machine.
     let preserved_sequences = connection.schema.read().sequences_by_namespace();
-    let reparse_result = connection.read_current_schema_cookie().and_then(|cookie| {
-        connection.reparse_schema_with_cookie_keeping_sequences(cookie, preserved_sequences)
-    });
+    let reparse_result = connection.reparse_schema_keeping_sequences(preserved_sequences);
 
     source_pager.end_read_tx();
     connection.set_tx_state(crate::connection::TransactionState::None);

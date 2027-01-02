@@ -4,5 +4,6 @@ mod btree;
 mod checksum;
 mod header_version;
 mod pager;
+mod schema_format;
 #[cfg(not(feature = "checksum"))]
 mod short_read;
