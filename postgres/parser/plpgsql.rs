@@ -14,6 +14,10 @@ use crate::ParseError;
 
 /// The parse tree that the PL/pgSQL compiler of PostgreSQL gives for the
 /// function of the CREATE FUNCTION statement `sql`.
+// FIXME(pg-plpgsql-tree): the tree of the PL/pgSQL compiler in libpg_query
+// keeps no type modifier, no alias and no collation of a declaration. So the
+// copy of libpg_query refuses them with 0A000 (see pg_query/VENDORED.md). A
+// tree that keeps them replaces these errors.
 pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
     let result = pg_query::parse_plpgsql_protobuf(sql).map_err(crate::parse_error)?;
     let mut functions = result.functions.into_iter();
@@ -191,7 +195,58 @@ fn parse(expr: &PLpgSqlExpr) -> Result<pg_query::ParseResult, ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::refuse_empty_format_before_using;
+    use super::{compile, refuse_empty_format_before_using};
+    use crate::ParseError;
+
+    /// The texts of the errors with which the copy of libpg_query refuses a
+    /// declaration that its tree does not keep whole (see
+    /// `pg_query/VENDORED.md`): a type with a modifier, such as varchar(3),
+    /// ALIAS FOR and COLLATE.
+    const REFUSED_DECLARATIONS: [&str; 3] = [
+        "a type modifier in a PL/pgSQL declaration is not supported",
+        "ALIAS FOR in a PL/pgSQL function is not supported",
+        "COLLATE in a PL/pgSQL declaration is not supported",
+    ];
+
+    #[test]
+    fn a_declaration_that_the_tree_does_not_show_whole_is_refused() {
+        let compile_body = |body: &str| {
+            compile(&format!(
+                "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $body${body}$body$"
+            ))
+        };
+        for body in [
+            "DECLARE x varchar(3); BEGIN END",
+            "DECLARE x char; BEGIN END",
+            "DECLARE x CONSTANT numeric(5, 2) := 1; BEGIN END",
+            "DECLARE x interval day; BEGIN END",
+            "DECLARE n ALIAS FOR new; BEGIN END",
+            "DECLARE x text COLLATE \"C\"; BEGIN END",
+            "DECLARE x int; BEGIN DECLARE y bit; BEGIN END; END",
+            "DECLARE y int; DECLARE x varchar(3) := 'abcd'; BEGIN END",
+            "DECLARE cursor varchar(3) := NEW.cursor; BEGIN END",
+            "BEGIN NEW.s := NEW.declare collate \"C\"; BEGIN DECLARE collate varchar(3) := 'abcd'; BEGIN NULL; END; END; END",
+            "DECLARE x numeric(7 % 4); BEGIN END",
+        ] {
+            let Err(ParseError::Sqlstate {
+                sqlstate, message, ..
+            }) = compile_body(body)
+            else {
+                panic!("{body} compiles");
+            };
+            assert_eq!(sqlstate, "0A000", "{body}");
+            assert!(REFUSED_DECLARATIONS.contains(&message.as_str()), "{body}: {message}");
+        }
+        for body in [
+            "DECLARE x int := length('abc'); y int[] := ARRAY[1]; BEGIN END",
+            "DECLARE x double precision DEFAULT 1; y text NOT NULL := 'a'; BEGIN END",
+            "DECLARE x timestamp with time zone; y bpchar; z varchar = 'b'; BEGIN END",
+            "BEGIN NEW.s := (SELECT a FROM q ORDER BY declare, a COLLATE \"C\"); END",
+            "BEGIN NEW.s := substring(NEW.alias FOR 2); END",
+        ] {
+            assert!(compile_body(body).is_ok(), "{body}");
+        }
+    }
 
     #[test]
     fn a_raise_with_an_empty_format_before_using_is_refused() {

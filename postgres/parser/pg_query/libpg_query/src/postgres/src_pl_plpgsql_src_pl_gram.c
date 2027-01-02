@@ -2634,6 +2634,13 @@ yyreduce:
   case 25:
 #line 550 "pl_gram.y"
     {
+						/*
+						 * turso: the tree has no variable for an alias, so
+						 * ALIAS FOR is refused.
+						 */
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("ALIAS FOR in a PL/pgSQL function is not supported")));
 						plpgsql_ns_additem((yyvsp[(4) - (5)].nsitem)->itemtype,
 										   (yyvsp[(4) - (5)].nsitem)->itemno, (yyvsp[(1) - (5)].varname).name);
 					;}
@@ -6319,6 +6326,14 @@ parse_datatype(const char *string, int location, yyscan_t yyscanner)
 
 	/* Let the main parser try to parse it under standard SQL rules */
 	typeName = typeStringToTypeName(string, NULL);
+	/*
+	 * turso: the tree keeps no type modifier, such as the 3 of varchar(3) or
+	 * the 1 of char, so a declaration with one is refused.
+	 */
+	if (typeName->typmods != NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a type modifier in a PL/pgSQL declaration is not supported")));
 	typenameTypeIdAndMod(NULL, typeName, &type_id, &typmod);
 
 	/* Restore former ereport callback */

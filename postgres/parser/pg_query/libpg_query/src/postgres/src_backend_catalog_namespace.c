@@ -1221,7 +1221,15 @@ isTempNamespace(Oid namespaceId)
 Oid
 get_collation_oid(List *collname, bool missing_ok)
 {
-return DEFAULT_COLLATION_OID;}
+	/*
+	 * turso: the only callers are the actions of decl_collate in pl_gram.c,
+	 * and the tree keeps no collation of a declaration, so COLLATE is refused.
+	 */
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("COLLATE in a PL/pgSQL declaration is not supported")));
+	return InvalidOid;
+}
 
 /*
  * get_conversion_oid - find a conversion by possibly qualified name
