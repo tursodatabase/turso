@@ -635,7 +635,9 @@ pub struct Visibility {
 pub enum CompoundOrderByTerms {
     /// A result column's alias, name or expression from any SELECT. SQLite.
     AnyArm,
-    /// The name of exactly one result column of the first SELECT. PostgreSQL.
+    /// The name of exactly one result column of the first SELECT, or an expression that the
+    /// dialect's typer makes into that column. PostgreSQL. Example: `ORDER BY a::int` when the
+    /// column `a` of the compound SELECT is an int.
     FirstArmName,
 }
 

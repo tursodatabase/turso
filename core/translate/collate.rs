@@ -726,11 +726,16 @@ pub(super) fn unify_set_operation(
 }
 
 /// A node for a column of type `ty` whose rows come from more than one expression.
-fn column_node(ty: ast::ValueType) -> Expr {
+pub(super) fn column_node(ty: ast::ValueType) -> Expr {
     Expr::Typed(Box::new(ast::Typed::CaseTest {
         ty: ty.ty,
         collation: ty.collation,
     }))
+}
+
+/// Whether `expr` is a [column_node], with nothing around it.
+pub(super) fn is_column_node(expr: &Expr) -> bool {
+    matches!(expr, Expr::Typed(typed) if matches!(**typed, ast::Typed::CaseTest { .. }))
 }
 
 fn select_column(select: &mut SelectPlan, column: usize) -> (&mut Expr, Option<&TableReferences>) {

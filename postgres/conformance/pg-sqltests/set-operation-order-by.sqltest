@@ -186,6 +186,15 @@ expect error {
 }
 
 @setup t_and_u
+test order-by-a-cast-of-an-enclosing-column-to-a-missing-type {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY c::nosuchtype LIMIT 1) FROM u;
+}
+@sqlstate 42704
+expect error {
+    type "nosuchtype" does not exist
+}
+
+@setup t_and_u
 test order-by-a-qualified-column-of-an-enclosing-query {
     SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY u.c LIMIT 1) FROM u;
 }
@@ -204,9 +213,7 @@ expect error {
 }
 
 # In PostgreSQL the ORDER BY sees the column with the type of the set
-# operation, so a cast to that type is the column. tursopg does not check the
-# type of a cast. It sorts by a cast that is the same expression as a result
-# column, as with SQLite syntax.
+# operation, so a cast to that type is the column.
 @setup t
 test order-by-a-cast-of-a-column-to-the-type-of-the-set-operation {
     SELECT a FROM t UNION SELECT 9 ORDER BY a::int DESC;
@@ -234,34 +241,21 @@ expect {
     q
 }
 
-# PostgreSQL refuses a cast to another type as an expression. tursopg reports
-# that the term matches no result column.
-@compat-gap "syntax:order-by"
+# A cast to another type is an expression.
 @setup t
 test order-by-a-cast-of-a-column-to-another-type {
     SELECT a FROM t UNION SELECT 9 ORDER BY a::bigint;
 }
 @sqlstate 0A000
 expect error {}
-@sqlstate 42601
-expect @tursopg error {
-    1st ORDER BY term does not match any column in the result set
-}
 
-@compat-gap "syntax:order-by"
 @setup t
 test order-by-a-cast-of-a-column-to-the-type-of-its-first-select {
     SELECT a FROM t UNION SELECT 1.5 ORDER BY a::int;
 }
 @sqlstate 0A000
 expect error {}
-@sqlstate 42601
-expect @tursopg error {
-    1st ORDER BY term does not match any column in the result set
-}
 
-# tursopg finds no table column x for the cast, as with SQLite syntax.
-@compat-gap "syntax:order-by"
 @setup t
 test order-by-a-cast-of-an-alias {
     SELECT a AS x FROM t UNION SELECT 9 ORDER BY CAST(x AS integer) DESC;
@@ -271,30 +265,342 @@ expect {
     2
     1
 }
-@sqlstate 42601
-expect @tursopg error {
-    1st ORDER BY term does not match any column in the result set
-}
 
 # PostgreSQL checks the COLLATE against the column's type before it refuses the
-# term. tursopg refuses every COLLATE term without that check.
-@compat-gap "syntax:collate"
+# term.
 @setup t
 test order-by-a-collate-of-a-column-whose-type-has-no-collation {
     SELECT a FROM t UNION SELECT 9 ORDER BY a COLLATE "C";
 }
 @sqlstate 42804
 expect error {}
+
+# A term that is invalid by itself has its own error.
+@setup t
+test order-by-a-cast-that-does-not-exist {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a::date;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type integer to date
+}
+
+@setup t
+test order-by-a-cast-to-a-missing-type-of-a-cast-to-another-type {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a::bigint::nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+@setup t
+test order-by-an-expression-with-a-missing-column {
+    SELECT a FROM t UNION SELECT 9 ORDER BY nosuch + 1;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup t
+test order-by-a-call-of-a-missing-function {
+    SELECT a FROM t UNION SELECT 9 ORDER BY nofn(a);
+}
+@sqlstate 42883
+expect error {
+    function nofn\(integer\) does not exist
+}
+
+@setup t
+test order-by-an-expression-with-a-column-of-a-table {
+    SELECT a FROM t UNION SELECT 9 ORDER BY t.a + 1;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+@setup t
+test order-by-a-cast-of-a-name-that-two-columns-have {
+    SELECT a, a FROM t UNION SELECT 9, 8 ORDER BY a::int;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+@setup t
+test order-by-an-aggregate-of-a-column {
+    SELECT a FROM t UNION SELECT 9 ORDER BY sum(a);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-window-call {
+    SELECT a FROM t UNION SELECT 9 ORDER BY row_number() OVER ();
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-subquery-that-reads-a-column {
+    SELECT a FROM t UNION SELECT 9 ORDER BY (SELECT a);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-set-returning-call {
+    SELECT a FROM t UNION SELECT 9 ORDER BY generate_series(1, a);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-row {
+    SELECT a FROM t UNION SELECT 9 ORDER BY ROW(a);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+# A term can read a column of an enclosing query. It is still not a result column.
+
+@setup t
+test order-by-an-aggregate-of-an-outer-column {
+    CREATE TABLE u (c int);
+    SELECT (SELECT a FROM t UNION SELECT 9 ORDER BY sum(u.c) LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-an-outer-column {
+    CREATE TABLE u (c int);
+    SELECT (SELECT a FROM t UNION SELECT 9 ORDER BY u.c LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-window-call-of-an-outer-column {
+    CREATE TABLE u (c int);
+    SELECT (SELECT a FROM t UNION SELECT 9 ORDER BY sum(u.c) OVER () LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-an-aggregate-of-an-outer-column-in-where {
+    CREATE TABLE u (c int);
+    SELECT * FROM u WHERE EXISTS (SELECT a FROM t UNION SELECT 9 ORDER BY max(u.c));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in WHERE
+}
+
+# PostgreSQL refuses a window call before it reads what is in OVER (...).
+
+@setup t
+test order-by-a-window-call-with-a-missing-column-in-over {
+    SELECT a FROM t UNION SELECT 9 ORDER BY row_number() OVER (ORDER BY nosuch);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-window-call-with-a-missing-base-window {
+    SELECT a FROM t UNION SELECT 9 ORDER BY 1 + sum(a) OVER (nosuch);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-window-call-with-an-invalid-frame {
+    SELECT a FROM t UNION SELECT 9 ORDER BY sum(a) OVER (RANGE 1 PRECEDING);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@compat-gap "syntax:window-function"
+@setup t
+test order-by-a-window-call-with-a-missing-column-in-its-argument {
+    SELECT a FROM t UNION SELECT 9 ORDER BY sum(nosuch) OVER (ORDER BY a);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
 @sqlstate 0A000
 expect @tursopg error {
     invalid UNION/INTERSECT/EXCEPT ORDER BY clause
 }
 
+@compat-gap "syntax:window-function"
+@setup t
+test order-by-a-window-call-with-a-missing-window-name {
+    SELECT a FROM t UNION SELECT 9 ORDER BY sum(a) OVER nosuch;
+}
+@sqlstate 42704
+expect error {
+    window "nosuch" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+# An error of a later term comes before the refusal of an expression.
+
+@setup t
+test order-by-an-expression-and-a-missing-column {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a + 1, nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup t
+test order-by-an-expression-and-a-position-out-of-range {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a + 1, 3;
+}
+@sqlstate 42P10
+expect error {
+    ORDER BY position 3 is not in select list
+}
+
+@setup t
+test order-by-an-expression-and-a-column {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a + 1, a;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+# No column has the name "a:1", also when two columns have the name a.
+@setup t
+test order-by-a-name-that-no-column-has-when-two-columns-have-one-name {
+    SELECT a, a FROM t UNION SELECT 9, 8 ORDER BY "a:1";
+}
+@sqlstate 42703
+expect error {
+    column "a:1" does not exist
+}
+
+test order-by-a-cast-of-the-third-column-when-the-first-two-have-one-name {
+    SELECT 1 AS a, 20 AS a, 3 AS "a:1" UNION ALL SELECT 2, 10, 4 ORDER BY "a:1"::int;
+}
+expect {
+    1|20|3
+    2|10|4
+}
+
+# The name a is the first result column here, not column a of the table.
+test order-by-a-cast-of-an-alias-that-is-also-another-column-of-the-table {
+    CREATE TABLE b (a int, z int);
+    INSERT INTO b VALUES (1, 7), (2, 5);
+    SELECT z AS a, a AS z FROM b UNION SELECT 9, 0 ORDER BY a::integer;
+}
+expect {
+    5|2
+    7|1
+    9|0
+}
+
+test order-by-a-name-that-two-columns-of-a-star-have {
+    SELECT * FROM (SELECT 1 AS a, 20 AS a) q UNION SELECT 2, 10 ORDER BY a;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "a" is ambiguous
+}
+
+test order-by-a-name-that-no-column-of-a-star-has {
+    SELECT * FROM (SELECT 1 AS a, 20 AS a) q UNION SELECT 2, 10 ORDER BY "a:1";
+}
+@sqlstate 42703
+expect error {
+    column "a:1" does not exist
+}
+
 # The set operation casts the second column to numeric. The columns keep their names.
+test order-by-a-name-of-a-star-whose-column-the-set-operation-casts {
+    SELECT * FROM (SELECT 1 AS a, 20 AS a, 3 AS "a:1") q
+    UNION ALL SELECT 2, 10.5, 4.5 ORDER BY "a:1"::numeric;
+}
+expect {
+    1|20|3
+    2|10.5|4.5
+}
+
 test order-by-a-name-that-two-columns-of-a-star-have-after-a-cast {
     SELECT * FROM (SELECT 1 AS a, 20 AS a) q UNION ALL SELECT 2, 10.5 ORDER BY a;
 }
 @sqlstate 42702
 expect error {
     ORDER BY "a" is ambiguous
+}
+
+@compat-gap "syntax:scalar-subquery"
+@setup t
+test order-by-a-subquery-with-a-name-that-two-columns-have {
+    SELECT a, a FROM t UNION SELECT 9, 8 ORDER BY (SELECT a);
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+@sqlstate 0A000
+expect @tursopg error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@compat-gap "syntax:set-operation"
+@setup t
+test order-by-a-missing-column-before-a-name-that-two-columns-have {
+    SELECT a, a FROM t UNION SELECT 9, 8 ORDER BY nosuch + a;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+@sqlstate 42702
+expect @tursopg error {
+    column reference "a" is ambiguous
+}
+
+# The table of the set-returning call is not visible in the next term.
+@setup t
+test order-by-a-set-returning-call-and-its-name {
+    SELECT a FROM t UNION SELECT 9 ORDER BY generate_series(1, a), generate_series;
+}
+@sqlstate 42703
+expect error {
+    column "generate_series" does not exist
 }

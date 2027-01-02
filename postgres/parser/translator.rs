@@ -2946,25 +2946,6 @@ impl PostgreSQLTranslator {
             .collect::<Result<Vec<_>, ParseError>>()?;
 
         let order_by = self.translate_select_order_by(&select.sort_clause)?;
-        // FIXME(pg-collation): core reads `ORDER BY a COLLATE "C"` of a set operation with
-        // SQLite's rule and looks for "C" among the engine's collations. PostgreSQL's
-        // transformSetOperationStmt takes only a result column name or number there, so it
-        // refuses every COLLATE term with this error. A port of that rule replaces this check.
-        let is_collate = |node: &pg_query::protobuf::Node| {
-            use pg_query::protobuf::node::Node;
-            matches!(&node.node, Some(Node::SortBy(sort_by))
-                if matches!(sort_by.node.as_deref().and_then(|expr| expr.node.as_ref()),
-                    Some(Node::CollateClause(_))))
-        };
-        if select.sort_clause.iter().any(is_collate) {
-            return Err(ParseError::sqlstate(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
-            )
-            .with_hint(
-                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
-            ));
-        }
         let limit = self.translate_select_limit(select)?;
         let with = self.translate_with_clause(&select.with_clause)?;
 

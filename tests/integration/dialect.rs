@@ -8639,12 +8639,12 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         // A column name of the second SELECT.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
-            "column \"y\" does not exist",
+            "no such column: y",
         ),
         // A table column name that the result column does not have.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
-            "column \"a\" does not exist",
+            "no such column: a",
         ),
         (
             "SELECT a AS x, a AS x FROM t UNION ALL SELECT 0, 0 ORDER BY x",
@@ -8652,11 +8652,11 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         ),
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY x + 1",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            "ORDER BY term does not match any column in the result set",
         ),
         (
             "SELECT b AS x FROM t UNION ALL SELECT 'q' ORDER BY x COLLATE nocase",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+            "ORDER BY term does not match any column in the result set",
         ),
     ] {
         let found = typed_error(&conn, sql).to_string();
