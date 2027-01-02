@@ -153,7 +153,7 @@ impl<Clock: LogicalClock, A: RowVersionAllocator> MvStore<Clock, A> {
         connection: &Arc<Connection>,
         schema: &mut ReplayedSchema,
         schema_cookie: u32,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        table_valued_functions: &[(crate::NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) -> Result<Option<Arc<Schema>>> {
         if !schema.changed {
             return Ok(None);

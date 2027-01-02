@@ -16,6 +16,7 @@ pub use function::{
 pub(crate) use vtab::{ModuleFactory, NativeCursor, NativeTable};
 
 use crate::function::ExternalFunc;
+use crate::namespace::NamespaceId;
 use crate::sync::Arc;
 use crate::types::Cursor;
 use crate::{Database, OpenOptions, Result};
@@ -42,6 +43,24 @@ impl OpenOptions {
         self
     }
 
+    /// Adds a table-valued function of `module` called `name` to `namespace`
+    /// of the main database. A query finds it as it finds a table of that
+    /// namespace: by its qualified name, or when the search path has the
+    /// namespace. A function of [`OpenOptions::native_module`] is in the root
+    /// namespace, and a query finds it from every namespace.
+    pub fn namespace_function<M: VirtualTableModule + 'static>(
+        mut self,
+        namespace: NamespaceId,
+        name: &str,
+        module: M,
+    ) -> Self {
+        let name = crate::util::fold_ascii_case(name).into_owned();
+        self.native_extensions
+            .namespace_functions
+            .push((namespace, name, function_module(module)));
+        self
+    }
+
     /// Gives the stored table `name` of the root namespace of the main
     /// database an overlay: a virtual table of `module` with the same name.
     ///
@@ -65,13 +84,18 @@ impl OpenOptions {
     /// table that has an overlay.
     pub fn table_overlay<M: VirtualTableModule + 'static>(mut self, name: &str, module: M) -> Self {
         let name = crate::util::fold_ascii_case(name).into_owned();
-        let module = Arc::new(crate::ext::VTabImpl {
-            module_kind: VTabKind::TableValuedFunction,
-            implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
-        });
-        self.native_extensions.overlays.push((name, module));
+        self.native_extensions
+            .overlays
+            .push((name, function_module(module)));
         self
     }
+}
+
+fn function_module<M: VirtualTableModule + 'static>(module: M) -> Arc<crate::ext::VTabImpl> {
+    Arc::new(crate::ext::VTabImpl {
+        module_kind: VTabKind::TableValuedFunction,
+        implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
+    })
 }
 
 #[derive(Clone, Default)]
@@ -79,6 +103,7 @@ pub struct NativeExtensions {
     pub functions: Vec<Arc<ExternalFunc>>,
     pub(crate) functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
     modules: Vec<(String, Arc<crate::ext::VTabImpl>)>,
+    namespace_functions: Vec<(NamespaceId, String, Arc<crate::ext::VTabImpl>)>,
     overlays: Vec<(String, Arc<crate::ext::VTabImpl>)>,
 }
 
@@ -94,15 +119,21 @@ impl NativeExtensions {
         for (name, module) in &self.modules {
             Arc::make_mut(&mut syms.vtab_modules).insert(name.clone(), module.clone());
             if module.module_kind == VTabKind::TableValuedFunction {
-                db.register_virtual_table(crate::vtab::VirtualTable::function(
-                    db.dialect().as_ref(),
-                    name,
-                    &syms,
-                )?)?;
+                db.register_virtual_table(
+                    NamespaceId::ROOT,
+                    crate::vtab::VirtualTable::function(db.dialect().as_ref(), name, &syms)?,
+                )?;
             }
         }
+        for (namespace, name, module) in &self.namespace_functions {
+            db.register_virtual_table(
+                *namespace,
+                crate::vtab::VirtualTable::of_module(db.dialect().as_ref(), name, module)?,
+            )?;
+        }
         for (name, module) in &self.overlays {
-            let overlay = crate::vtab::VirtualTable::overlay(db.dialect().as_ref(), name, module)?;
+            let overlay =
+                crate::vtab::VirtualTable::of_module(db.dialect().as_ref(), name, module)?;
             if Arc::make_mut(&mut syms.table_overlays)
                 .insert(name.clone(), overlay)
                 .is_some()
