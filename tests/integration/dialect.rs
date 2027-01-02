@@ -5586,8 +5586,13 @@ fn typer_converts_the_values_of_insert() {
             "finish_result_list SetOperationArm 2",
             "unify Union integer, integer",
             "unify Union text, text",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
         ],
-        Some("does not type an INSERT whose source is a set operation yet"),
+        None,
     );
     check(
         "INSERT INTO t SELECT DISTINCT a, c FROM u",
@@ -5596,9 +5601,14 @@ fn typer_converts_the_values_of_insert() {
             "type_node Column",
             "finish Result",
             "finish Result",
-            "finish_result_list InsertSource 2",
+            "finish_result_list Query 2",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
         ],
-        Some("does not type an INSERT whose source is a SELECT DISTINCT yet"),
+        None,
     );
 }
 
@@ -5658,7 +5668,7 @@ fn typer_converts_the_values_of_update() {
         ],
         None,
     );
-    // Every value gets its type before the first one is cast to its column.
+    // All values get a type before the first one is cast to its column.
     check(
         "UPDATE t SET a = 1, b = 'x'",
         &[

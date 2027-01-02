@@ -1412,9 +1412,9 @@ impl SelectPlan {
         self.table_references.joined_tables()
     }
 
-    /// Whether the query makes one group of all its rows and returns one row for it, also when it
-    /// reads no rows. An aggregate or HAVING without GROUP BY does this. Example: in PostgreSQL,
-    /// `SELECT 1 FROM t HAVING true` returns one row for an empty `t`.
+    /// Whether all rows are one group, so that the query returns one row, also for an empty table.
+    /// This is so for a query with an aggregate and no GROUP BY. In PostgreSQL it is also so for
+    /// HAVING: `SELECT 1 FROM t HAVING true`.
     pub(super) fn has_one_group(&self) -> bool {
         match &self.group_by {
             Some(group_by) => group_by.exprs.is_empty(),

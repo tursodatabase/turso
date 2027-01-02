@@ -80,15 +80,15 @@ impl TypeLookup for TyperState {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Params {
     pub(super) types: Vec<Oid>,
-    /// The parameter of each use that has no type, by the `untyped_use` of its [Typed::Param].
-    /// Example: `$1` in `$1 IS NULL`.
+    /// The uses of parameters that have no type. Maps the `untyped_use` of a [Typed::Param] to the
+    /// number of the parameter. Example: `$1` in `$1 IS NULL`.
     untyped_uses: BTreeMap<NonZeroU32, usize>,
-    /// How many untyped uses the statement had until now.
+    /// The number of untyped uses so far, including those that have a type now.
     untyped_use_count: u32,
 }
 
 impl Params {
-    /// Returns the number of a new use of parameter `paramno`, which has no type yet.
+    /// Adds a use of parameter `paramno`, which has no type yet. Returns the ID of the use.
     fn add_untyped_use(&mut self, paramno: usize) -> NonZeroU32 {
         self.untyped_use_count += 1;
         let number = NonZeroU32::new(self.untyped_use_count).expect("the count is not 0");
@@ -96,15 +96,15 @@ impl Params {
         number
     }
 
-    /// The use got a type. Does nothing when a copy of the node got it before.
+    /// Call this when a use gets its type. A copy of the same node can call it again.
     pub(super) fn remove_untyped_use(&mut self, number: Option<NonZeroU32>) {
         if let Some(number) = number {
             self.untyped_uses.remove(&number);
         }
     }
 
-    /// Port of `check_variable_parameters`: a parameter that one use left untyped, and that
-    /// another use gave a type. Example: `$1` in `$1 IS NULL AND $1 = 1`.
+    /// Returns a parameter that has no type in one use and has a type in another. Example: `$1` in
+    /// `$1 IS NULL AND $1 = 1`. Port of `check_variable_parameters`.
     pub(super) fn ambiguous_parameter(&self) -> Option<usize> {
         self.untyped_uses
             .values()

@@ -1070,9 +1070,9 @@ impl ParseState<'_> {
         self.transform_a_expr_op(&OperatorName::unqualified(opname), Some(left), right)
     }
 
-    /// Sets on each untyped parameter node inside `expr` the type that the statement found for it
-    /// since. The use in the first copy of `expr` stays untyped, so `($1 IS NULL) BETWEEN true AND
-    /// $1 = 1` still fails.
+    /// `expr` is a second copy of an operand. Gives each parameter in it the type that the
+    /// statement has found since the copy was made. A parameter in the first copy keeps no type, so
+    /// `($1 IS NULL) BETWEEN true AND $1 = 1` still fails.
     fn refresh_params(&self, expr: &mut Expr) {
         let mut visit = |child: &mut Expr| -> Result<()> {
             self.set_found_type(child);
@@ -1082,15 +1082,15 @@ impl ParseState<'_> {
         for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
     }
 
-    /// Gives `expr`, a parameter that `coerce_type` changes in place, the type that the statement
-    /// found for it since.
+    /// If `expr` is a parameter, gives it the type that the statement has found for it. Only for a
+    /// parameter that `coerce_type` changes in place.
     fn refresh_coerced_param(&mut self, expr: &mut Expr) {
         let untyped_use = self.set_found_type(expr);
         self.params.remove_untyped_use(untyped_use);
     }
 
-    /// Sets the type that the statement found for the untyped parameter `expr`. Returns the
-    /// number of the use that has a type now.
+    /// If `expr` is a parameter without a type, gives it the type that the statement has found.
+    /// Returns the `untyped_use` of the parameter if it now has a type.
     fn set_found_type(&self, expr: &mut Expr) -> Option<NonZeroU32> {
         let Expr::Typed(node) = expr else {
             return None;

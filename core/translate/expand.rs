@@ -1,6 +1,6 @@
 //! The first pass over a SELECT core, like SQLite's `selectExpander`. It runs
-//! before any name in the WHERE, GROUP BY, HAVING, ORDER BY and result
-//! expressions is bound, and it makes the shape of the query:
+//! before the names in the WHERE, GROUP BY, HAVING, ORDER BY and result
+//! expressions are bound:
 //! - the CTEs of the WITH clause become visible,
 //! - each FROM item (table, view, CTE, subquery, parenthesized join, table
 //!   function) becomes a table in [TableReferences],
@@ -9,7 +9,7 @@
 //!
 //! The subqueries, views and CTEs of the FROM clause are bound here with
 //! [bind_select]. The ON terms become WHERE terms here. Their names are bound
-//! here too, or later with the other clauses of the SELECT core: see
+//! here in PostgreSQL, and later in SQLite: see
 //! [crate::dialect::NameFacts::binds_join_condition_at_join].
 
 use crate::namespace::NamespaceRef;
@@ -63,15 +63,12 @@ use std::cell::{Cell, RefCell};
 /// output names as aliases.
 ///
 /// `scope` is the scope of the SELECT core, and `on_scope` is the scope of its
-/// ON clauses. The subqueries, views and CTEs of
-/// the FROM clause are bound in the scope that encloses the SELECT core, as
-/// in SQLite, where they are resolved with the NameContext of the outer query.
+/// ON clauses. The subqueries, views and CTEs of FROM are bound in the scope
+/// around the SELECT core, as in SQLite.
 ///
-/// This function is on the stack one time for each level of nested FROM
-/// subqueries. It is inlined into its caller, so that each level does not
-/// have one more frame. The work before and after [parse_from] is in
-/// functions that are not inlined, so that this function adds few values to
-/// the frame of its caller.
+/// This function is inlined into its caller, and the work around [parse_from]
+/// is in functions that are not inlined. This keeps the stack small when FROM
+/// subqueries are nested.
 #[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn expand_select(
@@ -115,9 +112,9 @@ pub(super) fn expand_select(
     expand_result_columns(columns, table_references, resolver, connection)
 }
 
-/// Adds the tables of `from` to `table_references`. `from_scope` is the scope
-/// that the subqueries, views and CTEs of the FROM clause are bound in.
-/// `on_scope` is the scope of the ON clauses, which are bound here only when
+/// Adds the tables of `from` to `table_references`. The subqueries, views and
+/// CTEs of `from` are bound in `from_scope`. The ON clauses are bound in
+/// `on_scope`, if
 /// [crate::dialect::NameFacts::binds_join_condition_at_join] is set.
 #[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
@@ -249,13 +246,12 @@ pub(crate) struct CteScope<'a> {
     /// See [crate::dialect::NameFacts::plain_with_query_sees_itself_and_later_queries].
     bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
-    /// Where each body is bound. None in a dialect that binds a body where a FROM clause names
-    /// the CTE.
+    /// Where to bind the bodies in PostgreSQL. None in SQLite, which binds a body where a FROM
+    /// clause names the CTE. See [crate::dialect::NameFacts::binds_ctes_at_with_clause].
     with_clause: Option<Box<WithClausePlace<'a>>>,
 }
 
-/// The place of a WITH clause, for a dialect with
-/// [crate::dialect::NameFacts::binds_ctes_at_with_clause].
+/// What the body of a CTE can see when it is bound at its WITH clause.
 #[derive(Debug)]
 struct WithClausePlace<'a> {
     /// The scope of the FROM clause of the query that has the WITH clause.
@@ -285,7 +281,7 @@ struct CteDefinition {
     /// True while the body is bound. A FROM clause that names the CTE then
     /// is a circular reference, like SQLite's `Cte.zCteErr`.
     being_bound: Cell<bool>,
-    /// [CteScope::check_bodies] bound the body.
+    /// True after [CteScope::check_bodies] has bound the body.
     checked: Cell<bool>,
     /// While the recursive queries of a recursive CTE are planned: the table
     /// that holds the rows of the previous step, which every use of the name
@@ -294,10 +290,9 @@ struct CteDefinition {
 }
 
 impl<'a> CteScope<'a> {
-    /// Returns the CTEs of `with`, the WITH clause of a query that starts from
-    /// the scope `enclosing`. This function is not inlined, so that its values
-    /// are not in the frame of the planning function that calls it, which is
-    /// on the stack one time for each level of nested queries.
+    /// Returns the CTEs of `with`, the WITH clause of a query in the scope
+    /// `enclosing`. This function is not inlined, to keep the stack small when
+    /// queries are nested.
     #[inline(never)]
     pub(crate) fn new(
         with: With,
@@ -364,7 +359,7 @@ impl<'a> CteScope<'a> {
         Ok(scope)
     }
 
-    /// Whether the WITH clause is in the body of a CTE that [Self::check_bodies] bound before.
+    /// Whether the WITH clause is inside a CTE body that [Self::check_bodies] already bound.
     fn is_in_checked_body(&self) -> bool {
         std::iter::successors(self.outer, |scope| scope.outer).any(|scope| {
             scope
@@ -374,10 +369,12 @@ impl<'a> CteScope<'a> {
         })
     }
 
-    /// Binds each body one time at the WITH clause, as PostgreSQL does (`transformWithClause`).
-    /// This gives the parameters in it their types, and reports the errors of a CTE that no query
-    /// uses. Each use binds the body again at the same place, for tables of its own. It finds the
-    /// same types, because the parameters now have them.
+    /// Binds the body of each CTE one time at the WITH clause, as PostgreSQL's
+    /// `transformWithClause`. This finds the types of its parameters, and the errors in a CTE that
+    /// no query uses.
+    ///
+    /// Each use of the CTE binds the body again, because it needs its own table IDs. The types stay
+    /// the same, because the parameters already have them.
     #[inline(never)]
     fn check_bodies(
         &self,
@@ -387,8 +384,8 @@ impl<'a> CteScope<'a> {
         connection: &Arc<crate::Connection>,
     ) -> Result<()> {
         for cte in self.definitions_by_dependency(binder.rules) {
-            // PostgreSQL does not run a CTE that no query uses, and does not check its privileges.
-            // Each use binds the body again, and records what it needs.
+            // This bind only checks the body. A query that uses the CTE binds it again, and then
+            // the statement needs the privileges of the body.
             resolver.bind_without_running(|| {
                 bind_cte(
                     cte,
@@ -405,9 +402,9 @@ impl<'a> CteScope<'a> {
         Ok(())
     }
 
-    /// The CTEs in the order in which PostgreSQL analyzes them: as written, but with RECURSIVE a
-    /// CTE comes after the CTEs that its body names. Port of `TopologicalSort`. CTEs that name
-    /// each other in a circle stay as written, and binding refuses them.
+    /// Returns the CTEs in the order in which PostgreSQL binds them: as written, but in WITH
+    /// RECURSIVE a CTE comes after the CTEs that it names. Port of `TopologicalSort`. CTEs that
+    /// name each other stay as written, and binding refuses them.
     fn definitions_by_dependency(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,
@@ -423,7 +420,7 @@ impl<'a> CteScope<'a> {
             other.cte_id != cte.cte_id
                 && counter.count_select(&cte.select, &mut RecursiveRefScope::new()) > 0
         };
-        // Each CTE with the ids of the CTEs that its body names.
+        // Each CTE, and the IDs of the CTEs that its body names.
         let mut rest: Vec<(&CteDefinition, Vec<usize>)> = self
             .definitions
             .iter()
@@ -713,15 +710,15 @@ impl RecursiveRefCounter<'_> {
     }
 }
 
-/// Plans one use of a CTE that `defining_scope` defines.
+/// Plans one use of a CTE of `defining_scope`.
 ///
-/// Each use gets separate table and cursor IDs unless it shares materialized
-/// rows. Like SQLite, the body is bound in `from_scope`, the scope of the FROM
-/// clause that uses the CTE, and it can name the CTEs of `defining_scope`. A
-/// dialect can bind it at the WITH clause instead. This function
-/// is on the stack one time for each level of nested CTEs, and one time for
-/// each CTE in a chain of CTEs that read each other, so the work after the
-/// planning of the body is in a function that is not inlined.
+/// Each use gets its own table and cursor IDs, unless the uses share
+/// materialized rows. The body can name the CTEs of `defining_scope`. In SQLite,
+/// `from_scope` is the scope of the FROM clause that uses the CTE. In PostgreSQL,
+/// it is the scope of the WITH clause.
+///
+/// The work after the planning of the body is in a function that is not inlined.
+/// This keeps the stack small when CTEs are nested or read each other.
 fn bind_cte(
     cte_definition: &CteDefinition,
     defining_scope: &CteScope,
@@ -1005,7 +1002,8 @@ fn set_recursive_input_table(
     Ok(input_table_id)
 }
 
-/// The names in the column list of a CTE whose columns are those of `query`. None without a list.
+/// Returns the column list of a CTE, such as `x` in `WITH c(x) AS ..`. None without a list. Fails
+/// if the list does not fit the columns of `query`.
 fn cte_column_names<'a>(
     cte_definition: &'a CteDefinition,
     query: &Plan,
@@ -2857,8 +2855,8 @@ fn parse_join(
     Ok(())
 }
 
-/// Binds `terms`, the condition of the join that added the last table. It cannot name the tables
-/// before `from_item_start`, which are before the last comma.
+/// Binds `terms`, the ON clause of the join that added the last table. It can read only the tables
+/// of its own join, which start at `from_item_start`.
 #[inline(never)]
 fn bind_condition_of_last_join(
     terms: &mut [WhereTerm],

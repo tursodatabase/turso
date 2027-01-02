@@ -11,10 +11,10 @@ use turso_core::dialect::{
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: true,
-        // transformFromClauseItem binds the condition of a JOIN after its two sides.
+        // transformFromClauseItem binds ON after the two sides of the join.
         binds_join_condition_at_join: true,
         returning_uses_table_name: false,
-        // transformSelectStmt calls transformWithClause before all other clauses.
+        // transformSelectStmt binds the WITH clause first.
         binds_ctes_at_with_clause: true,
         plain_with_query_sees_itself_and_later_queries: false,
         // `rowid` and `oid` are ordinary names in PostgreSQL. User tables have no `oid` column

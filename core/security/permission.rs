@@ -392,9 +392,9 @@ impl RequiredPermissions {
         }
     }
 
-    /// Runs `bind`, which binds a query that the statement does not run, and then drops the
-    /// relations of that query. A column that the query reads from a query around it stays, as in
-    /// PostgreSQL.
+    /// Runs `bind` for a query that never runs, such as a CTE that no query uses. The statement
+    /// then needs no privilege on the tables of that query. It still needs the privilege on a
+    /// column that the query reads from a query around it, as in PostgreSQL.
     pub(crate) fn without_relations_of<T>(&self, bind: impl FnOnce() -> T) -> T {
         let count = |list: &Mutex<RequiredPermissionsState>| list.lock().relations.len();
         let before = self.0.as_deref().map(count);

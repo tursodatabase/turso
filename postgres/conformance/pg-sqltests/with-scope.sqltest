@@ -121,7 +121,7 @@ expect {
     2|3|2
 }
 
-# PostgreSQL analyzes a WITH query one time, at its WITH clause.
+# PostgreSQL binds a CTE one time, at its WITH clause.
 
 test with-query-that-no-query-uses-is-checked {
     WITH c AS (SELECT nosuch) SELECT 1;
@@ -140,7 +140,7 @@ expect error {
     column "nosuch" does not exist
 }
 
-# The aggregate in the WITH query belongs to the query that reads wy, also when nothing uses it.
+# sum(wy.a) belongs to the query that reads wy, also when no query uses the CTE.
 @setup tables
 test with-query-that-calls-an-aggregate-of-the-query-around-it {
     SELECT (WITH c AS (SELECT sum(wy.a) AS s) SELECT s FROM c) FROM wy;
@@ -161,9 +161,9 @@ expect {
     2
 }
 
-# A role needs no privilege on the tables of an unused WITH query. It needs one on a column that
-# the WITH query reads from the query around it.
-# PostgreSQL shares roles between databases, so each test has a role of its own.
+# A role needs no privilege on the tables of a CTE that no query uses. It does need the
+# privilege on a column that the CTE reads from the query around it.
+# PostgreSQL shares roles between databases, so each test has its own role.
 test unused-with-query-that-reads-a-private-table {
     CREATE TABLE ws_private (a int);
     CREATE ROLE ws_reader_of_no_table;
@@ -187,7 +187,7 @@ expect error {
     permission denied for table ws_partly_private
 }
 
-# No query reads `c`, so its volatile call does not run.
+# No query uses `c`, so its volatile call does not run.
 test unused-with-query-with-a-volatile-call-in-a-window-argument {
     CREATE TABLE ws_two_rows (a int);
     INSERT INTO ws_two_rows VALUES (1), (2);
@@ -213,7 +213,7 @@ expect @tursopg error {
     a volatile function in a subquery of a window function call is not supported
 }
 
-# A column list can name fewer columns than the query has. The others keep their names.
+# A CTE can name only its first columns. The other columns keep their names.
 test column-list-with-fewer-names-than-columns {
     WITH c(x) AS (SELECT 1, 2) SELECT 1;
     WITH c(x) AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM c;

@@ -152,8 +152,8 @@ impl TyperHandle {
             .map_or(0, |typing| typing.volatile_calls.get())
     }
 
-    /// Runs `bind`, which binds a query that the statement does not run, and then drops the
-    /// volatile calls of that query from [Self::volatile_calls].
+    /// Runs `bind` for a query that never runs. Its volatile calls do not count in
+    /// [Self::volatile_calls].
     pub(super) fn without_volatile_calls_of<T>(&self, bind: impl FnOnce() -> T) -> T {
         let before = self.volatile_calls();
         let result = bind();
@@ -850,7 +850,7 @@ impl StatementTypingState {
         mut keep_evaluated_parts: impl FnMut(&mut Expr) -> Result<()>,
     ) -> Result<()> {
         for column in columns.iter_mut() {
-            // An untyped parameter is text, as in any other result list.
+            // A parameter without a type is text here, as in any other result list.
             if matches!(&column.expr, Expr::Typed(node) if matches!(**node, ast::Typed::Param { .. }))
             {
                 self.finish_result_exprs(&mut [&mut column.expr], ResultListUse::Query, tables)?;

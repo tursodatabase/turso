@@ -1517,7 +1517,7 @@ test having-without-group-by-or-aggregate-errors-instead-of-ignoring-having {
 expect {
 }
 
-# HAVING makes one group of all rows, also when the query calls no aggregate and reads no row.
+# HAVING makes all rows one group, also without an aggregate and for an empty table.
 @setup having_t
 test having-without-group-by-or-aggregate-makes-one-group {
     SELECT 2 HAVING 1 = 1;
@@ -3390,7 +3390,7 @@ expect {
     3
 }
 
-# The subquery returns one row for each outer row, also when it reads no row.
+# The subquery returns one row for each outer row, also when it finds no rows.
 @setup distinct_rows
 test order-by-aggregate-in-subqueries {
     SELECT count(*) FROM (SELECT 1 FROM distinct_rows ORDER BY max(a)) AS s;
