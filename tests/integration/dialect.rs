@@ -5618,7 +5618,7 @@ fn typer_converts_the_values_of_insert() {
             "finish SortOrGroup",
             "finish Result",
             "finish Result",
-            "finish_result_list Query 2",
+            "finish_result_list InsertSource 2",
             "assign a integer Insert",
             "finish Stored",
             "assign b text Insert",
