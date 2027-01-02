@@ -724,7 +724,7 @@ expect {
     3x|3
 }
 
-# PostgreSQL checks the select list of EXISTS, but never computes it.
+# The `$1 IS NULL` in EXISTS never runs, but it is still a use of $1 without a type: an error.
 test untyped-parameter-in-the-select-list-of-exists {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     CREATE TABLE pu (a int4);
@@ -808,7 +808,7 @@ expect {
     f|t
 }
 
-# The error must name the parameter, and not a column that is missing in GROUP BY.
+# The select list equals the GROUP BY term, so the error is about $1, and not about `b`.
 test untyped-parameter-in-a-group-by-term {
     CREATE TABLE pt (a int4 PRIMARY KEY, b text);
     PREPARE p AS SELECT concat(b, $1) FROM pt GROUP BY concat(b, $1);

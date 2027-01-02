@@ -2195,9 +2195,8 @@ pub struct TableReferences {
     records: Option<Box<ScopeRecords>>,
 }
 
-/// The records of a [TableReferences] that only scalar subqueries add. Each
-/// plan, program builder and prepared program keeps a [TableReferences], and
-/// most queries add no record, so the list is boxed at the first record.
+/// The affinities of the scalar subqueries of a [TableReferences]. They are in a
+/// box, because most queries have none.
 #[derive(Debug, Clone, Default)]
 struct ScopeRecords {
     /// The affinity of each single-column scalar subquery in this query scope.

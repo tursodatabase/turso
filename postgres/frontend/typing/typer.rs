@@ -96,7 +96,8 @@ impl Params {
         number
     }
 
-    /// Call this when a use gets its type. A copy of the same node can call it again.
+    /// Removes a use that now has a type. Does nothing if it was already removed, because copies of a
+    /// node have the same number.
     pub(super) fn remove_untyped_use(&mut self, number: Option<NonZeroU32>) {
         if let Some(number) = number {
             self.untyped_uses.remove(&number);

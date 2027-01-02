@@ -2527,7 +2527,7 @@ expect {
     ok
 }
 
-# SQLite ignores the WITH clause of an INSERT with one row, so the row reads the table `c`.
+# SQLite ignores a WITH clause before VALUES with one row. So `c` is the table c, and not the CTE.
 test insert-one-row-reads-the-table-not-the-cte {
     CREATE TABLE w(y);
     CREATE TABLE c(a);
