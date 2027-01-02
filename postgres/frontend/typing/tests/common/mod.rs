@@ -25,6 +25,7 @@ use turso_ast::{
     SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
 use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
+use turso_core::dialect::UsingJoinKind;
 use turso_core::{LimboError, Numeric, Value, ValueBlob};
 use turso_pg_catalog::PgProc;
 
@@ -1202,20 +1203,6 @@ impl T {
                         render_value_type(ty)
                     ))
                 }
-                [UnifyKind::JoinUsing] => {
-                    // PostgreSQL types the equality of the two columns before it merges them, so
-                    // the equality's error comes first. Core's typed_using_equality at #13887 does
-                    // the same.
-                    let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
-                    typer.type_node(&mut equality, &CX)?;
-                    let (left, right) = inputs.split_at_mut(1);
-                    let ty = typer.unify(
-                        &mut [&mut left[0], &mut right[0]],
-                        &[&CX, &CX],
-                        UnifyKind::JoinUsing,
-                    )?;
-                    Ok(render_value_type(ty))
-                }
                 steps => {
                     assert_eq!(steps.len() + 1, inputs.len(), "one kind per set operation");
                     // Core's unify_compound_columns: each operation unifies all arms to its left.
@@ -1229,6 +1216,29 @@ impl T {
                     Ok(render_value_type(ty.expect("a set operation has two arms")))
                 }
             }
+        })();
+        self.compare("query", sql, "", result);
+    }
+
+    /// The type of `x` in `SELECT x FROM a <join> b USING (x)`, where `left` and `right` stand for
+    /// `a.x` and `b.x`.
+    pub(super) fn join_using(
+        &self,
+        sql: &str,
+        join: UsingJoinKind,
+        mut left: Expr,
+        mut right: Expr,
+    ) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            bind(&mut typer, &mut left, &CX)?;
+            bind(&mut typer, &mut right, &CX)?;
+            // PostgreSQL types the equality of the two columns before it merges them, so the
+            // equality's error comes first. Core's typed_using_equality does the same.
+            let mut equality = op("=", left.clone(), right.clone());
+            typer.type_node(&mut equality, &CX)?;
+            let merged = typer.merge_using_columns(&left, &right, join, &CX)?;
+            Ok(render_value_type(typer.value_type(&merged, &CX)?))
         })();
         self.compare("query", sql, "", result);
     }

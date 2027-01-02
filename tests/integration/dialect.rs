@@ -4303,7 +4303,7 @@ mod typing {
                     })?;
                     *node = self.operator(name, *left, *right, context)?;
                 }
-                // The equality and the value of two columns that JOIN USING names.
+                // The equality of two columns that JOIN USING names.
                 Expr::Unresolved(unresolved) => match *unresolved {
                     ast::Unresolved::Operator {
                         name,
@@ -4318,15 +4318,6 @@ mod typing {
                             fields: row.fields,
                             colnames: None,
                             ty: RECORD,
-                        });
-                    }
-                    // The column that FULL JOIN USING makes of the two columns.
-                    ast::Unresolved::Coalesce(mut args) => {
-                        let ty = self.settle_all(&mut args, "COALESCE", context)?;
-                        *node = typed(Typed::Coalesce {
-                            ty,
-                            collation: CollationId::NONE,
-                            args,
                         });
                     }
                     other => {
@@ -4850,6 +4841,28 @@ mod typing {
                     .expect("each input converts to the common type");
             }
             Ok(plain(common))
+        }
+
+        fn merge_using_columns(
+            &mut self,
+            left: &Expr,
+            right: &Expr,
+            join: UsingJoinKind,
+            context: &dyn ColumnTypes,
+        ) -> Result<Expr> {
+            self.log(format!("merge_using_columns {join:?}"));
+            let mut sides = vec![left.clone(), right.clone()];
+            let ty = self.settle_all(&mut sides, "JOIN USING", context)?;
+            Ok(match join {
+                UsingJoinKind::Inner if sides[0] != *left && sides[1] == *right => sides.remove(1),
+                UsingJoinKind::Inner | UsingJoinKind::Left => sides.remove(0),
+                UsingJoinKind::Right => sides.remove(1),
+                UsingJoinKind::Full => typed(Typed::Coalesce {
+                    ty,
+                    collation: CollationId::NONE,
+                    args: sides,
+                }),
+            })
         }
 
         fn finish_result_list(
@@ -5733,7 +5746,7 @@ fn typer_types_join_conditions() {
         &[
             "type_node Unresolved",
             "finish Condition { clause: \"JOIN/USING\" }",
-            "unify JoinUsing integer, integer",
+            "merge_using_columns Inner",
             "type_node Column",
             "type_node Column",
             "type_node Column",

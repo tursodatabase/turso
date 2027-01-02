@@ -931,9 +931,9 @@ fn set_recursive_input_table(
 /// The typed `left = right` condition of a JOIN USING.
 /// Example: `a JOIN b USING (x)` compares `a.x = b.x`.
 ///
-/// Call it before [typed_merged_column], as PostgreSQL does. Example: for an int4 `x`
-/// and a text `x`, PostgreSQL fails with "operator does not exist: integer = text", and not with
-/// "JOIN/USING types integer and text cannot be matched".
+/// Call it before [crate::dialect::StatementTyper::merge_using_columns], as PostgreSQL does.
+/// Example: for an int4 `x` and a text `x`, PostgreSQL fails with "operator does not exist:
+/// integer = text", and not with "JOIN/USING types integer and text cannot be matched".
 pub(super) fn typed_using_equality(
     left: &Expr,
     right: &Expr,
@@ -967,44 +967,6 @@ pub(super) fn typed_using_equality(
         tables,
     )?;
     Ok(equality)
-}
-
-/// The typed value of the column that a JOIN USING makes of its two sides. It has the common
-/// type of both. As in PostgreSQL's `buildMergedJoinVar`, it is the left side for a left join,
-/// the right side for a right join, and `COALESCE(left, right)` for a full join. An inner join
-/// takes the side that needs no cast to the common type, and the left side when both or none
-/// need one.
-/// Example: with an int4 `a.i` and a numeric `n.i`, `i` in `a JOIN n USING (i)` is `n.i`, so a
-/// row with `n.i` 1.0 gives 1.0 and not 1.
-pub(super) fn typed_merged_column(
-    left: &Expr,
-    right: &Expr,
-    join_type: PlanJoinType,
-    table_references: &TableReferences,
-    typing: &crate::translate::typing::StatementTypingState,
-) -> Result<Expr> {
-    let tables = Some(table_references);
-    let (mut cast_left, mut cast_right) = (left.clone(), right.clone());
-    typing.unify(
-        &mut [&mut cast_left, &mut cast_right],
-        &[tables, tables],
-        crate::dialect::UnifyKind::JoinUsing,
-    )?;
-    Ok(match join_type {
-        PlanJoinType::Inner if cast_left != *left && cast_right == *right => cast_right,
-        PlanJoinType::Inner | PlanJoinType::LeftOuter => cast_left,
-        PlanJoinType::RightOuter => cast_right,
-        PlanJoinType::FullOuter => {
-            let mut coalesce = Expr::Unresolved(Box::new(ast::Unresolved::Coalesce(vec![
-                cast_left, cast_right,
-            ])));
-            typing.type_node(&mut coalesce, tables)?;
-            coalesce
-        }
-        PlanJoinType::Semi | PlanJoinType::Anti => {
-            unreachable!("only EXISTS makes a semi-join or an anti-join, and it has no USING")
-        }
-    })
 }
 
 /// In a typed dialect, sets the column types of a recursive CTE's initial query, which the
@@ -1814,10 +1776,8 @@ fn add_join_group_table(
             materialized_cursor_id: None,
             cte: None,
             rules: resolver.schema().ident_rules(),
-            // PostgreSQL puts them before the first table of the join's left side.
         },
     );
-            // SQLite puts them before the table on the left of `USING`.
     joined_table.has_alias = true;
     table_references.add_joined_table(joined_table);
     Ok(())
@@ -1854,8 +1814,10 @@ fn parenthesized_join_output_columns(
             .unwrap_or_default();
 
         // The merged columns of `USING` come before the source columns. Outer
+            // PostgreSQL puts them before the first table of the join's left side.
         // unqualified names find them first.
         let merged_columns = if using_makes_new_column {
+            // SQLite puts them before the table on the left of `USING`.
             resolver.typing.merged_using_columns_before(source_table)
         } else {
             next_using
@@ -1962,7 +1924,6 @@ fn parenthesized_join_output_columns(
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
-            // PostgreSQL keeps an unrelated source column in `*`.
                     names: row_id_names,
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
@@ -2001,6 +1962,7 @@ fn parenthesized_join_output_columns(
             .rsplit_once(':')
             .filter(|(_, suffix)| suffix.chars().all(|ch| ch.is_ascii_digit()))
             .map_or(original_name.as_str(), |(base, _)| base);
+            // PostgreSQL keeps an unrelated source column in `*`.
         while let Some(previous_index) = columns[..column_index].iter().position(|column| {
             crate::schema::ident::same(resolver.schema().ident_rules(), &column.name, &column_name)
         }) {
@@ -3111,7 +3073,6 @@ fn find_left_using_column(
         |(table_index, column_index)| {
             let table = &tables[table_index];
             (table.internal_id, &table.table, column_index)
-/// PostgreSQL mode uses the result only for a column that no earlier join merged.
         },
     ))))
 }
@@ -3150,6 +3111,7 @@ fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Res
     for_each_outer_read(&subquery.plan, &mut |read| {
         read_table_ids.push(read.internal_id);
         Ok(())
+/// PostgreSQL mode uses the result only for a column that no earlier join merged.
     })?;
     Ok(tables_on_its_left
         .iter()

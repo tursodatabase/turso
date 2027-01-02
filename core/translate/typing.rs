@@ -13,7 +13,7 @@ use super::plan::{
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
     AssignKind, AssignTarget, CallResolution, ExprClauseKind, ResultListUse, StatementClock,
-    StatementTyper, UnifyKind, WrittenCall,
+    StatementTyper, UnifyKind, UsingJoinKind, WrittenCall,
 };
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
@@ -423,8 +423,21 @@ impl TyperHandle {
         };
         let equality =
             crate::translate::expand::typed_using_equality(&left, &right, tables, typing)?;
-        let value = crate::translate::expand::typed_merged_column(
-            &left, &right, join_type, tables, typing,
+        let value = typing.typer.borrow_mut().merge_using_columns(
+            &left,
+            &right,
+            match join_type {
+                JoinType::Inner => UsingJoinKind::Inner,
+                JoinType::LeftOuter => UsingJoinKind::Left,
+                JoinType::RightOuter => UsingJoinKind::Right,
+                JoinType::FullOuter => UsingJoinKind::Full,
+                JoinType::Semi | JoinType::Anti => {
+                    unreachable!(
+                        "only EXISTS makes a semi-join or an anti-join, and it has no USING"
+                    )
+                }
+            },
+            &typing.bound_names(Some(tables)),
         )?;
         let mut source_columns = SmallVec::new();
         walk_expr(&value, &mut |read: &Expr| {

@@ -246,7 +246,6 @@ pub enum UnifyKind {
     Intersect,
     Except,
     Values,
-    JoinUsing,
 }
 
 /// How a query's result list is used.

@@ -22,6 +22,15 @@ pub use ast::typed::{
     OperatorFamily, ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
+/// The join of [StatementTyper::merge_using_columns].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsingJoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
 /// The name and the type of each column of one call in FROM.
 pub type CallColumns = Vec<(String, ast::ValueType)>;
 
@@ -342,13 +351,25 @@ pub trait StatementTyper {
 
     /// Finds one common type for `inputs` and casts each to it.
     /// Example: `SELECT 1 UNION SELECT 2.5` makes both columns numeric. Also used for VALUES
-    /// rows and JOIN USING columns.
+    /// rows.
     fn unify(
         &mut self,
         inputs: &mut [&mut ast::Expr],
         contexts: &[&dyn ast::ColumnTypes],
         place: UnifyKind,
     ) -> Result<ast::ValueType>;
+
+    /// Returns the typed value of the column that JOIN USING makes of a column of each side.
+    /// Example: with an int4 `a.i` and an int8 `b.i`, `i` in `a FULL JOIN b USING (i)` is
+    /// `COALESCE(a.i::int8, b.i)`. Core typed `left = right` before.
+    /// - `left`: a column, or the value of a column that an earlier join merged.
+    fn merge_using_columns(
+        &mut self,
+        left: &ast::Expr,
+        right: &ast::Expr,
+        join: UsingJoinKind,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<ast::Expr>;
 
     /// Applies the rules of a SELECT list or a RETURNING list.
     /// Example: `SELECT 'abc'` returns a text column, because a query cannot return `unknown`.

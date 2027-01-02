@@ -13,6 +13,7 @@ use turso_core::dialect::{
     DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
     FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, NodeProperties,
     OperatorFamily, ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    UsingJoinKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -724,6 +725,16 @@ impl StatementTyper for PgStatementTyper {
         place: UnifyKind,
     ) -> Result<ast::ValueType> {
         self.0.unify(inputs, contexts, place)
+    }
+
+    fn merge_using_columns(
+        &mut self,
+        left: &ast::Expr,
+        right: &ast::Expr,
+        join: UsingJoinKind,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<ast::Expr> {
+        self.0.merge_using_columns(left, right, join, context)
     }
 
     fn finish_result_list(
