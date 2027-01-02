@@ -19,10 +19,11 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use crate::classes::ClassKind;
 use crate::typing::{Oid, TyperState};
 use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
-use turso_core::schema::{RelationKind, Schema};
+use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{walk_expr_mut, CmdContext, Connection, LimboError, WalkControl, MAIN_DB_ID};
 use turso_pg_catalog::{CatalogTable as _, PgProc, PgTrigger, PG_CATALOG_NAMESPACE};
@@ -311,7 +312,7 @@ fn refuse_replace_of_function_that_an_index_uses(
             && state
                 .classes
                 .get_by_oid(object.oid)
-                .is_some_and(|class| class.relkind == RelationKind::Index);
+                .is_some_and(|class| class.relkind == ClassKind::Index);
         if is_index && targets.contains(referenced) {
             return Err(not_supported(format!(
                 "CREATE OR REPLACE FUNCTION of a function that an index uses ({} depends on {})",

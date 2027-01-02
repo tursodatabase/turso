@@ -1,6 +1,7 @@
 use crate::attributes::{index_column_type, index_expression_type, AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
+use crate::classes::ClassKind;
 use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
@@ -1477,11 +1478,11 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
                 // As in pg_class, the query of CREATE TABLE ... AS does not
                 // see the table that its statement creates, which the
                 // schema does not have yet.
-                RelationKind::Table => {
+                ClassKind::Table => {
                     schema.get_btree_table(class.relnamespace, &class.relname)?;
                     false
                 }
-                RelationKind::View => true,
+                ClassKind::View => true,
                 _ => return None,
             };
             let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
@@ -3372,31 +3373,9 @@ fn push_check_column_numbers(
     .expect("collecting the columns of a CHECK expression does not fail");
 }
 
-/// The name of relation `name` of `namespace` as PostgreSQL writes it in
-/// definitions and messages: bare when the search path finds this relation
-/// by that name, and qualified with its schema otherwise, each part quoted
-/// where needed. A table is named as it was created, as pg_class shows it.
-pub(crate) fn relation_name(
-    conn: &Connection,
-    schema: &Schema,
-    namespace: NamespaceId,
-    name: &str,
-) -> String {
-    let class = crate::classes::class_catalog(schema)
-        .and_then(|catalog| catalog.get_by_name(namespace, name));
-    if let Some(class) = class {
-        return class_name(conn, schema, class);
-    }
-
-    format!(
-        "{}.{}",
-        quote_identifier(schema_name_of(schema, namespace)),
-        quote_identifier(&declared_relation_name(schema, namespace, name))
-    )
-}
-
-/// The name of the relation of the pg_class row `class`, as
-/// [relation_name] writes it.
+/// The name of the relation of the pg_class row `class` as PostgreSQL writes it in definitions
+/// and messages: bare when the search path finds this relation by that name, and qualified with
+/// its schema otherwise, each part quoted where needed.
 pub(crate) fn class_name(
     conn: &Connection,
     schema: &Schema,
@@ -3412,19 +3391,6 @@ pub(crate) fn class_name(
         quote_identifier(schema_name_of(schema, class.relnamespace)),
         quote_identifier(&class.relname)
     )
-}
-
-/// The bare name of relation `name` of `namespace`, as it was declared.
-fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -> String {
-    crate::classes::class_catalog(schema)
-        .and_then(|catalog| catalog.get_by_name(namespace, name))
-        .map(|class| class.relname.clone())
-        .or_else(|| {
-            schema
-                .get_btree_table(namespace, name)
-                .map(|table| table.name.as_str().to_string())
-        })
-        .unwrap_or_else(|| name.to_string())
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
@@ -3740,7 +3706,7 @@ fn catalog_indexes(schema: &Schema) -> Vec<CatalogIndex> {
 fn catalog_index_by_oid(schema: &Schema, oid: i64) -> Option<CatalogIndex> {
     let classes = crate::classes::class_catalog(schema)?;
     let class = classes.get_by_oid(oid)?;
-    if class.relkind != RelationKind::Index {
+    if class.relkind != ClassKind::Index {
         return None;
     }
     let table_class = classes.get_by_oid(class.relindrelid)?;

@@ -648,6 +648,9 @@ fn translate_parsed<'a>(
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
+    // FIXME(pg-composite): core looks for the name in the schema of the engine only, where a
+    // composite type has no relation, so IF NOT EXISTS of its name fails with 42P07 where
+    // PostgreSQL skips. A name lookup that asks the dialect for its own relations would replace this.
     if let Some(table) = create_table_if_not_exists_name(&parse_result) {
         if pg_conn.conn.create_table_if_not_exists_is_noop(&table)? {
             let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
@@ -2551,7 +2554,7 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
         .any(|namespace| {
             conn.with_schema(namespace.database_id(), |s| {
                 s.relation_kind(namespace.target.id, name).is_some()
-            })
+            }) || class_name_is_taken(conn, namespace, name)
         })
 }
 
@@ -4077,7 +4080,8 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
     sequences.sort();
     // Without frontend state, the database has no user types.
     let types = match crate::schema_state::schema_state(&current) {
-        Some(state) => state.types.names_in_schema(
+        Some(state) => crate::user_types::types_in_drop_order(
+            state,
             crate::typing::Oid::try_from(crate::namespace::namespace_oid(namespace))
                 .expect("the oid of a schema is an oid"),
         ),

@@ -16,7 +16,7 @@ use crate::errcodes::{
 use crate::names::extract_key_columns;
 use crate::{ParseError, ParseResult};
 
-/// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
+/// CREATE TYPE AS ENUM or AS a composite, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
 #[derive(Debug, Clone)]
 pub struct PgTypeCatalogStmt {
     pub sql: String,
@@ -29,6 +29,11 @@ pub enum PgTypeStmt {
     CreateEnum {
         name: PgTypeName,
         labels: Vec<String>,
+    },
+    /// `CREATE TYPE name AS (field type, ...)`.
+    CreateComposite {
+        name: PgTypeName,
+        fields: Vec<PgCompositeField>,
     },
     /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`.
     DropType {
@@ -61,6 +66,12 @@ pub enum PgTypeStmt {
         old: String,
         new: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCompositeField {
+    pub name: String,
+    pub ty: ast::Type,
 }
 
 /// One constraint element of CREATE DOMAIN, in statement order.
@@ -139,6 +150,37 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 })
                 .collect::<Result<_, _>>()?,
         },
+        NodeRef::CompositeTypeStmt(create) => {
+            let typevar = create
+                .typevar
+                .as_ref()
+                .ok_or_else(|| ParseError::internal_error("CREATE TYPE AS names no type"))?;
+            if !typevar.catalogname.is_empty() {
+                return Err(ParseError::sqlstate(
+                    crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "cross-database references are not implemented: {}.{}.{}",
+                        typevar.catalogname, typevar.schemaname, typevar.relname
+                    ),
+                ));
+            }
+            PgTypeStmt::CreateComposite {
+                name: PgTypeName {
+                    schema: (!typevar.schemaname.is_empty()).then(|| typevar.schemaname.clone()),
+                    name: typevar.relname.clone(),
+                },
+                fields: create
+                    .coldeflist
+                    .iter()
+                    .map(|field| match &field.node {
+                        Some(Node::ColumnDef(column)) => composite_field(column),
+                        _ => Err(ParseError::internal_error(
+                            "a field of CREATE TYPE AS is not a column definition",
+                        )),
+                    })
+                    .collect::<Result<_, _>>()?,
+            }
+        }
         NodeRef::CreateDomainStmt(create) => {
             let base = create
                 .type_name
@@ -203,6 +245,23 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
         }
         _ => return Ok(None),
     }))
+}
+
+/// The field of `CREATE TYPE ... AS (...)` that `column` is.
+fn composite_field(column: &pg_query::protobuf::ColumnDef) -> Result<PgCompositeField, ParseError> {
+    if column.coll_clause.is_some() {
+        return Err(ParseError::not_supported(
+            "COLLATE on a field of a composite type",
+        ));
+    }
+    let ty = column
+        .type_name
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("a field of CREATE TYPE AS has no type"))?;
+    Ok(PgCompositeField {
+        name: column.colname.clone(),
+        ty: crate::translator::PostgreSQLTranslator::new().translate_attribute_type_name(ty)?,
+    })
 }
 
 /// The CREATE DOMAIN element of `constraint`. Refusals use PostgreSQL's messages.
@@ -470,6 +529,81 @@ mod tests {
 
     fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
         type_statement_of(sql, &crate::parse(sql)?)
+    }
+
+    #[test]
+    fn create_composite_type_is_read_from_its_text() {
+        let PgTypeStmt::CreateComposite { name, fields } =
+            parse_type_statement("CREATE TYPE s.pair AS (a int, b text[], \"C\" numeric(5,2))")
+                .unwrap()
+        else {
+            panic!("not a composite type");
+        };
+        assert_eq!(
+            name,
+            PgTypeName {
+                schema: Some("s".into()),
+                name: "pair".into()
+            }
+        );
+        let fields: Vec<(&str, &str, u32)> = fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.as_str(),
+                    field.ty.name.as_str(),
+                    field.ty.array_dimensions,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [("a", "int4", 0), ("b", "text", 1), ("C", "numeric", 0)]
+        );
+        let PgTypeStmt::CreateComposite { fields, .. } =
+            parse_type_statement("CREATE TYPE nothing AS ()").unwrap()
+        else {
+            panic!("not a composite type");
+        };
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn a_composite_type_field_keeps_the_number_of_array_bounds() {
+        let PgTypeStmt::CreateComposite { fields, .. } =
+            parse_type_statement("CREATE TYPE pair AS (a int[][], b int[3][4], c int)").unwrap()
+        else {
+            panic!("not a composite type");
+        };
+        let dimensions: Vec<u32> = fields
+            .iter()
+            .map(|field| field.ty.array_dimensions)
+            .collect();
+        assert_eq!(dimensions, [2, 2, 0]);
+    }
+
+    #[test]
+    fn a_composite_type_in_another_database_is_refused() {
+        let error = parse_type_statement("CREATE TYPE otherdb.s.pair AS (a int)").unwrap_err();
+        assert!(matches!(
+            error,
+            ParseError::Sqlstate {
+                sqlstate: ERRCODE_FEATURE_NOT_SUPPORTED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_composite_type_field_with_a_collation_is_refused() {
+        let error = parse_type_statement("CREATE TYPE pair AS (a text COLLATE \"C\")").unwrap_err();
+        assert!(matches!(
+            error,
+            ParseError::Sqlstate {
+                sqlstate: ERRCODE_FEATURE_NOT_SUPPORTED,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -555,8 +555,10 @@ fn composite_properties(
     typrelid: Oid,
 ) -> Result<Properties> {
     // FIXME(pg-composite): PostgreSQL reads the columns of the row type of a
-    // table that a user created in pg_attribute, which has the built-in rows
-    // only here. A lookup of pg_attribute in TypeLookup replaces this refusal.
+    // table or a composite type that a user created in pg_attribute, which has
+    // the built-in rows only here. The fields of a composite type are in
+    // `CatalogLookup::relation_attributes`, and a lookup of the columns of a
+    // user's relation in TypeLookup replaces this refusal.
     if type_id >= FIRST_NORMAL_OBJECT_ID {
         return Err(Report::unsupported(format!(
             "comparison of values of composite type {} is not supported",
@@ -637,6 +639,7 @@ pub(crate) fn builtin_relation_attributes(relid: Oid) -> Vec<Attribute> {
             attname: attr.attname.to_string(),
             atttypid: attr.atttypid,
             attcollation: attr.attcollation,
+            atttypmod: attr.atttypmod,
             attisdropped: attr.attisdropped,
         })
         .collect()

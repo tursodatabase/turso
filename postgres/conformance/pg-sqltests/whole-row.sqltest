@@ -804,7 +804,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    column "r" has unsupported type public.t
+    CREATE TABLE AS of a column of type public.t, which is not in pg_catalog, is not supported
 }
 
 @setup t_and_u

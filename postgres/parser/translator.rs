@@ -282,9 +282,9 @@ impl PostgreSQLTranslator {
             NodeRef::TruncateStmt(truncate) => self.translate_truncate(truncate)?,
             NodeRef::ViewStmt(_) => self.translate_create_view()?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
-            NodeRef::CreateEnumStmt(_) => {
+            NodeRef::CreateEnumStmt(_) | NodeRef::CompositeTypeStmt(_) => {
                 return Err(ParseError::internal_error(
-                    "the frontend runs CREATE TYPE ... AS ENUM itself",
+                    "the frontend runs CREATE TYPE itself",
                 ))
             }
             NodeRef::AlterEnumStmt(_) => {
@@ -1045,19 +1045,7 @@ impl PostgreSQLTranslator {
             },
             _ => None,
         };
-        let mut col_type = self.translate_type_name(type_name)?;
-        // attndims keeps the number of array bounds, though the type ignores it.
-        col_type.array_dimensions = u32::try_from(type_name.array_bounds.len())
-            .ok()
-            .filter(|dimensions| *dimensions <= ast::MAX_ARRAY_DIMENSIONS)
-            // FIXME(pg-array-dims): PostgreSQL takes any number of array bounds. Core
-            // keeps at most MAX_ARRAY_DIMENSIONS. A wider attndims removes this.
-            .ok_or_else(|| {
-                ParseError::not_supported(format!(
-                    "a column type with more than {} array bounds",
-                    ast::MAX_ARRAY_DIMENSIONS
-                ))
-            })?;
+        let mut col_type = self.translate_attribute_type_name(type_name)?;
         if let Some(serial_type) = serial_type {
             if col_type.array_dimensions > 0 {
                 return Err(ParseError::sqlstate(

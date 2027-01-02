@@ -851,6 +851,7 @@ mod tests {
                 attname: name.to_string(),
                 atttypid,
                 attcollation: 0,
+                atttypmod: -1,
                 attisdropped: false,
             }]
         };

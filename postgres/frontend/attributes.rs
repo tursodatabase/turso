@@ -48,6 +48,7 @@ use crate::catalog_writer::{
 };
 use crate::classes::{class_catalog, is_unfinished_table};
 use crate::error::{not_supported, sqlstate_error};
+use crate::functions::session::Attribute as LookupAttribute;
 use crate::indexes::NewIndex;
 use crate::roles::RoleCatalog;
 use crate::schema_state::schema_state;
@@ -273,6 +274,11 @@ pub(crate) struct StoredColumns {
 }
 
 impl StoredColumns {
+    /// The columns that the rows say the relation has, in the order of their numbers.
+    pub(crate) fn attributes(&self) -> &[Attribute] {
+        &self.attributes
+    }
+
     /// Fails unless these are the columns of `table`, the table of the
     /// schema with the name `relname`. The text of a table and its rows
     /// are two copies of its columns, so a difference is corruption. Only
@@ -471,6 +477,17 @@ pub(crate) struct Attribute {
 }
 
 impl Attribute {
+    /// The attribute as the catalog lookups of the functions have it.
+    pub(crate) fn lookup_attribute(&self) -> LookupAttribute {
+        LookupAttribute {
+            attname: self.name.clone(),
+            atttypid: self.ty.ty.id.0,
+            attcollation: self.ty.collation.0,
+            atttypmod: self.ty.ty.modifier.0,
+            attisdropped: false,
+        }
+    }
+
     /// The attribute of `column`, a column of a table.
     fn of_table_column(column: &Column) -> Result<Self> {
         Ok(Self {
@@ -480,6 +497,19 @@ impl Attribute {
             generated: column.is_stored_generated(),
             ..Self::of_column(column)?
         })
+    }
+
+    /// The attribute of a field of a composite type, which has no default and no identity.
+    pub(crate) fn of_field(name: String, ty: ast::ValueType, dimensions: u32) -> Self {
+        Self {
+            name,
+            ty,
+            dimensions,
+            not_null: false,
+            has_default: false,
+            identity: None,
+            generated: false,
+        }
     }
 
     /// The attribute of `column`, a column of a relation that is not a
