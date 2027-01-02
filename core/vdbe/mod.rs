@@ -2408,8 +2408,9 @@ pub(crate) struct StmtFkViolations {
     /// The foreign keys with open non-action violations, in the order of their
     /// first violation.
     broken_keys: Vec<BrokenFk>,
-    /// Whether a count of a RESTRICT key came before `broken_keys`.
-    restrict_counted_first: bool,
+    /// How many of `broken_keys` came before the first count of a RESTRICT
+    /// key, or None without such a count.
+    broken_before_restrict: Option<usize>,
     /// RESTRICT violation that `FkRestrict` kept, the one that PostgreSQL
     /// checks first (see [Self::record_restrict]).
     /// Boxed, because few statements have one.
@@ -2427,9 +2428,9 @@ struct BrokenFk {
 #[derive(Clone)]
 struct PendingFkRestrictViolation {
     error: LimboError,
-    /// True if a non-action violation was already open when this RESTRICT
-    /// fired and `count` has not returned to zero since.
-    preceded_by_violation: bool,
+    /// How many of the keys in [StmtFkViolations::broken_keys] PostgreSQL
+    /// checks before this one.
+    broken_before: usize,
     /// Subprogram depth of the program that kept the violation.
     subprogram_depth: usize,
 }
@@ -2442,7 +2443,7 @@ impl StmtFkViolations {
     fn clear(&mut self) {
         self.count = 0;
         self.broken_keys.clear();
-        self.restrict_counted_first = false;
+        self.broken_before_restrict = None;
         self.restrict_violation = None;
     }
 
@@ -2478,7 +2479,8 @@ impl StmtFkViolations {
     /// Counts a child row that the RESTRICT check of its key looks for again
     /// after the last row of the statement.
     fn count_pending_restrict(&mut self) {
-        self.restrict_counted_first |= self.broken_keys.is_empty();
+        self.broken_before_restrict
+            .get_or_insert(self.broken_keys.len());
         self.count += 1;
     }
 
@@ -2492,15 +2494,23 @@ impl StmtFkViolations {
 
         if self.count == 0 {
             self.broken_keys.clear();
-            self.restrict_counted_first = false;
+            self.broken_before_restrict = None;
             if let Some(restrict) = &mut self.restrict_violation {
-                restrict.preceded_by_violation = false;
+                restrict.broken_before = 0;
             }
         } else if let Some(i) = (self.broken_keys.iter()).position(|b| Arc::ptr_eq(&b.key, key)) {
             let broken = &mut self.broken_keys[i];
             broken.count -= 1;
             if broken.count == 0 {
                 self.broken_keys.remove(i);
+                let restrict = self.restrict_violation.as_mut();
+                for before in (self.broken_before_restrict.iter_mut())
+                    .chain(restrict.map(|restrict| &mut restrict.broken_before))
+                {
+                    if i < *before {
+                        *before -= 1;
+                    }
+                }
             } else if let LimboError::ConstraintViolation(violation) = &mut broken.error {
                 // The repaired violation can be the one that the error describes.
                 violation.values.clear();
@@ -2523,26 +2533,22 @@ impl StmtFkViolations {
         );
         self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
             error,
-            preceded_by_violation: !self.restrict_counted_first && !self.broken_keys.is_empty(),
+            broken_before: (self.broken_before_restrict).unwrap_or(self.broken_keys.len()),
             subprogram_depth,
         }));
     }
 
     fn pending_error(&self) -> Option<LimboError> {
-        let has_open_count = self.count > 0;
-        match (has_open_count, &self.restrict_violation) {
-            (false, None) => None,
-            (false, Some(restrict)) => Some(restrict.error.clone()),
-            (true, Some(restrict)) if !restrict.preceded_by_violation => {
+        let is_open = self.count > 0;
+        match (&self.restrict_violation, self.broken_keys.first()) {
+            (Some(restrict), _) if !is_open || restrict.broken_before == 0 => {
                 Some(restrict.error.clone())
             }
-            (true, restrict) => Some(match (self.broken_keys.first(), restrict) {
-                (Some(broken), _) => broken.error.clone(),
-                (None, Some(restrict)) => restrict.error.clone(),
-                (None, None) => {
-                    LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string())
-                }
-            }),
+            _ if !is_open => None,
+            (_, Some(broken)) => Some(broken.error.clone()),
+            (_, None) => Some(LimboError::ForeignKeyConstraint(
+                "FOREIGN KEY constraint failed".to_string(),
+            )),
         }
     }
 }
