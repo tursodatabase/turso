@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::EnumType;
-use crate::typing::{Oid, TyperState};
+use crate::typing::{Builtins, Catalog, Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{Schema, Table};
