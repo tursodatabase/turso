@@ -188,7 +188,6 @@ expect {
     fktable2_very_very_long_column_name_to_exceed_63_character_fkey
 }
 
-@compat-gap "syntax:foreign-key"
 test fk-rejects-system-column-in-referencing-list {
     CREATE TABLE p (someoid oid PRIMARY KEY);
     CREATE TABLE c (a int, FOREIGN KEY (tableoid) REFERENCES p (someoid));
@@ -197,12 +196,7 @@ test fk-rejects-system-column-in-referencing-list {
 expect error {
     system columns cannot be used in foreign keys
 }
-@sqlstate 42703
-expect @tursopg error {
-    unknown column "tableoid" in foreign key definition
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-rejects-system-column-in-referenced-list {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (a oid, FOREIGN KEY (a) REFERENCES p (tableoid));
@@ -210,10 +204,6 @@ test fk-rejects-system-column-in-referenced-list {
 @sqlstate 0A000
 expect error {
     system columns cannot be used in foreign keys
-}
-@sqlstate 42703
-expect @tursopg error {
-    column "tableoid" referenced in foreign key constraint does not exist
 }
 
 test fk-two-inline-references-on-one-column {

@@ -4,12 +4,13 @@ use crate::translate::plan::BitSet;
 use crate::vdbe::{
     builder::CursorType,
     insn::{
-        ClearBtreeCount, DeferredFkCounter, FkCounterKind, HaltAction, IntegrityCkData,
+        ClearBtreeCount, DeferredFkCounter, FkCounterKind, HaltError, HaltOutcome, IntegrityCkData,
         RegisterOrLiteral, SorterOpenData,
     },
 };
 
 use super::{Insn, InsnReference, PreparedProgram, Value};
+use crate::error::LimboError;
 use crate::function::{Func, ScalarFunc};
 use crate::translate::eqp::EqpCteMaterialization;
 
@@ -877,52 +878,28 @@ fn insn_to_row(
                 *fullscan as i64,
                 "".to_string(),
             ),
-            Insn::Halt {
-                err_code,
-                description,
-                on_error,
-                description_reg,
-                ..
-            } => {
-                let p3 = description_reg.unwrap_or(0) as i64;
-                (
-                    "Halt",
-                    *err_code as i64,
-                    0,
-                    p3,
-                    Value::build_text(description.clone()),
-                    0,
-                    if *err_code != 0 || *on_error == HaltAction::Ignore {
-                        on_error.to_string()
-                    } else {
-                        String::new()
-                    },
-                )
+            Insn::Halt { outcome } => {
+                let (p1, p3, p4, comment) = match outcome {
+                    HaltOutcome::Done(text) => (0, 0, Value::build_text(*text), String::new()),
+                    HaltOutcome::SkipRow => {
+                        (0, 0, Value::build_text(""), "RAISE(IGNORE)".to_string())
+                    }
+                    HaltOutcome::Fail(error) => {
+                        let text_reg = match **error {
+                            HaltError::Raise { message_reg, .. } => message_reg,
+                            HaltError::Dialect { start_reg, .. } => start_reg,
+                            HaltError::Known(_) | HaltError::Constraint { .. } => 0,
+                        };
+                        let (p1, p4, comment) = halt_error_to_row(error);
+                        (p1, text_reg as i64, p4, comment)
+                    }
+                };
+                ("Halt", p1, 0, p3, p4, 0, comment)
             }
-            Insn::HaltIfNull {
-                err_code,
-                target_reg,
-                description,
-                on_error,
-                ..
-            } => (
-                "HaltIfNull",
-                *err_code as i64,
-                0,
-                *target_reg as i64,
-                Value::build_text(description.clone()),
-                0,
-                on_error.to_string(),
-            ),
-            Insn::RowSecurityViolation { denial } => (
-                "RowSecurityViolation",
-                0,
-                0,
-                0,
-                Value::build_text(denial.to_string()),
-                0,
-                "".to_string(),
-            ),
+            Insn::HaltIfNull { target_reg, error } => {
+                let (p1, p4, comment) = halt_error_to_row(error);
+                ("HaltIfNull", p1, 0, *target_reg as i64, p4, 0, comment)
+            }
             Insn::CheckPermissions { relation } => (
                 "CheckPermissions",
                 0,
@@ -931,15 +908,6 @@ fn insn_to_row(
                 Value::build_text(relation.object.to_string()),
                 0,
                 format!("needs {:?}", relation.required),
-            ),
-            Insn::NotSupported { message } => (
-                "NotSupported",
-                0,
-                0,
-                0,
-                Value::build_text(message.clone()),
-                0,
-                "".to_string(),
             ),
             Insn::Transaction { db, tx_mode, schema_cookie} => (
                 "Transaction",
@@ -2886,6 +2854,30 @@ fn insn_to_row(
             ),
         ),
     }
+}
+
+/// P1, P4 and the comment of an instruction that fails with `error`.
+fn halt_error_to_row(error: &HaltError) -> (i64, Value, String) {
+    let text = match error {
+        HaltError::Known(error) => error.to_string(),
+        HaltError::Constraint { description, .. } => description.to_string(),
+        HaltError::Raise { .. } | HaltError::Dialect { .. } => String::new(),
+    };
+    let action = error.action();
+    let comment = match error {
+        HaltError::Raise { .. } | HaltError::Known(LimboError::Raise(..)) => {
+            format!("RAISE({action})")
+        }
+        HaltError::Dialect {
+            start_reg, count, ..
+        } => format!("{action} with r[{start_reg}..{}]", start_reg + count - 1),
+        HaltError::Known(_) | HaltError::Constraint { .. } => action.to_string(),
+    };
+    (
+        error.sqlite_extended_result_code() as i64,
+        Value::build_text(text),
+        comment,
+    )
 }
 
 pub(super) fn insn_to_row_with_comment(

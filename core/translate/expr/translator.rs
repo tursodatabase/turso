@@ -2,7 +2,7 @@ use super::*;
 use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum NoConstantOptReason {
     /// The expression translation involves reusing register(s),
     /// so hoisting those register assignments is not safe.
@@ -17,6 +17,12 @@ pub enum NoConstantOptReason {
     /// loads into that register one time keeps the value that the trigger set
     /// for an earlier row.
     TriggerAssignment,
+    /// The statement computes a generated column after its BEFORE triggers,
+    /// because the dialect computes it only then. In the triggers, the register
+    /// of the column held NULL, or the value that a trigger assigned. A
+    /// constant that the statement loads into that register one time does not
+    /// replace these values for each row.
+    GeneratedAfterTriggers,
 }
 
 /// Controls how binary expressions are emitted.
@@ -372,6 +378,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             tests,
             scan: true,
+            row_test,
             affinity_str: _,
         } => typed::emit_in_subquery_scan(
             program,
@@ -379,7 +386,7 @@ fn translate_subquery_result_expr(
             resolver,
             lhs.as_deref().expect("an IN subquery has a left side"),
             *not_in,
-            (*cursor_id, tests),
+            (*cursor_id, tests, *row_test),
             target_register,
         ),
         SubqueryType::In {
@@ -387,7 +394,12 @@ fn translate_subquery_result_expr(
             affinity_str,
             tests,
             scan: false,
+            row_test,
         } => {
+            turso_assert!(
+                *row_test == ast::SubqueryRowTest::default(),
+                "a search of the ephemeral index finds only the rows whose column tests are all true"
+            );
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
             // jump here when we can definitely include the row (result = 1/true)
@@ -608,15 +620,13 @@ fn translate_subquery_result_expr(
                 ));
             }
             if let Some(row_count_reg) = *row_count_reg {
-                program.emit_insn(Insn::HaltIfNull {
-                    constraint_info: None,
-                    target_reg: row_count_reg,
-                    err_code: SQLITE_ERROR,
-                    description: CompactString::const_new(
-                        "more than one row returned by a subquery used as an expression",
-                    ),
-                    on_error: crate::error::ErrorAction::Abort,
-                });
+                let error = resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_second_row_of_scalar_subquery()
+                    .expect_err("core counts the rows only if the dialect refuses a second one");
+                program.emit_halt_err_if_null(row_count_reg, error);
             }
             program.emit_insn(Insn::Copy {
                 src_reg: result_reg_start + column,
@@ -2490,33 +2500,24 @@ fn translate_raise_expr(
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
 
-            let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);
-            let err_code = if in_trigger {
-                SQLITE_CONSTRAINT_TRIGGER
-            } else {
-                SQLITE_ERROR
-            };
+            let action = ErrorAction::from_resolve_type(*resolve_type);
             match msg_expr {
                 Some(e) => match e.as_ref() {
                     ast::Expr::Literal(ast::Literal::String(s)) => {
-                        program.emit_insn(Insn::Halt {
-                            constraint_info: None,
-                            err_code,
-                            description: sanitize_string(s).into(),
-                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: None,
-                        });
+                        program.emit_halt_err(LimboError::raise(
+                            sanitize_string(s),
+                            action,
+                            in_trigger,
+                        ));
                     }
                     _ => {
                         // Expression-based error message: evaluate at runtime
                         let reg = program.alloc_register();
                         translate_expr(program, referenced_tables, e, reg, resolver)?;
-                        program.emit_insn(Insn::Halt {
-                            constraint_info: None,
-                            err_code,
-                            description: CompactString::default(),
-                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: Some(crate::vdbe::insn::to_u32(reg)),
+                        program.emit_halt_err(HaltError::Raise {
+                            message_reg: crate::vdbe::insn::to_u32(reg),
+                            action,
+                            in_trigger,
                         });
                     }
                 },

@@ -23,6 +23,7 @@ serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 proptest = "1.9"
+rusqlite = { workspace = true }
 turso_pg_parser = { workspace = true }
 turso_pg_client = { workspace = true }
 

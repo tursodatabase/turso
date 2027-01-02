@@ -856,6 +856,24 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    // ExecSetParamPlan and ExecScanSubPlan.
+    fn check_second_row_of_scalar_subquery(&self) -> Result<()> {
+        Err(sqlstate_error(
+            turso_pg_parser::errcodes::ERRCODE_CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression",
+            None,
+        ))
+    }
+
+    // ExecOnConflictUpdate.
+    fn check_do_update_of_written_row(&self) -> Result<()> {
+        Err(sqlstate_error_with_hint(
+            turso_pg_parser::errcodes::ERRCODE_CARDINALITY_VIOLATION,
+            "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+        ))
+    }
+
     // FIXME(pg-snapshot): PostgreSQL accepts it. A subquery that reads the table as it was before
     // the statement would replace this.
     fn check_set_row_subquery(&self, reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
@@ -2608,7 +2626,7 @@ pub(crate) fn domain_check_text(
         return Some(Ok(None));
     };
     Some((|| {
-        let expr = crate::user_types::domain_check_expr(condition, domain)?;
+        let expr = crate::user_types::domain_check_expr(condition, domain, &state.types)?;
         let text = print_stored_expression(
             conn,
             crate::namespace::namespace_of_oid(domain.typnamespace),

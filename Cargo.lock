@@ -6086,6 +6086,7 @@ dependencies = [
  "anarchist-readable-name-generator-lib",
  "proptest",
  "rand 0.9.4",
+ "rusqlite",
  "serde",
  "sql_gen_macros",
  "strum",

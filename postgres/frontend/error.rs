@@ -538,9 +538,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
         LimboError::MisusedAggregate(_) => ERRCODE_GROUPING_ERROR,
         LimboError::MisusedWindowFunction(_) => ERRCODE_WINDOWING_ERROR,
         LimboError::InvalidColumnReference(_) => ERRCODE_INVALID_COLUMN_REFERENCE,
-        LimboError::SqlError(msg) => sql_error_sqlstate(msg),
-        // FIXME(pg-engine-errors): every planning error gets 42000. A typed error replaces this.
-        LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+        // FIXME(pg-engine-errors): each of these errors gets 42000, with core's text. Typed
+        // errors replace this.
+        LimboError::SqlError(_) | LimboError::PlanningError(_) => {
+            ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
+        }
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
         LimboError::InvalidTextRepresentation(_) | LimboError::MalformedJson => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
@@ -580,7 +582,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
         LimboError::OutOfMemory => ERRCODE_OUT_OF_MEMORY,
         LimboError::TableLocked | LimboError::Busy => ERRCODE_LOCK_NOT_AVAILABLE,
         LimboError::Interrupt => ERRCODE_QUERY_CANCELED,
-        LimboError::Raise(_, error) => raise_sqlstate(&error.to_string()),
+        LimboError::Raise(..) => ERRCODE_RAISE_EXCEPTION,
         LimboError::RaiseIgnore => ERRCODE_ASSERT_FAILURE,
         LimboError::Corrupt(_) | LimboError::NotADB => ERRCODE_DATA_CORRUPTED,
         LimboError::Dialect(error) => PgError::decode(error).code,
@@ -601,7 +603,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> SqlState {
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> SqlState {
-    if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
+    if is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -629,38 +631,6 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
 }
 
-// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed
-// `Refusal::MissingNamespace { name }` replaces this.
-/// The SQLSTATE of an error that a statement of the engine raised when it ran.
-// FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
-// dialect's error replaces this.
-fn sql_error_sqlstate(msg: &str) -> SqlState {
-    if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
-        || msg.contains("more than one row returned by a subquery used as an expression")
-    {
-        ERRCODE_CARDINALITY_VIOLATION
-    } else if msg == "NOT NULL constraint failed" {
-        ERRCODE_NOT_NULL_VIOLATION
-    } else {
-        // FIXME(pg-engine-errors): no rule matched, so 42000 with core's text.
-        ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
-    }
-}
-
-/// The SQLSTATE of a RAISE. The translator and the types of the engine check
-/// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
-// FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
-// replaces this.
-fn raise_sqlstate(msg: &str) -> SqlState {
-    if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else {
-        ERRCODE_RAISE_EXCEPTION
-    }
-}
-
-// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed `Refusal` for a
-// missing savepoint replaces this.
 fn permission_denied_message(denial: &PermissionDenied) -> String {
     match (&denial.reason, &denial.object) {
         (Reason::Owner, object) => return format!("must be owner of {}", object_name(object)),
@@ -829,10 +799,6 @@ mod tests {
             (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "cannot UPDATE generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
             ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",

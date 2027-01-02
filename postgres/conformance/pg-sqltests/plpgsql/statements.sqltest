@@ -2,8 +2,8 @@
 # IF, CASE, variables, SELECT INTO, PERFORM, the TG_ variables, and SQL
 # statements that change other rows.
 #
-# tursopg runs only trigger functions whose body assigns to columns of NEW
-# and returns NEW, OLD or NULL.
+# tursopg runs only trigger functions whose body assigns to columns of NEW,
+# runs RAISE EXCEPTION, and returns NEW, OLD or NULL.
 # Each gap test has a `@compat-gap` label: its default `expect` block is the
 # answer of PostgreSQL 18, and its `expect @tursopg` block is the current
 # answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
@@ -732,7 +732,6 @@ expect @tursopg error {
 
 # RAISE
 
-@compat-gap "syntax:plpgsql-raise"
 test raise-exception-with-parameters {
     CREATE TABLE t (a int);
     CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'bad value % and %', NEW.a, NEW.a * 2; END $$;
@@ -743,11 +742,7 @@ test raise-exception-with-parameters {
 expect error {
     bad value 5 and 10
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-raise"
 test raise-exception-with-null-parameter {
     CREATE TABLE t (a int);
     CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'value %, 100%% sure', NEW.a; END $$;
@@ -758,10 +753,9 @@ test raise-exception-with-null-parameter {
 expect error {
     value <NULL>, 100% sure
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
+# ERRCODE also takes the name of a condition. tursopg does not have the
+# names of the conditions, and refuses the RAISE when it runs.
 @compat-gap "syntax:plpgsql-raise"
 test raise-exception-using-errcode {
     CREATE TABLE t (a int);
@@ -775,9 +769,9 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    the option ERRCODE of RAISE with the name of a condition in a PL/pgSQL function is not supported
 }
 
-@compat-gap "syntax:plpgsql-raise"
 test raise-exception-using-message-and-sqlstate {
     CREATE TABLE t (a int);
     CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'custom', ERRCODE = 'P1234'; END $$;
@@ -788,10 +782,51 @@ test raise-exception-using-message-and-sqlstate {
 expect error {
     custom
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The function computes the value of ERRCODE when the RAISE runs.
+test raise-exception-using-computed-errcode {
+    CREATE TABLE t (a int, code text);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused %', NEW.a USING ERRCODE = NEW.code; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (7, 'U0007');
+}
+@sqlstate U0007
+expect error {
+    refused 7
 }
 
+# Without a message, PostgreSQL writes the text of ERRCODE as the message.
+test raise-exception-using-errcode-without-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '22012'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate 22012
+expect error {
+    22012
+}
+
+# A text that is not a SQLSTATE is the name of a condition, and PostgreSQL
+# refuses a name that it does not know when the RAISE runs. tursopg does not
+# have the names of the conditions.
+@compat-gap "syntax:plpgsql-raise"
+test raise-exception-using-lowercase-errcode {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = 'p1234'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate 42704
+expect error {
+    unrecognized exception condition "p1234"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the option ERRCODE of RAISE with the name of a condition in a PL/pgSQL function is not supported
+}
+
+# tursopg does not have the names of the conditions.
 @compat-gap "syntax:plpgsql-raise"
 test raise-condition {
     CREATE TABLE t (a int);
@@ -805,6 +840,289 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    RAISE of the name of a condition in a PL/pgSQL function is not supported
+}
+
+# A parameter is written with the output function of its type, and the
+# format does not read the text of a parameter again.
+test raise-exception-writes-parameters-as-text {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '[%] [%] [%] [%] [%]', NEW.b, true, 1.50::numeric, ARRAY[1, 2], NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (NULL, '100% sure %%');
+}
+@sqlstate P0001
+expect error {
+    \[100% sure %%\] \[t\] \[1\.50\] \[\\{1,2\\}\] \[<NULL>\]
+}
+
+test raise-exception-using-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'only message ' || NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (3);
+}
+@sqlstate P0001
+expect error {
+    only message 3
+}
+
+test raise-option-is-null {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING DETAIL = NEW.b; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1, NULL);
+}
+@sqlstate 22004
+expect error {
+    RAISE statement option cannot be null
+}
+
+# RAISE computes the parameters before the options.
+test raise-computes-parameters-before-options {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'v %', 10 / NEW.a USING HINT = NULL; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# PostgreSQL checks each option before it computes the next one. tursopg
+# computes all the options first, so the option that fails gives the error.
+@compat-gap "syntax:plpgsql-raise"
+test raise-checks-an-option-before-the-next-one {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'v' USING HINT = NULL, DETAIL = (10 / NEW.a)::text; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 22004
+expect error {
+    RAISE statement option cannot be null
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+# A function that is not VOLATILE reads the tables as the statement found
+# them. tursopg refuses a subquery in such a function, also in a parameter or
+# an option of RAISE.
+@compat-gap "syntax:plpgsql-volatility"
+test raise-parameter-in-stable-function-with-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE EXCEPTION '% rows', (SELECT count(*) FROM t); END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (2);
+}
+@sqlstate P0001
+expect error {
+    1 rows
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_refuse", whose function is STABLE, is not supported
+}
+
+@compat-gap "syntax:plpgsql-volatility"
+test raise-option-in-immutable-function-with-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'refused' USING HINT = (SELECT count(*) FROM t)::text; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (2);
+}
+@sqlstate P0001
+expect error {
+    refused
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in trigger "t_refuse", whose function is IMMUTABLE, is not supported
+}
+
+# A VOLATILE function, the default, can have a subquery.
+test raise-parameter-in-volatile-function-with-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '% rows', (SELECT count(*) FROM t); END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (2);
+}
+@sqlstate P0001
+expect error {
+    1 rows
+}
+
+test raise-sqlstate {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '22012' USING MESSAGE = 'custom'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 22012
+expect error {
+    custom
+}
+
+# Without a message, PostgreSQL writes the SQLSTATE as the message.
+test raise-sqlstate-without-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE 'U0001'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate U0001
+expect error {
+    U0001
+}
+
+# The code 00000, successful completion, is no code, so the error gets
+# P0001. The message is the code as the RAISE gives it.
+test raise-sqlstate-successful-completion {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '00000'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+    00000
+}
+
+test raise-errcode-successful-completion {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '0000' || NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (0);
+}
+@sqlstate P0001
+expect error {
+    refused
+}
+
+# PostgreSQL refuses ERRCODE after a condition when the RAISE runs. tursopg
+# refuses the function.
+@compat-gap "syntax:plpgsql-raise"
+test raise-sqlstate-and-errcode {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '22012' USING ERRCODE = '22013'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    RAISE option already specified: ERRCODE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE that gives ERRCODE two times in a PL/pgSQL function is not supported
+}
+
+# The options COLUMN, CONSTRAINT, DATATYPE, TABLE and SCHEMA give fields of
+# the error, which the errors of tursopg do not have.
+@compat-gap "syntax:plpgsql-raise"
+test raise-option-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING COLUMN = 'a'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+    refused
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RAISE with the option COLUMN in a PL/pgSQL function is not supported
+}
+
+# PostgreSQL refuses an option that is given two times when the RAISE runs.
+# tursopg refuses the function.
+@compat-gap "syntax:plpgsql-raise"
+test raise-option-given-two-times {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING MESSAGE = 'again'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    RAISE option already specified: MESSAGE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE that gives MESSAGE two times in a PL/pgSQL function is not supported
+}
+
+# An empty format is a message too, so PostgreSQL refuses MESSAGE after it
+# when the RAISE runs. tursopg refuses the function.
+@compat-gap "syntax:plpgsql-raise"
+test raise-empty-format-and-option-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '' USING MESSAGE = 'again'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42601
+expect error {
+    RAISE option already specified: MESSAGE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE with an empty format and USING is not supported
+}
+
+# Without a message, PostgreSQL writes the SQLSTATE as the message.
+test raise-without-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING HINT = 'no message'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+    P0001
+}
+
+# The tree of the function in tursopg does not show the format '' without
+# USING apart from a bare RAISE, so tursopg refuses both.
+@compat-gap "syntax:plpgsql-raise"
+test raise-empty-message {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate P0001
+expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RAISE without a message or with an empty message in a PL/pgSQL function is not supported
+}
+
+# PostgreSQL computes the parameters of a RAISE DEBUG, and sends the message
+# only to a client that asks for DEBUG messages. tursopg refuses the levels
+# below EXCEPTION (see also unsupported.sqltest).
+@compat-gap "syntax:plpgsql-raise"
+test raise-debug {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE DEBUG 'inserting %', NEW.a; RETURN NEW; END $$;
+    CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (5);
+    SELECT a FROM t;
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RAISE DEBUG in a PL/pgSQL function is not supported
 }
 
 # IF

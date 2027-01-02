@@ -3,6 +3,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::storage::page_cache::CacheError;
+use crate::vdbe::Register;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintKind {
@@ -142,12 +143,18 @@ impl std::fmt::Display for DialectError {
     }
 }
 
+impl<E: DialectErrorType> From<E> for DialectError {
+    fn from(error: E) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
 /// The type of the errors that the code of a dialect raises. A dialect has one
 /// such type.
 pub trait DialectErrorType: std::error::Error + Send + Sync + Sized + 'static {
     /// The engine error that carries `self`.
     fn encode(self) -> LimboError {
-        LimboError::Dialect(DialectError(Arc::new(self)))
+        LimboError::Dialect(self.into())
     }
 
     /// The error that [`encode`](Self::encode) put into `error`. Panics if
@@ -160,6 +167,16 @@ pub trait DialectErrorType: std::error::Error + Send + Sync + Sized + 'static {
             )
         })
     }
+}
+
+/// An error of a dialect that reports values which a program computes, such as
+/// the error of a RAISE in a trigger body. The engine carries it without
+/// change, and fills it with the values when the program fails with it.
+pub trait DialectErrorTemplate: std::fmt::Debug + Send + Sync {
+    /// The error with `values`, in the order in which the program computes
+    /// them. Each one is NULL, or the text that the output function of its type
+    /// gives. A value without a type of the dialect is as it is stored.
+    fn fill(&self, values: &[Register]) -> DialectError;
 }
 
 /// A DROP that was refused because other objects depend on what it drops.
@@ -223,8 +240,8 @@ pub enum LimboError {
     InternalError(String),
     #[error("{0}")]
     IoBackendUnavailable(String),
-    /// An error raised by emitted bytecode (`Insn::Halt` with SQLITE_ERROR),
-    /// e.g. ALTER TABLE validation or window-function argument checks.
+    /// An error raised by emitted bytecode (`Insn::Halt`), e.g. ALTER TABLE
+    /// validation or window-function argument checks.
     /// Displayed bare, like sqlite3_errmsg. Kept distinct from `Constraint`
     /// so `abort()` does not apply ON CONFLICT resolution to it.
     #[error("{0}")]
@@ -745,26 +762,31 @@ impl From<turso_ext::ResultCode> for LimboError {
     }
 }
 
-pub const SQLITE_ERROR: usize = 1;
 const SQLITE_CONSTRAINT: usize = 19;
-pub(crate) const SQLITE_CONSTRAINT_CHECK: usize = SQLITE_CONSTRAINT | (1 << 8);
-pub(crate) const SQLITE_CONSTRAINT_PRIMARYKEY: usize = SQLITE_CONSTRAINT | (6 << 8);
-pub(crate) const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 << 8);
-pub(crate) const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
-pub(crate) const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
+const SQLITE_CONSTRAINT_CHECK: usize = SQLITE_CONSTRAINT | (1 << 8);
+const SQLITE_CONSTRAINT_PRIMARYKEY: usize = SQLITE_CONSTRAINT | (6 << 8);
+const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 << 8);
+const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
+const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
 const SQLITE_CONSTRAINT_DATATYPE: usize = SQLITE_CONSTRAINT | (12 << 8);
-pub(crate) const SQLITE_FULL: usize = 13; // we want this in autoincrement - incase if user inserts max allowed int
-pub const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
-
-// Standard SQLite error code; kept for documentation and potential
-// reuse. The sequence inner-tx wrap used to emit Insn::Halt with this
-// code, but halt()'s constraint catch-all mis-wrapped it; Busy is now
-// returned directly via Err(LimboError::Busy) from
-// op_sequence_commit_inner_tx.
-#[allow(dead_code)]
-const SQLITE_BUSY: usize = 5;
+const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
 
 impl LimboError {
+    /// The error of `RAISE(ABORT | FAIL | ROLLBACK, message)`. In a trigger it
+    /// is a failed constraint, as in SQLite. SQLite has no RAISE outside of a
+    /// trigger.
+    pub(crate) fn raise(message: String, action: ErrorAction, in_trigger: bool) -> Self {
+        let error = if in_trigger {
+            Self::ConstraintViolation(Box::new(ConstraintViolation::new(
+                ConstraintKind::Trigger,
+                message,
+            )))
+        } else {
+            Self::SqlError(message)
+        };
+        Self::Raise(action, Box::new(error))
+    }
+
     pub fn into_sqlite_error(self) -> Self {
         match self {
             Self::ConstraintViolation(violation) => {

@@ -15,6 +15,7 @@ use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::stored_text::StoredDefinition;
 use crate::{
+    error::{DialectErrorTemplate, ErrorAction, LimboError},
     schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, Sequence, UniqueSet},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
@@ -28,31 +29,94 @@ use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
 
-/// What `Insn::Halt` does when it stops a statement with an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HaltAction {
-    /// Raise the error of the halt with this action (see
-    /// `LimboError::error_action`). A failed constraint keeps the action in
-    /// its violation. Every other error can only abort.
-    Error(crate::error::ErrorAction),
-    /// `RAISE(ABORT | FAIL | ROLLBACK)`: raise a `LimboError::Raise` with
-    /// this action.
-    Raise(crate::error::ErrorAction),
+/// How an `Insn::Halt` ends the program.
+#[derive(Debug, Clone)]
+pub enum HaltOutcome {
+    /// The program is done. Only EXPLAIN uses the text, which says what ends,
+    /// such as `trigger`.
+    Done(&'static str),
     /// `RAISE(IGNORE)`: skip the row that fired the trigger.
-    Ignore,
+    SkipRow,
+    /// The statement fails with this error.
+    Fail(Box<HaltError>),
 }
 
-impl HaltAction {
-    /// The action of a halt that raises a plain error, or no error.
-    pub const ABORT: Self = Self::Error(crate::error::ErrorAction::Abort);
+/// The error of an `Insn::Halt` or `Insn::HaltIfNull`.
+///
+/// Each variant says what the error still needs when the program runs, and not
+/// which kind of error it is. So a program can raise every [LimboError]
+/// without a new variant.
+///
+/// A program that fails on purpose uses one of these two instructions. Another
+/// instruction returns an error only when its own work fails.
+#[derive(Debug, Clone)]
+pub enum HaltError {
+    /// The error is complete when the statement is compiled.
+    Known(LimboError),
+    /// A failed constraint. The error reports values from registers.
+    Constraint {
+        info: ConstraintInfo,
+        /// What SQLite's message names, such as `t.a` in
+        /// `UNIQUE constraint failed: t.a`. Most are short, so the text is
+        /// kept inline.
+        description: CompactString,
+        action: ErrorAction,
+    },
+    /// `RAISE(ABORT | FAIL | ROLLBACK, message)` with the message in a
+    /// register.
+    Raise {
+        message_reg: u32,
+        action: ErrorAction,
+        /// See [LimboError::raise].
+        in_trigger: bool,
+    },
+    /// An error of the dialect. It reports the values in the `count` registers
+    /// from `start_reg` on.
+    Dialect {
+        template: Arc<dyn DialectErrorTemplate>,
+        start_reg: u32,
+        count: u32,
+    },
 }
 
-impl std::fmt::Display for HaltAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl From<LimboError> for HaltError {
+    fn from(error: LimboError) -> Self {
+        Self::Known(error)
+    }
+}
+
+impl HaltError {
+    /// The NOT NULL error of a column, without the values of the row.
+    pub(crate) fn not_null(table: &str, column: &str, action: ErrorAction) -> Self {
+        Self::Constraint {
+            info: ConstraintInfo::not_null(table, column),
+            description: compact_str::format_compact!("{table}.{column}"),
+            action,
+        }
+    }
+
+    /// What the statement does for the error. See [LimboError::error_action].
+    pub(super) fn action(&self) -> ErrorAction {
         match self {
-            Self::Error(action) => write!(f, "{action}"),
-            Self::Raise(action) => write!(f, "RAISE({action})"),
-            Self::Ignore => f.write_str("RAISE(IGNORE)"),
+            Self::Known(error) => error.error_action(),
+            Self::Constraint { action, .. } | Self::Raise { action, .. } => *action,
+            // The action of every LimboError::Dialect.
+            Self::Dialect { .. } => ErrorAction::Abort,
+        }
+    }
+
+    /// See [LimboError::sqlite_extended_result_code].
+    pub(super) fn sqlite_extended_result_code(&self) -> i32 {
+        match self {
+            Self::Known(error) => error.sqlite_extended_result_code(),
+            Self::Constraint { info, .. } => info.kind.sqlite_extended_result_code() as i32,
+            Self::Raise {
+                action, in_trigger, ..
+            } => {
+                LimboError::raise(String::new(), *action, *in_trigger).sqlite_extended_result_code()
+            }
+            // SQLITE_ERROR, the code of every LimboError::Dialect.
+            Self::Dialect { .. } => 1,
         }
     }
 }
@@ -1168,35 +1232,13 @@ pub enum Insn {
 
     /// Halt the program.
     Halt {
-        constraint_info: Option<Box<ConstraintInfo>>,
-        err_code: usize,
-        /// Most descriptions are short, such as the `table.column` of a
-        /// constraint, so the text is kept inline.
-        description: CompactString,
-        /// What the halt does with its error. A halt without an error
-        /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
-        on_error: HaltAction,
-        /// If set, read the error description from this register instead of
-        /// the static `description` field (used by RAISE with expression messages).
-        description_reg: Option<u32>,
+        outcome: HaltOutcome,
     },
 
-    /// Halt the program if P3 is null.
+    /// Fail the statement if P3 is null.
     HaltIfNull {
-        constraint_info: Option<Box<ConstraintInfo>>,
         target_reg: usize, // P3
-        /// The `table.column` of the constraint. Most are short, so the text
-        /// is kept inline.
-        description: CompactString, // p4
-        err_code: usize,   // p1
-        /// The action of the NOT NULL error (see `LimboError::error_action`).
-        on_error: crate::error::ErrorAction, // p2
-    },
-
-    /// Fail the statement because a row it writes fails a condition of a
-    /// row-level security policy.
-    RowSecurityViolation {
-        denial: Box<crate::security::permission::PermissionDenied>,
+        error: Box<HaltError>,
     },
 
     /// Fail the statement if the role that runs it does not have every
@@ -1204,12 +1246,6 @@ pub enum Insn {
     /// this each time it starts, after its transactions start.
     CheckPermissions {
         relation: Box<crate::security::permission::RelationPermissions>,
-    },
-
-    /// Fail the statement with [crate::LimboError::NotSupported], because
-    /// it needs what Turso cannot do as its dialect requires.
-    NotSupported {
-        message: String,
     },
 
     /// Start a transaction.
@@ -2281,7 +2317,7 @@ pub enum Insn {
     /// statement. The end of the statement reports it unless an earlier
     /// violation is still open.
     FkRestrict {
-        constraint_info: Option<Box<ConstraintInfo>>,
+        constraint_info: Box<ConstraintInfo>,
     },
 
     /// Build a hash table from a cursor for hash join.
@@ -2575,9 +2611,7 @@ impl InsnVariants {
             InsnVariants::Prev => execute::op_prev,
             InsnVariants::Halt => execute::op_halt,
             InsnVariants::HaltIfNull => execute::op_halt_if_null,
-            InsnVariants::RowSecurityViolation => execute::op_row_security_violation,
             InsnVariants::CheckPermissions => execute::op_check_permissions,
-            InsnVariants::NotSupported => execute::op_not_supported,
             InsnVariants::Transaction => execute::op_transaction,
             InsnVariants::AutoCommit => execute::op_auto_commit,
             InsnVariants::Savepoint => execute::op_savepoint,

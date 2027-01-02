@@ -17,13 +17,12 @@ use crate::{
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
-        insn::{CmpInsFlags, Insn, IntegrityCkData},
+        insn::{CmpInsFlags, HaltOutcome, Insn, IntegrityCkData},
         BranchOffset, CursorID,
     },
     HashSet,
 };
 use crate::{types::StrictType, Result};
-use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
@@ -126,11 +125,7 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
         decrement_by: 1,
     });
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: 0,
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
-        description_reg: None,
-        description: CompactString::default(),
+        outcome: HaltOutcome::Done(""),
     });
     program.preassign_label_to_next_insn(continue_label);
 }

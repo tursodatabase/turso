@@ -14,49 +14,70 @@ use crate::functions::lsyscache::{
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
+use crate::typing::expr::contain_vars_of_level;
 use crate::typing::typer::{ParseState, StatementTyperState, TyperState};
 use turso_core::Result;
 
 impl StatementTyperState {
-    /// Checks a frame and casts its offsets, as `transformWindowDefinitions` and
-    /// `transformFrameOffset` do. Example: `GROUPS 1 PRECEDING` with no ORDER BY fails with
-    /// 42P20.
-    /// FIXME(pg-window): when a frame has two mistakes, we can report the other one. In `ROWS
-    /// BETWEEN a PRECEDING AND true FOLLOWING`, PostgreSQL complains about the column a and we
-    /// complain about true. We cannot tell here if a belongs to this query or to an outer one, so
-    /// core checks that later (`check_row_count_column`).
-    pub(crate) fn window_frame(
+    /// Port of the checks of a frame in `transformWindowDefinitions`. Example: `GROUPS 1 PRECEDING`
+    /// with no ORDER BY fails with 42P20.
+    pub(crate) fn check_window_frame(
         &mut self,
-        frame: &mut FrameClause,
+        frame: &FrameClause,
+        order_by: &[&Expr],
+        context: &dyn ColumnTypes,
+    ) -> Result<()> {
+        let has_offset = frame.offsets().next().is_some();
+        match (frame.mode, order_by) {
+            (FrameMode::Range, [key]) if has_offset => {
+                let parse = self.parse_state(context);
+                parse.ordering_family_of_type(parse.expr_type(key)?)?;
+                Ok(())
+            }
+            (FrameMode::Range, _) if has_offset => Err(Report::new(
+                errcodes::ERRCODE_WINDOWING_ERROR,
+                "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
+            )
+            .into()),
+            (FrameMode::Groups, []) => Err(Report::new(
+                errcodes::ERRCODE_WINDOWING_ERROR,
+                "GROUPS mode requires an ORDER BY clause",
+            )
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Casts an offset of a frame, as `transformFrameOffset` does, and refuses a column in it.
+    pub(crate) fn window_frame_offset(
+        &mut self,
+        offset: &mut Expr,
+        mode: FrameMode,
         order_by: &[&Expr],
         context: &dyn ColumnTypes,
     ) -> Result<()> {
         let mut parse = self.parse_state(context);
-        let mut range_family = None;
-        if frame.mode == FrameMode::Range && frame.offsets().next().is_some() {
-            let [key] = order_by else {
-                return Err(Report::new(
-                    errcodes::ERRCODE_WINDOWING_ERROR,
-                    "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
-                )
-                .into());
+        let range_family = match (mode, order_by) {
+            (FrameMode::Range, [key]) => {
+                Some(parse.ordering_family_of_type(parse.expr_type(key)?)?)
+            }
+            _ => None,
+        };
+        *offset = parse.transform_frame_offset(mode, range_family, std::mem::take(offset))?;
+        // Port of `checkExprIsVarFree`. Example: `ROWS a PRECEDING` fails.
+        if contain_vars_of_level(context, offset) {
+            let clause = match mode {
+                FrameMode::Rows => "ROWS",
+                FrameMode::Range => "RANGE",
+                FrameMode::Groups => "GROUPS",
             };
-            range_family = Some(parse.ordering_family_of_type(parse.expr_type(key)?)?);
-        }
-        if frame.mode == FrameMode::Groups && order_by.is_empty() {
             return Err(Report::new(
-                errcodes::ERRCODE_WINDOWING_ERROR,
-                "GROUPS mode requires an ORDER BY clause",
+                errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
+                format!("argument of {clause} must not contain variables"),
             )
             .into());
         }
-        let mode = frame.mode;
-        for offset in frame.offsets_mut() {
-            let node = std::mem::take(offset);
-            *offset = parse.transform_frame_offset(mode, range_family, node)?;
-            parse.assign_expr_collations(offset)?;
-        }
-        Ok(())
+        parse.assign_expr_collations(offset)
     }
 }
 

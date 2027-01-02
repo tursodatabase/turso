@@ -155,8 +155,7 @@ pub use dialect::{
 pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE,
-    SQLITE_ERROR,
+    DialectErrorTemplate, DialectErrorType, ErrorAction, ForeignKeyViolation, LimboError,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -212,9 +211,7 @@ pub use util::{
     SchemaExprOwner,
 };
 pub use vdbe::builder::{CursorType, ProgramBuilder};
-pub use vdbe::insn::{
-    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,
-};
+pub use vdbe::insn::{to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral};
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
     builder::QueryMode, explain::EXPLAIN_COLUMNS, explain::EXPLAIN_QUERY_PLAN_COLUMNS,

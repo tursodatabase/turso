@@ -5,7 +5,7 @@ use turso_core::ast::Cmd;
 use turso_core::ast::CreateTableBody;
 use turso_core::ast::SortOrder;
 use turso_core::ast::Stmt;
-use turso_core::dialect::{Dialect, ForeignKeyColumnCountCheck};
+use turso_core::dialect::{Dialect, ForeignKeyColumnsCheck};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::*;
 use turso_core::sync::Arc;
@@ -66,7 +66,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             0,
             false,
             turso_core::schema::ident::SqliteIdentRules::get(),
-            ForeignKeyColumnCountCheck::WhenParsed,
+            ForeignKeyColumnsCheck::WhenParsed,
             turso_core::dialect::ConstraintIndexName::TableAndNumber,
             typing,
         )?;

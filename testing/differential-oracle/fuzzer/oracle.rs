@@ -4,9 +4,10 @@
 //! The primary oracle is the DifferentialOracle which compares Turso
 //! results against SQLite.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
 };
 
@@ -277,13 +278,7 @@ fn format_skipped_statement(
     turso_error: Option<&str>,
     sqlite_error: Option<&str>,
 ) -> String {
-    let error_prefix = |error: &str| {
-        let error = error
-            .find(&stmt.sql)
-            .map(|sql_start| error[..sql_start].trim_end_matches(" in ").trim())
-            .unwrap_or(error);
-        short_sql(error, 240)
-    };
+    let error_prefix = |error: &str| short_sql(without_statement(error, &stmt.sql), 240);
     let turso_error = turso_error.map(error_prefix);
     let sqlite_error = sqlite_error.map(error_prefix);
     format!(
@@ -449,10 +444,9 @@ impl DifferentialOracle {
     /// The query that reads every row of `table`. The name is in quotes,
     /// because a script can name a table `"order"` or `"a b"`.
     fn snapshot_query(table: &sql_gen::Table, rowids: HiddenRowids) -> String {
-        let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let name = match &table.database {
-            Some(database) => format!("{}.{}", quote(database), quote(&table.name)),
-            None => quote(&table.name),
+            Some(database) => format!("{}.{}", quoted(database), quoted(&table.name)),
+            None => quoted(&table.name),
         };
         match rowids {
             HiddenRowids::Compare => format!("SELECT rowid, * FROM {name} ORDER BY rowid"),
@@ -677,30 +671,31 @@ fn check_differential_inner(
     rowids: HiddenRowids,
     invalid_utf8_warning: &mut Option<String>,
 ) -> OracleResult {
-    // Generated SQL can contain an error in a branch that never runs. SQLite
-    // may remove that branch before checking it, while Turso may reject it.
-    // If the accepted statement writes data, running it in only one database
+    // One engine can refuse a statement that the other engine accepts. If
+    // the accepted statement writes data, running it in only one database
     // would spoil every comparison that follows. EXPLAIN asks each engine to
     // prepare the statement without changing data. Run it only if both agree
     // that it can run.
     let explain_sql = format!("EXPLAIN {}", stmt.sql);
     let turso_explain = DifferentialOracle::execute_turso(turso_conn, &explain_sql);
     let sqlite_explain = DifferentialOracle::execute_sqlite(sqlite_conn, &explain_sql);
-    match (&turso_explain, &sqlite_explain) {
+    let (turso_error, sqlite_error) = match (&turso_explain, &sqlite_explain) {
         (QueryResult::Error(turso_error), QueryResult::Error(sqlite_error)) => {
-            return OracleResult::Skipped(format_skipped_statement(
-                stmt,
-                Some(turso_error),
-                Some(sqlite_error),
-            ));
+            (Some(turso_error), Some(sqlite_error))
         }
-        (QueryResult::Error(turso_error), _) => {
-            return OracleResult::Skipped(format_skipped_statement(stmt, Some(turso_error), None));
+        (QueryResult::Error(turso_error), _) => (Some(turso_error), None),
+        (_, QueryResult::Error(sqlite_error)) => (None, Some(sqlite_error)),
+        _ => (None, None),
+    };
+    if turso_error.is_some() || sqlite_error.is_some() {
+        if let Some(failure) = refusal_of_one_engine(turso_conn, sqlite_conn, stmt) {
+            return OracleResult::Fail(failure);
         }
-        (_, QueryResult::Error(sqlite_error)) => {
-            return OracleResult::Skipped(format_skipped_statement(stmt, None, Some(sqlite_error)));
-        }
-        _ => {}
+        return OracleResult::Skipped(format_skipped_statement(
+            stmt,
+            turso_error.map(String::as_str),
+            sqlite_error.map(String::as_str),
+        ));
     }
 
     let transaction_was_open = !turso_conn.get_auto_commit();
@@ -822,6 +817,146 @@ fn check_differential_inner(
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt, rowids)
 }
 
+/// The failure when one engine refuses to prepare the statement and the
+/// other engine runs it. Example: Turso gives "no such table: aux.u" for an
+/// INSERT that fires a TEMP trigger of an attached table, and SQLite
+/// inserts the row.
+///
+/// The other engine runs the statement in a way that leaves its database
+/// as it was (see [`sqlite_result_without_a_change`]), so the databases
+/// stay equal and the run can go on. `None` when both engines refuse the
+/// statement, or when the other engine cannot run it in that way. SQLite
+/// refuses some statements only when it runs them: it prepares `ALTER
+/// TABLE t DROP COLUMN a` for a column with an index, and then fails.
+fn refusal_of_one_engine(
+    turso_conn: &Arc<turso_core::Connection>,
+    sqlite_conn: &rusqlite::Connection,
+    stmt: &GeneratedStatement,
+) -> Option<Failure> {
+    // EXPLAIN can fail for a statement that the engine prepares, so the
+    // refusal is the error of the statement itself.
+    let turso_refusal = turso_conn.prepare(&stmt.sql).err();
+    let sqlite_refusal = sqlite_conn.prepare(&stmt.sql).err();
+    let (turso_result, sqlite_result) = match (turso_refusal, sqlite_refusal) {
+        (Some(refusal), None) => (
+            QueryResult::Error(refusal.to_string()),
+            sqlite_result_without_a_change(sqlite_conn, &stmt.sql)?,
+        ),
+        // Turso runs only a query here, which changes nothing.
+        (None, Some(refusal)) if GeneratedStatement::replayed(&stmt.sql).is_read_only() => (
+            DifferentialOracle::execute_turso(turso_conn, &stmt.sql),
+            // The class of the error must not hold the statement.
+            QueryResult::Error(without_statement(&refusal.to_string(), &stmt.sql).to_string()),
+        ),
+        (Some(_), Some(_)) | (None, _) => return None,
+    };
+    match (&turso_result, &sqlite_result) {
+        (QueryResult::Error(_), QueryResult::Error(_)) => None,
+        (QueryResult::Error(error), _) => Some(Failure::refusal(
+            Divergence::TursoRefusal(error_class(error)),
+            error,
+            format!(
+                "Turso refuses the statement and SQLite runs it:\n  SQL: {stmt}\n  Error: {error}"
+            ),
+        )),
+        (_, QueryResult::Error(error)) => Some(Failure::refusal(
+            Divergence::ReferenceRefusal(error_class(error)),
+            error,
+            format!(
+                "SQLite refuses the statement and Turso runs it:\n  SQL: {stmt}\n  Error: {error}"
+            ),
+        )),
+        _ => unreachable!("one engine refused the statement"),
+    }
+}
+
+/// `error` without the text of the statement `sql`. SQLite ends the error
+/// of a statement that it does not prepare with " in <statement> at offset
+/// <number>".
+fn without_statement<'a>(error: &'a str, sql: &str) -> &'a str {
+    error.find(sql).map_or(error, |start| {
+        error[..start].trim_end_matches(" in ").trim()
+    })
+}
+
+/// The result of SQLite for `sql`, with the database as it was before:
+///
+/// - A query runs as it is.
+/// - An INSERT, UPDATE, DELETE, CREATE, DROP or ALTER runs in a savepoint
+///   that is rolled back. This needs a connection without an open
+///   transaction: a statement can roll back the whole transaction (`INSERT
+///   OR ROLLBACK`), and the savepoint must then be all that is lost.
+///
+/// `None` for another statement, such as COMMIT or PRAGMA, for a write in
+/// an open transaction, and for a statement that needs more than
+/// [`REFUSAL_STEP_LIMIT`] steps.
+fn sqlite_result_without_a_change(
+    sqlite_conn: &rusqlite::Connection,
+    sql: &str,
+) -> Option<QueryResult> {
+    if GeneratedStatement::replayed(sql).is_read_only() {
+        return sqlite_conn
+            .prepare(sql)
+            .is_ok_and(|statement| statement.readonly())
+            .then(|| sqlite_result_within_step_limit(sqlite_conn, sql))
+            .flatten();
+    }
+    const WRITES: [&str; 8] = [
+        "INSERT", "REPLACE", "UPDATE", "DELETE", "WITH", "CREATE", "DROP", "ALTER",
+    ];
+    let first = tokenize(sql).into_iter().next()?;
+    if !WRITES.iter().any(|keyword| first.is_keyword(keyword)) || !sqlite_conn.is_autocommit() {
+        return None;
+    }
+    const SAVEPOINT: &str = "differential_fuzzer_refusal";
+    if DifferentialOracle::execute_sqlite(sqlite_conn, &format!("SAVEPOINT {SAVEPOINT}")).is_error()
+    {
+        return None;
+    }
+    let result = sqlite_result_within_step_limit(sqlite_conn, sql);
+    // The savepoint is gone when the statement rolled the transaction back.
+    DifferentialOracle::execute_sqlite(sqlite_conn, &format!("ROLLBACK TO {SAVEPOINT}"));
+    DifferentialOracle::execute_sqlite(sqlite_conn, &format!("RELEASE {SAVEPOINT}"));
+    assert!(
+        sqlite_conn.is_autocommit(),
+        "SQLite must have no open transaction after the savepoint"
+    );
+    result
+}
+
+/// The largest number of steps of its bytecode that SQLite runs for a
+/// statement which only SQLite runs. A statement that fires triggers with
+/// joins can run for minutes, and its result only shows that SQLite runs
+/// it. A statement that reaches the limit is skipped. A limit of steps, not
+/// of time, gives the same answer on every machine.
+const REFUSAL_STEP_LIMIT: usize = 1_000_000;
+
+/// The result of SQLite for `sql`, or `None` when SQLite needs more than
+/// [`REFUSAL_STEP_LIMIT`] steps for it.
+fn sqlite_result_within_step_limit(
+    sqlite_conn: &rusqlite::Connection,
+    sql: &str,
+) -> Option<QueryResult> {
+    const STEPS_PER_CALL: usize = 1_000;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut calls = 0;
+    let stop = Arc::clone(&stopped);
+    sqlite_conn.progress_handler(
+        STEPS_PER_CALL as i32,
+        Some(move || {
+            calls += 1;
+            let over = calls * STEPS_PER_CALL > REFUSAL_STEP_LIMIT;
+            if over {
+                stop.store(true, Ordering::Relaxed);
+            }
+            over
+        }),
+    );
+    let result = DifferentialOracle::execute_sqlite(sqlite_conn, sql);
+    sqlite_conn.progress_handler(0, None::<fn() -> bool>);
+    (!stopped.load(Ordering::Relaxed)).then_some(result)
+}
+
 /// Whether SQLite itself gives another result for the query `sql` when it
 /// reads or sorts the rows in another order, and that other result shows
 /// that SQL does not define what Turso and SQLite differ on. `baseline` is
@@ -835,7 +970,7 @@ fn check_differential_inner(
 ///   order. Example: sum() fails with "integer overflow" for 1, MAX, -1
 ///   and not for -1, 1, MAX.
 ///
-/// The probe runs the query again on SQLite in two ways:
+/// The probe runs the query again on SQLite in three ways:
 ///
 /// - With `PRAGMA reverse_unordered_selects`, which makes SQLite read each
 ///   table and index backwards where no ORDER BY asks for an order. This
@@ -845,11 +980,20 @@ fn check_differential_inner(
 ///   ascending and once descending. This shows a LIMIT, a scalar subquery
 ///   or an ordered aggregate that cuts or orders rows which are equal in
 ///   the ORDER BY terms.
+/// - With the rows of each table in the order of their rowids (see
+///   [`with_tables_in_order`]), once ascending and once descending. This
+///   shows a window function that reads the rows next to a row, such as
+///   `lead(a) OVER (ORDER BY b)`, when rows are equal in `b`. The pragma
+///   does not show it: SQLite sorts the input of a window that has an
+///   ORDER BY or a PARTITION BY, and it reads a table backwards only for a
+///   query without a sort.
 ///
-/// A query that passes both can still be undefined, so the generator's own
-/// analysis (`GeneratedStatement::has_unordered_limit`) stays in use. The
-/// probe covers statements that have no such analysis: the candidates of
-/// the shrinker and the scripts of the probe tool.
+/// A query that passes all three can still be undefined, so the generator
+/// keeps its own rules: the analysis of a LIMIT
+/// (`GeneratedStatement::has_unordered_limit`), and an ORDER BY with every
+/// column for a window function that reads the rows next to a row. The
+/// probe covers statements that have no such rules: the candidates of the
+/// shrinker and the scripts of the probe tool.
 fn reference_result_is_unstable(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
@@ -878,17 +1022,31 @@ fn reference_result_is_unstable(
     );
 
     let tokens = tokenize(sql);
-    let ties = with_ties_broken(&tokens, "ASC")
-        .zip(with_ties_broken(&tokens, "DESC"))
-        .map(|(ascending, descending)| {
-            (
-                DifferentialOracle::execute_sqlite(sqlite_conn, &render(&ascending)),
-                DifferentialOracle::execute_sqlite(sqlite_conn, &render(&descending)),
-            )
-        })
-        // When the rewrite is not valid for the query, both fail, and the
-        // rewrite shows nothing.
-        .filter(|(ascending, descending)| !(ascending.is_error() && descending.is_error()));
+    // The results of a rewrite of the query in its two directions.
+    let in_both_directions = |rewrite: &dyn Fn(&str) -> Option<Vec<Token>>| {
+        rewrite("ASC")
+            .zip(rewrite("DESC"))
+            .map(|(ascending, descending)| {
+                (
+                    DifferentialOracle::execute_sqlite(sqlite_conn, &render(&ascending)),
+                    DifferentialOracle::execute_sqlite(sqlite_conn, &render(&descending)),
+                )
+            })
+            // When the rewrite is not valid for the query, both fail, and
+            // the rewrite shows nothing.
+            .filter(|(ascending, descending)| !(ascending.is_error() && descending.is_error()))
+    };
+    let ties = in_both_directions(&|direction| with_ties_broken(&tokens, direction));
+    // The copies of the tables have no indexes, so SQLite can choose
+    // another plan for them, and a plan can change a result that no order
+    // of the rows changes: the error of an expression that SQLite computes
+    // from an index for a row that the rest of the WHERE clause removes.
+    // Only a result that differs between the two directions depends on the
+    // order of the rows.
+    let tables =
+        in_both_directions(&|direction| with_tables_in_order(sqlite_conn, &tokens, direction))
+            .filter(|(ascending, descending)| query_results_differ(ascending, descending));
+    let rewrites: Vec<(QueryResult, QueryResult)> = [ties, tables].into_iter().flatten().collect();
 
     match (turso, baseline) {
         (QueryResult::Error(_), _) | (_, QueryResult::Error(_)) => {
@@ -899,13 +1057,13 @@ fn reference_result_is_unstable(
                 QueryResult::Rows(_) | QueryResult::Ok => !query_results_differ(turso, other),
             };
             explains(&reversed)
-                || ties.as_ref().is_some_and(|(ascending, descending)| {
-                    explains(ascending) || explains(descending)
-                })
+                || rewrites
+                    .iter()
+                    .any(|(ascending, descending)| explains(ascending) || explains(descending))
         }
         (QueryResult::Rows(turso), QueryResult::Rows(baseline)) => {
             let mut others = vec![&reversed];
-            if let Some((ascending, descending)) = &ties {
+            for (ascending, descending) in &rewrites {
                 if query_results_differ(ascending, descending) {
                     others.extend([ascending, descending]);
                 }
@@ -914,9 +1072,9 @@ fn reference_result_is_unstable(
         }
         (QueryResult::Rows(_) | QueryResult::Ok, QueryResult::Rows(_) | QueryResult::Ok) => {
             query_results_differ(baseline, &reversed)
-                || ties.as_ref().is_some_and(|(ascending, descending)| {
-                    query_results_differ(ascending, descending)
-                })
+                || rewrites
+                    .iter()
+                    .any(|(ascending, descending)| query_results_differ(ascending, descending))
         }
     }
 }
@@ -1156,6 +1314,91 @@ pub(crate) fn with_ties_broken(tokens: &[Token], direction: &str) -> Option<Vec<
         out.splice(at..at, terms);
     }
     Some(out)
+}
+
+/// `tokens` with a WITH clause in front that gives each table that the query
+/// names the rows of that table in the order `direction` of their rowids:
+///
+/// ```sql
+/// WITH "t" AS MATERIALIZED (SELECT * FROM "main"."t" ORDER BY rowid DESC)
+/// SELECT lead(a) OVER (ORDER BY b) FROM t
+/// ```
+///
+/// The query reads the same rows and columns, with the column types and
+/// collations of the table, in another order. The copy has no indexes, so
+/// SQLite can also choose another plan: the caller uses the two directions
+/// only when their results differ. A query that names a table with its
+/// database (`main.t`) reads that table itself. A query that the WITH clause makes invalid, such as one that
+/// reads `t.rowid`, fails in both directions.
+///
+/// Returns `None` when the statement is not a query or names no table with
+/// rowids.
+fn with_tables_in_order(
+    sqlite_conn: &rusqlite::Connection,
+    tokens: &[Token],
+    direction: &str,
+) -> Option<Vec<Token>> {
+    let has_with = tokens.first()?.is_keyword("WITH");
+    if !has_with && !tokens[0].is_keyword("SELECT") {
+        return None;
+    }
+    // A name without a database is the table of the temp database first,
+    // then of main, then of each attached database in the order of ATTACH.
+    let tables: Vec<(String, String)> = sqlite_conn
+        .prepare(
+            "SELECT list.schema, list.name
+             FROM pragma_table_list AS list
+             JOIN pragma_database_list AS database ON database.name = list.schema
+             WHERE list.type = 'table' AND list.wr = 0 AND substr(list.name, 1, 7) <> 'sqlite_'
+             ORDER BY database.name <> 'temp', database.seq",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .ok()?;
+    let named: HashSet<String> = tokens.iter().filter_map(Token::name).collect();
+    let mut copied = HashSet::new();
+    let copies: Vec<String> = tables
+        .iter()
+        .filter(|(_, table)| {
+            let name = table.to_lowercase();
+            named.contains(&name) && copied.insert(name)
+        })
+        .map(|(database, table)| {
+            format!(
+                "{} AS MATERIALIZED (SELECT * FROM {}.{} ORDER BY rowid {direction})",
+                quoted(table),
+                quoted(database),
+                quoted(table)
+            )
+        })
+        .collect();
+    if copies.is_empty() {
+        return None;
+    }
+    let mut clause = tokenize(&copies.join(", "));
+    // The copies go in front of the WITH clause of the query, if it has one.
+    let at = if has_with {
+        clause.push(Token::new(TokenKind::Punct, ",".to_string()));
+        1 + usize::from(
+            tokens
+                .get(1)
+                .is_some_and(|token| token.is_keyword("RECURSIVE")),
+        )
+    } else {
+        clause.insert(0, Token::word("WITH"));
+        0
+    };
+    let mut out = tokens.to_vec();
+    out.splice(at..at, clause);
+    Some(out)
+}
+
+/// `name` in double quotes, so that any name is a valid identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The warning for a row mismatch on a query whose rows SQLite itself
@@ -2310,6 +2553,168 @@ mod tests {
     }
 
     #[test]
+    fn a_window_over_equal_rows_is_unstable_only_in_the_column_that_reads_neighbor_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t0 (c0);
+             INSERT INTO t0 VALUES (0), (0);
+             CREATE TABLE t1 (c1, c2);
+             INSERT INTO t1 VALUES (0, 'x'), (1, 'y');",
+        )
+        .unwrap();
+        let run = |sql: &str| DifferentialOracle::execute_sqlite(&conn, sql);
+        // `turso` is a query that gives the rows of Turso.
+        let unstable = |sql: &str, turso: &str| {
+            reference_result_is_unstable(&conn, sql, &run(sql), &run(turso))
+        };
+
+        // The four rows of the join are equal in the ORDER BY of `lead`, so
+        // `lead` gives the c2 of any other row. SQLite reads t0 in the outer
+        // loop. An engine that reads t1 there gives the rows of `turso`.
+        let join = "SELECT c1, lead(c2) OVER (ORDER BY 0) FROM t0 JOIN t1";
+        assert!(!query_results_differ(
+            &run(join),
+            &run("VALUES (0, 'y'), (1, 'x'), (0, 'y'), (1, NULL)")
+        ));
+        let turso = "VALUES (0, 'x'), (0, 'y'), (1, 'y'), (1, NULL)";
+        assert!(unstable(join, turso));
+        // The first column is the same in each order of the rows.
+        assert!(!unstable(
+            join,
+            "VALUES (5, 'x'), (0, 'y'), (1, 'y'), (1, NULL)"
+        ));
+
+        // No two rows are equal in this ORDER BY, so each difference is a
+        // failure.
+        let ordered = "SELECT c1, lead(c2) OVER (ORDER BY c1) FROM t1";
+        assert!(!unstable(ordered, "VALUES (0, NULL), (1, 'x')"));
+        // rank() gives equal rows the same number in each order.
+        let rank = "SELECT c1, rank() OVER (ORDER BY 0) FROM t0 JOIN t1";
+        assert!(!unstable(rank, "VALUES (0, 1), (1, 2), (0, 3), (1, 4)"));
+    }
+
+    #[test]
+    fn tables_in_order_gives_each_named_table_a_copy_in_a_with_clause() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a);
+             CREATE TABLE \"two words\" (a);
+             CREATE TABLE other (a);
+             CREATE TABLE keyed (a PRIMARY KEY) WITHOUT ROWID;
+             CREATE VIEW v AS SELECT a FROM t;
+             CREATE TEMP TABLE shadow (a);
+             CREATE TABLE main.shadow (a);",
+        )
+        .unwrap();
+        let rewrite = |sql: &str| {
+            with_tables_in_order(&conn, &tokenize(sql), "DESC").map(|tokens| render(&tokens))
+        };
+        // `render` writes no space between a word and a bracket.
+        let copy = |database: &str, table: &str| {
+            format!(
+                "\"{table}\" AS MATERIALIZED(SELECT * FROM \"{database}\".\"{table}\" ORDER BY rowid DESC)"
+            )
+        };
+
+        assert_eq!(
+            rewrite("SELECT a FROM T"),
+            Some(format!("WITH {} SELECT a FROM T", copy("main", "t")))
+        );
+        assert_eq!(
+            rewrite("SELECT 1 FROM \"two words\""),
+            Some(format!(
+                "WITH {} SELECT 1 FROM \"two words\"",
+                copy("main", "two words")
+            ))
+        );
+        // The copies go in front of the WITH clause of the query.
+        assert_eq!(
+            rewrite("WITH c AS (SELECT a FROM t) SELECT a FROM c"),
+            Some(format!(
+                "WITH {}, c AS (SELECT a FROM t) SELECT a FROM c",
+                copy("main", "t")
+            ))
+        );
+        assert_eq!(
+            rewrite("WITH RECURSIVE c AS (SELECT a FROM t) SELECT a FROM c"),
+            Some(format!(
+                "WITH RECURSIVE {}, c AS (SELECT a FROM t) SELECT a FROM c",
+                copy("main", "t")
+            ))
+        );
+        // A name without a database is the temp table.
+        assert_eq!(
+            rewrite("SELECT a FROM shadow"),
+            Some(format!(
+                "WITH {} SELECT a FROM shadow",
+                copy("temp", "shadow")
+            ))
+        );
+        // A table without rowids and a view have no copy, and a statement
+        // that is not a query has no WITH clause.
+        assert_eq!(rewrite("SELECT a FROM keyed JOIN v"), None);
+        assert_eq!(rewrite("SELECT 1"), None);
+        assert_eq!(rewrite("PRAGMA table_info(t)"), None);
+        assert_eq!(rewrite("INSERT INTO other SELECT a FROM t"), None);
+    }
+
+    #[test]
+    fn a_query_that_the_copies_of_the_tables_make_invalid_is_not_unstable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a, b); INSERT INTO t VALUES ('x', 0), ('y', 0);")
+            .unwrap();
+        let run = |sql: &str| DifferentialOracle::execute_sqlite(&conn, sql);
+        let error = QueryResult::Error("no such column".to_string());
+
+        // The copy of `t` has no rowid, so the query fails with the copy in
+        // each direction. That does not show that SQLite fails in another
+        // order of the rows.
+        let sql = "SELECT t.rowid, lead(a) OVER (ORDER BY b, rowid) FROM t";
+        assert!(!run(sql).is_error());
+        assert!(!reference_result_is_unstable(&conn, sql, &run(sql), &error));
+        assert!(!reference_result_is_unstable(
+            &conn,
+            sql,
+            &run(sql),
+            &run("VALUES (1, 'x'), (2, NULL)")
+        ));
+    }
+
+    #[test]
+    fn a_result_that_only_the_plan_of_the_copies_changes_is_not_unstable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a, b);
+             INSERT INTO t VALUES (1, 5), (2, -9223372036854775808);
+             CREATE INDEX i ON t (b);",
+        )
+        .unwrap();
+        let run = |sql: &str| DifferentialOracle::execute_sqlite(&conn, sql);
+
+        // SQLite computes abs(b) from the index for the second row, before
+        // it reads the row and sees that `a = 1` removes it. The copies of
+        // `t` have no index, so SQLite reads the terms from the left and
+        // gives the row in both directions. No order of the rows gives the
+        // row with the index, so the error is not a result of the order.
+        let sql = "SELECT a FROM t WHERE b <= 5 AND a = 1 AND abs(b) > 0";
+        assert!(run(sql).is_error());
+        let tokens = tokenize(sql);
+        for direction in ["ASC", "DESC"] {
+            let copy = with_tables_in_order(&conn, &tokens, direction).unwrap();
+            assert!(!query_results_differ(
+                &run(&render(&copy)),
+                &run("SELECT 1")
+            ));
+        }
+        assert!(!reference_result_is_unstable(
+            &conn,
+            sql,
+            &run(sql),
+            &run("SELECT 1")
+        ));
+    }
+
+    #[test]
     fn a_difference_in_a_column_that_sqlite_does_not_change_is_not_unstable() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE t (a, b); INSERT INTO t VALUES ('x', 0), ('y', 0);")
@@ -3277,12 +3682,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn statement_rejected_by_one_engine_is_skipped() {
+    /// A Turso database and a SQLite database after the statements `setup`.
+    fn engines_after(setup: &[&str]) -> (Arc<turso_core::Connection>, rusqlite::Connection) {
+        // Turso shares a database between the connections that open the
+        // same path, so each call has its own path.
+        static DATABASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = DATABASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let io = Arc::new(MemorySimIO::new(456));
         let turso_db = Database::open_file_with_flags(
             io,
-            "oracle-validation-skip.db",
+            &format!("oracle-validation-refusal-{number}.db"),
             turso_core::OpenFlags::default(),
             turso_core::DatabaseOpts::new(),
             None,
@@ -3293,46 +3702,139 @@ mod tests {
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
-        let schema = SchemaBuilder::new()
-            .table(Table::new(
-                "t",
-                vec![ColumnDef::new("a", DataType::Integer)],
-            ))
-            .build();
-
-        for sql in ["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"] {
-            assert!(matches!(
-                DifferentialOracle::execute_turso(&turso_conn, sql),
-                QueryResult::Ok
-            ));
-            assert!(matches!(
-                DifferentialOracle::execute_sqlite(&sqlite_conn, sql),
-                QueryResult::Ok
-            ));
+        for sql in setup {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
         }
+        (turso_conn, sqlite_conn)
+    }
 
-        let stmt = GeneratedStatement {
-            sql: "WITH cte(x) AS (SELECT 1, 2) \
-                  UPDATE t SET a = 2 WHERE 0 AND EXISTS (SELECT * FROM cte)"
-                .to_string(),
-            is_ddl: false,
-            mutates_data: true,
-            has_unordered_limit: false,
-            unordered_limit_reason: None,
-            check_unnesting_invariant: false,
-            written_table: None,
-            turso_overflow_gap: None,
-        };
-
-        let result = check_differential(
-            &turso_conn,
-            &sqlite_conn,
-            &schema,
-            &stmt,
+    /// The result of the oracle for `sql` as a statement of a script.
+    fn check(
+        turso_conn: &Arc<turso_core::Connection>,
+        sqlite_conn: &rusqlite::Connection,
+        sql: &str,
+    ) -> OracleResult {
+        check_differential(
+            turso_conn,
+            sqlite_conn,
+            &Schema::default(),
+            &GeneratedStatement::replayed(sql),
             true,
             HiddenRowids::Compare,
+        )
+    }
+
+    #[test]
+    fn a_write_that_only_turso_refuses_is_a_failure_and_changes_no_database() {
+        let (turso_conn, sqlite_conn) =
+            engines_after(&["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"]);
+        // SQLite does not look at the CTE, because `0 AND ..` is false
+        // without it. Turso refuses the column list of the CTE. By itself,
+        // SQLite sets `a` to 2.
+        let sql = "WITH cte(x) AS (SELECT 1, 2) \
+                   UPDATE t SET a = 2 WHERE NOT (0 AND EXISTS (SELECT * FROM cte))";
+
+        let OracleResult::Fail(failure) = check(&turso_conn, &sqlite_conn, sql) else {
+            panic!("the statement must be a failure");
+        };
+        assert!(
+            matches!(failure.divergence, Divergence::TursoRefusal(_)),
+            "{failure}"
         );
-        match result {
+        for result in [
+            DifferentialOracle::execute_turso(&turso_conn, "SELECT a FROM t"),
+            DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT a FROM t"),
+        ] {
+            assert!(!query_results_differ(
+                &result,
+                &DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT 1")
+            ));
+        }
+        assert!(sqlite_conn.is_autocommit());
+    }
+
+    #[test]
+    fn a_query_that_only_sqlite_refuses_is_a_failure() {
+        let (turso_conn, sqlite_conn) =
+            engines_after(&["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"]);
+        // SQLite makes `0 AND a` the number 0, and then takes it for the
+        // number of a result column.
+        let sql = "SELECT a FROM t ORDER BY 0 AND a";
+
+        let OracleResult::Fail(failure) = check(&turso_conn, &sqlite_conn, sql) else {
+            panic!("the statement must be a failure");
+        };
+        // The class of the error does not hold the statement.
+        assert_eq!(
+            failure.divergence,
+            Divergence::ReferenceRefusal(
+                "? order by term out of range - should be between ? and ?".to_string()
+            )
+        );
+        // SQLite puts the statement in the error of a statement that it
+        // does not prepare.
+        let ambiguous = "SELECT a FROM t JOIN t AS u";
+        let error = sqlite_conn.prepare(ambiguous).unwrap_err().to_string();
+        assert!(error.contains(ambiguous), "{error}");
+        assert_eq!(
+            without_statement(&error, ambiguous),
+            "ambiguous column name: a"
+        );
+    }
+
+    #[test]
+    fn a_statement_that_sqlite_refuses_when_it_runs_is_skipped() {
+        let (turso_conn, sqlite_conn) =
+            engines_after(&["CREATE TABLE t(a, b)", "CREATE INDEX i ON t(a) WHERE b > 0"]);
+        // Turso refuses to prepare the statement. SQLite prepares it and
+        // fails when it runs it, so both engines refuse it.
+        let sql = "ALTER TABLE t DROP COLUMN a";
+        assert!(turso_conn.prepare(sql).is_err());
+        assert!(sqlite_conn.prepare(sql).is_ok());
+
+        assert!(check(&turso_conn, &sqlite_conn, sql).is_skipped());
+        assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT a FROM t").is_error());
+    }
+
+    #[test]
+    fn a_statement_that_only_sqlite_runs_stops_at_the_step_limit() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let count_to = |rows: usize| {
+            format!(
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < {rows}) \
+                 SELECT count(*) FROM c"
+            )
+        };
+
+        let small = sqlite_result_without_a_change(&conn, &count_to(100));
+        assert!(small.is_some_and(|result| !query_results_differ(
+            &result,
+            &DifferentialOracle::execute_sqlite(&conn, "SELECT 100")
+        )));
+        assert!(sqlite_result_without_a_change(&conn, &count_to(100_000_000)).is_none());
+        // A write that stops at the limit changes nothing, and the
+        // connection has no limit after it.
+        let write = format!("UPDATE t SET a = ({})", count_to(100_000_000));
+        assert!(sqlite_result_without_a_change(&conn, &write).is_none());
+        assert!(conn.is_autocommit());
+        assert!(!query_results_differ(
+            &DifferentialOracle::execute_sqlite(&conn, "SELECT a FROM t"),
+            &DifferentialOracle::execute_sqlite(&conn, "SELECT 1")
+        ));
+        assert!(!DifferentialOracle::execute_sqlite(&conn, &count_to(500_000)).is_error());
+    }
+
+    #[test]
+    fn a_write_that_only_turso_refuses_in_a_transaction_is_skipped() {
+        let (turso_conn, sqlite_conn) =
+            engines_after(&["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)", "BEGIN"]);
+        let sql = "WITH cte(x) AS (SELECT 1, 2) \
+                   UPDATE t SET a = 2 WHERE NOT (0 AND EXISTS (SELECT * FROM cte))";
+
+        match check(&turso_conn, &sqlite_conn, sql) {
             OracleResult::Skipped(reason) => {
                 assert!(reason.contains("Statement skipped because EXPLAIN failed"));
                 assert!(reason.contains("Turso error=Some"));
@@ -3340,6 +3842,11 @@ mod tests {
             }
             other => panic!("expected skipped statement, got {other:?}"),
         }
+        assert!(!sqlite_conn.is_autocommit());
+        assert!(!query_results_differ(
+            &DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT a FROM t"),
+            &DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT 1")
+        ));
     }
 
     #[test]

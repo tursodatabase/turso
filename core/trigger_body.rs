@@ -4,4 +4,4 @@
 //! trigger, which is the subprogram that runs each time the trigger fires for
 //! a row (see [crate::Dialect::compile_trigger_body]).
 
-pub use crate::translate::trigger_exec::{FiringEvent, TriggerBodyBuilder};
+pub use crate::translate::trigger_exec::{is_row_qualifier, FiringEvent, TriggerBodyBuilder};

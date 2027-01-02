@@ -3,7 +3,7 @@
 
 use turso_core::dialect::Removal;
 use turso_core::schema::{Index, Schema};
-use turso_core::{Connection, LimboError, NamespaceId, Result};
+use turso_core::{Connection, LimboError, NamespaceId, RemovalScope, Result};
 use turso_pg_catalog::{CatalogTable, PgClass, PgConstraint};
 use turso_pg_parser::errcodes::{
     ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -13,7 +13,10 @@ use crate::attributes::AttrNumber;
 use crate::catalog::class_name;
 use crate::classes::RelationClass;
 use crate::constraints::Constraint;
-use crate::depends::{dependent_lines, object_description, object_relation, Address};
+use crate::depends::{
+    ignore_objects_of_removal_scope, object_description, object_relation,
+    refuse_drop_with_dependents, Address,
+};
 use crate::error::{dialect_error, sqlstate_error};
 use crate::schema_state::{schema_state, SchemaState};
 
@@ -91,17 +94,28 @@ fn refuse_drop_of_used_object(
         }
     }
     let mut dependents = state.depends.dependents(&[target]);
-    dependents.normal.retain(|(object, _)| {
-        !object_relation(state, *object).is_some_and(|class| is_removed_too(conn, class))
-    });
+    ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
     if dependents.normal.is_empty() {
         return Ok(());
     }
+    // The error of a DROP of several relations lists the dependents of all of them. Search for them
+    // only here: this check runs for each relation, so a DROP of many relations would be slow.
+    if let Some(RemovalScope::Relations(relations)) = conn.removal_scope() {
+        let mut targets: Vec<Address> = relations
+            .iter()
+            .filter_map(|(namespace, name)| {
+                let class = state.classes.get_by_name(*namespace, name.as_str())?;
+                Some(Address::whole(i64::from(PgClass::OID), class.oid))
+            })
+            .collect();
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+        dependents = state.depends.dependents(&targets);
+        ignore_objects_of_removal_scope(conn, state, &mut dependents)?;
+    }
     // A DROP of several relations turns this error into its own.
-    Err(LimboError::dependent_objects(
-        object_description(conn, state, target)?,
-        dependent_lines(conn, state, &dependents)?,
-    ))
+    refuse_drop_with_dependents(conn, state, &[target], &dependents)
 }
 
 /// Port of `heap_truncate_check_FKs`, which names the referencing table with the lowest oid. A key

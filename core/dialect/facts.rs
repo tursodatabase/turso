@@ -1,7 +1,7 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnsCheck, ForeignKeyOrder,
     FrameOffsetEvaluation, LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
     WindowArgumentEvaluation,
 };
@@ -113,10 +113,6 @@ pub struct QueryFacts {
     /// When the arguments of a window function are computed. Example: with 0, 1 and 2 in `a`,
     /// `last_value(1 / a) OVER ()` divides by zero only if it is computed for each row.
     pub window_argument_evaluation: WindowArgumentEvaluation,
-
-    /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
-    /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
-    pub rejects_scalar_subquery_with_several_rows: bool,
 }
 
 /// What values exist, and when they are computed.
@@ -149,10 +145,11 @@ pub struct ForeignKeyFacts {
     /// `PRAGMA foreign_keys = ON`.
     pub enforced_by_default: bool,
 
-    /// When CREATE TABLE refuses a foreign key that has a different number of columns than the
-    /// column list after REFERENCES. Example: for `FOREIGN KEY (x) REFERENCES missing (a, b)`,
-    /// SQLite reports the number of columns. PostgreSQL reports that `missing` does not exist.
-    pub column_count_check: ForeignKeyColumnCountCheck,
+    /// When a statement refuses a new foreign key with a column that its own table does not have,
+    /// or with a different number of columns than the column list after REFERENCES. Example: for
+    /// `FOREIGN KEY (x) REFERENCES missing (a, b)`, SQLite reports the number of columns.
+    /// PostgreSQL reports that `missing` does not exist.
+    pub columns_check: ForeignKeyColumnsCheck,
 
     /// The order in which the foreign keys that reference a row apply to it when the row is
     /// deleted or its key changes. Example: a child row references the row through an older key
@@ -197,12 +194,6 @@ pub struct WriteFacts {
     /// functions are not allowed in UPDATE.
     pub update_from_set_computes_aggregates: bool,
 
-    /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the same statement already inserted
-    /// or updated the conflicting row. Example: `INSERT INTO t VALUES (1, 5), (1, 6)
-    /// ON CONFLICT (a) DO UPDATE SET b = excluded.b` fails in PostgreSQL. SQLite updates the row
-    /// again.
-    pub upsert_rejects_row_written_by_same_statement: bool,
-
     /// Whether an ON CONFLICT target names a unique index when the targets and
     /// the index keys are the same set. PostgreSQL compares the sets, as
     /// `infer_arbiter_indexes` does, so a key that repeats a column counts
@@ -223,6 +214,12 @@ pub struct WriteFacts {
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
 
+    /// Whether an UPDATE or an ON CONFLICT DO UPDATE can set a generated column to DEFAULT,
+    /// such as `UPDATE t SET g = DEFAULT`. PostgreSQL takes it and computes the column as for
+    /// any other UPDATE. SQLite has no DEFAULT in UPDATE, and Turso refuses each SET item of a
+    /// generated column in SQLite.
+    pub update_sets_generated_columns_to_default: bool,
+
     /// Whether a statement converts the new values of a row to the types of their columns before
     /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
     /// the check. SQLite checks NOT NULL first, unless the table is STRICT and has generated
@@ -238,6 +235,17 @@ pub struct WriteFacts {
     /// names. Example: after `CREATE TRIGGER a` and `CREATE TRIGGER b` on one table, PostgreSQL
     /// runs `a` first. SQLite runs the newest trigger first, so `b`.
     pub fires_triggers_in_name_order: bool,
+
+    /// Whether a statement computes the generated columns of the new row before its BEFORE
+    /// triggers, so that the triggers read their values in NEW. SQLite does, and computes them
+    /// again after the triggers. PostgreSQL computes them only after the BEFORE triggers, and
+    /// before the NOT NULL and CHECK constraints. Its triggers read NULL for them in NEW, and
+    /// the expressions read the values that the triggers set, and do not run for a row that a
+    /// trigger skips. Example: with `g int GENERATED ALWAYS AS (10 / b) STORED`, a BEFORE
+    /// INSERT trigger that returns NULL skips `INSERT INTO t VALUES (1, 0)` in PostgreSQL. In
+    /// SQLite, `g AS (abs(b))` fails with integer overflow for `b = -9223372036854775808`, also
+    /// when a trigger skips the row.
+    pub computes_generated_columns_before_triggers: bool,
 }
 
 /// What a database contains, and how its schema is loaded.
@@ -304,7 +312,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
         frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
         window_argument_evaluation: WindowArgumentEvaluation::EachRow,
-        rejects_scalar_subquery_with_several_rows: false,
     },
     values: ValueFacts {
         nan_is_a_value: false,
@@ -313,7 +320,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: false,
-        column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+        columns_check: ForeignKeyColumnsCheck::WhenParsed,
         order: ForeignKeyOrder::NewestFirst,
         checks_restrict_before_actions: false,
         table_removal_runs_actions: true,
@@ -326,13 +333,14 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
             UpdateClause::Where,
         ],
         update_from_set_computes_aggregates: true,
-        upsert_rejects_row_written_by_same_statement: false,
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
+        update_sets_generated_columns_to_default: false,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
+        computes_generated_columns_before_triggers: true,
     },
     schema: SchemaFacts {
         supports_namespaces: false,
