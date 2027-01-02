@@ -217,8 +217,14 @@ struct EqualColumn {
     /// the number of values of the column.
     selectivity: f64,
     /// The part of the rows of the table with a value in the column that is
-    /// not NULL. It is 1 for a column without statistics.
+    /// not NULL. It is 1 for a column without statistics. With a row sample
+    /// of the table, it is the part of the rows that pass the conditions of
+    /// the table ([SampleFilter::not_null_part]).
     not_null: f64,
+    /// `not_null` divided by the part that the statistics of the column have
+    /// for all rows of the table. An estimate that the statistics make for
+    /// all rows of the table gets this factor.
+    not_null_correction: f64,
 }
 
 /// A WHERE term that makes two columns equal.
@@ -233,9 +239,15 @@ struct Equality {
     /// ([ColumnEstimate::join_selectivity]).
     selectivity_with_lists: Option<f64>,
     /// The selectivity of the equality of the two columns, if the table of
-    /// one column has a row sample and the other column has statistics
+    /// one column has a row sample with each of its rows and the other
+    /// column has statistics
     /// ([JoinCardinality::selectivity_with_sample_rows]).
     selectivity_with_rows: Option<f64>,
+    /// The selectivity of the equality of the two columns, if the row
+    /// samples of the two tables give it
+    /// ([JoinCardinality::selectivity_with_join_partners]), and the position
+    /// of the table whose conditions this selectivity depends on.
+    selectivity_with_partners: Option<(usize, f64)>,
 }
 
 /// A WHERE term that is not an equality of two columns, with its estimate.
@@ -501,7 +513,13 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             .product();
         let base_rows = self.base_rows[table].max(1.0);
         let own_selectivity = rows_of_table / base_rows;
-        let rows_per_input = output_rows / input_rows / own_selectivity / other_terms;
+        // The searches read each row of the table with the key.
+        let mut tables = lhs.clone();
+        tables
+            .set(table)
+            .expect("a table of the join has a place in a table mask");
+        let dependence = self.dependence_on_conditions_of(table, &tables);
+        let rows_per_input = output_rows / input_rows / own_selectivity / other_terms / dependence;
         let part_of_inputs = rows_per_input / (base_rows * selectivity_of_one_value);
         (part_of_inputs > 0.0).then_some(KeyContainment {
             columns,
@@ -545,10 +563,14 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
                 .collect();
             // The filter has one selectivity for its terms together, so it
             // applies only when the join counts each of these terms here.
+            // A sample of a part of the rows does not replace the estimates
+            // of the conditions.
             if !applied.is_empty() && applied.len() == filter.applied_terms().len() {
-                of_sample = filter.selectivity();
-                for term in skipped_terms.iter().chain(applied) {
-                    terms_of_sample.set(term)?;
+                if let Some(selectivity) = filter.exact_selectivity() {
+                    of_sample = selectivity;
+                    for term in skipped_terms.iter().chain(applied) {
+                        terms_of_sample.set(term)?;
+                    }
                 }
             }
         }
@@ -1053,26 +1075,38 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
                             .statistics_of(table, constraint)
                             .zip(self.statistics_of(other_table, other_constraint))
                             .and_then(|(left, right)| left.join_selectivity(&right));
-                        let selectivity_with_rows = self
-                            .selectivity_with_sample_rows(
-                                table,
-                                constraint,
-                                other_table,
-                                other_constraint,
-                            )
-                            .or_else(|| {
-                                self.selectivity_with_sample_rows(
-                                    other_table,
-                                    other_constraint,
+                        // The two directions of each rule. The partners of
+                        // the rows of a sample say more than the frequency of
+                        // a value in all rows of the other table.
+                        let pair = (table, constraint, other_table, other_constraint);
+                        let swapped = (other_table, other_constraint, table, constraint);
+                        let selectivity_with_partners = [pair, swapped].into_iter().find_map(
+                            |(table, constraint, other_table, other_constraint)| {
+                                self.selectivity_with_join_partners(
                                     table,
                                     constraint,
+                                    other_table,
+                                    other_constraint,
                                 )
-                            });
+                                .map(|selectivity| (table, selectivity))
+                            },
+                        );
+                        let selectivity_with_rows = [pair, swapped].into_iter().find_map(
+                            |(table, constraint, other_table, other_constraint)| {
+                                self.selectivity_with_sample_rows(
+                                    table,
+                                    constraint,
+                                    other_table,
+                                    other_constraint,
+                                )
+                            },
+                        );
                         self.equalities.push(Equality {
                             term,
                             columns: (column, other_column),
                             selectivity_with_lists,
                             selectivity_with_rows,
+                            selectivity_with_partners,
                         });
                     }
                     continue;
@@ -1122,10 +1156,20 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
             // the part of its rows that no equality finds because they have
             // NULL. Without them, the number of values comes from a key that
             // starts with the column, or it is a fixed number.
-            let (selectivity, not_null) = match self.statistics_of(table, constraint) {
+            let (selectivity, not_null_of_table) = match self.statistics_of(table, constraint) {
                 Some(statistics) => (1.0 / statistics.values(), statistics.not_null_part()),
                 None => (self.constraint_selectivity(table, constraint), 1.0),
             };
+            // The rows that pass the conditions of the table can have NULL in
+            // the column more often or less often than all rows of the table.
+            let not_null = self.constraints[table]
+                .sample_filter
+                .as_ref()
+                .zip(
+                    column.and_then(|column| self.joined_tables[table].table.columns().get(column)),
+                )
+                .and_then(|(filter, column)| filter.not_null_part(column))
+                .unwrap_or(not_null_of_table);
             // A column has at most one value for each row of its table. The
             // selectivity of a column without statistics is a fixed number,
             // which gives more values than that on a small table.
@@ -1135,6 +1179,11 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
                 column,
                 selectivity: selectivity.max(1.0 / most_values),
                 not_null,
+                not_null_correction: if not_null_of_table > 0.0 {
+                    not_null / not_null_of_table
+                } else {
+                    1.0
+                },
             });
             self.equal_columns.len() - 1
         })
@@ -1159,6 +1208,53 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
     }
 
     /// The selectivity of the equality that `constraint` of the table at
+    /// position `table` and `partner_constraint` of the table at position
+    /// `partner_table` make, when the two tables have a row sample and the
+    /// sample of the partner table has each of its rows that pass
+    /// ([SampleFilter::join_partners]). `None` if not.
+    ///
+    /// The rows of the table that pass its conditions are a condition for
+    /// the values of its join column: for example, `mi.info LIKE 'USA:%'`
+    /// keeps only the rows of `movie_info` with one value of `info_type_id`.
+    /// The statistics of the join column have the frequency of a value in
+    /// all rows of the table, so a rule with these frequencies multiplies
+    /// two selectivities that depend on each other. The sample rows that
+    /// pass have the values of the join column that these conditions keep.
+    fn selectivity_with_join_partners(
+        &self,
+        table: usize,
+        constraint: &Constraint,
+        partner_table: usize,
+        partner_constraint: &Constraint,
+    ) -> Option<f64> {
+        let filter = self.constraints[table].sample_filter.as_ref()?;
+        let partners = self.constraints[partner_table].sample_filter.as_ref()?;
+        let column = self.joined_tables[table]
+            .table
+            .columns()
+            .get(constraint.table_col_pos?)?;
+        let partner_column = self.joined_tables[partner_table]
+            .table
+            .columns()
+            .get(partner_constraint.table_col_pos?)?;
+        // The equality compares the stored values of the two columns, which
+        // are the values of the samples, in one order.
+        if !constraint.compares_stored_values_of_column(column)
+            || !partner_constraint.compares_stored_values_of_column(partner_column)
+        {
+            return None;
+        }
+        let order = constraint.collation.clone()?;
+        let partners_of_row = filter.join_partners(column, partners, partner_column, order)?;
+        // The estimate of the join multiplies the rows of the two tables
+        // that pass by this selectivity.
+        let selectivity = partners_of_row / partners.passing_rows().max(1) as f64;
+        // A join gives at least one row, as each condition does
+        // ([ColumnEstimate::at_least_one_row]).
+        Some(selectivity.max(1.0 / self.base_rows[table].max(1.0)))
+    }
+
+    /// The selectivity of the equality that `constraint` of the table at
     /// position `table` and `other_constraint` of the table at position
     /// `other_table` make, when the first table has a row sample and the
     /// column of the second table has statistics. `None` if not.
@@ -1178,7 +1274,13 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
         other_table: usize,
         other_constraint: &Constraint,
     ) -> Option<f64> {
-        let filter = self.constraints[table].sample_filter.as_ref()?;
+        // A sample of a part of the rows has a part of the values that pass,
+        // and the statistics do not say which of the other values are
+        // frequent.
+        let filter = self.constraints[table]
+            .sample_filter
+            .as_ref()
+            .filter(|filter| filter.is_exact())?;
         let column = self.joined_tables[table]
             .table
             .columns()
@@ -1263,6 +1365,58 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
     /// of PostgreSQL without lists of the most common values:
     /// "MIN(1/nd1,1/nd2)*(1-nullfrac1)*(1-nullfrac2)".
     fn equality_selectivity(&self, tables: &TableMask, counted_terms: &BitSet) -> f64 {
+        self.equality_selectivity_of(tables, counted_terms, None)
+    }
+
+    /// The factor by which the conditions of the table at position `table`
+    /// change the selectivity of the equalities of the join of `tables`: the
+    /// rows of the table that pass its conditions can have other values in a
+    /// join column than all rows of the table
+    /// ([Self::selectivity_with_join_partners], [SampleFilter::not_null_part]).
+    ///
+    /// A search of the table with a join column as its key reads each row of
+    /// the table with the key, also the rows that do not pass the conditions
+    /// of the table. So the number of rows of a search is the estimate of
+    /// the join without this factor.
+    fn dependence_on_conditions_of(&self, table: usize, tables: &TableMask) -> f64 {
+        let depends = self.equalities.iter().any(|equality| {
+            equality
+                .selectivity_with_partners
+                .is_some_and(|(of_table, _)| of_table == table)
+        }) || self
+            .equal_columns
+            .iter()
+            .any(|column| column.table == table && column.not_null_correction != 1.0);
+        if !depends {
+            return 1.0;
+        }
+        let no_terms = BitSet::default();
+        let independent = self.equality_selectivity_of(tables, &no_terms, Some(table));
+        if independent > 0.0 {
+            self.equality_selectivity_of(tables, &no_terms, None) / independent
+        } else {
+            1.0
+        }
+    }
+
+    /// [Self::equality_selectivity]. With `independent_table`, the estimate
+    /// supposes that the conditions of the table at that position do not
+    /// change the values of its join columns.
+    fn equality_selectivity_of(
+        &self,
+        tables: &TableMask,
+        counted_terms: &BitSet,
+        independent_table: Option<usize>,
+    ) -> f64 {
+        // The part of the rows of the column without NULL, and the factor
+        // for an estimate of all rows of its table.
+        let not_null_of = |column: &EqualColumn| {
+            if Some(column.table) == independent_table {
+                (column.not_null / column.not_null_correction, 1.0)
+            } else {
+                (column.not_null, column.not_null_correction)
+            }
+        };
         let class = self.classes_of_equal_columns(tables, counted_terms);
         // For the first column of each class: the number of columns of the
         // class, and the selectivity of the class. The selectivity starts as
@@ -1273,7 +1427,7 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
         let mut highest: SmallVec<[f64; 16]> = SmallVec::from_elem(0.0, class.len());
         for (column, equal_column) in self.equal_columns.iter().enumerate() {
             columns[class[column]] += 1;
-            of_class[class[column]] *= equal_column.selectivity * equal_column.not_null;
+            of_class[class[column]] *= equal_column.selectivity * not_null_of(equal_column).0;
             highest[class[column]] = highest[class[column]].max(equal_column.selectivity);
         }
         for (column, highest) in highest.iter().enumerate() {
@@ -1291,9 +1445,22 @@ impl<'a, 'p> JoinCardinality<'a, 'p> {
         for equality in &self.equalities {
             let (left, right) = equality.columns;
             if class[left] == class[right] && columns[class[left]] == 2 {
-                if let Some(selectivity) = equality
-                    .selectivity_with_rows
-                    .or(equality.selectivity_with_lists)
+                // The two lists have the frequencies of all rows of the two
+                // tables.
+                let with_lists = equality.selectivity_with_lists.map(|selectivity| {
+                    selectivity
+                        * not_null_of(&self.equal_columns[left]).1
+                        * not_null_of(&self.equal_columns[right]).1
+                });
+                // The partners of the rows of a sample say more than the
+                // frequency of a value in all rows of the other table.
+                let with_partners = equality
+                    .selectivity_with_partners
+                    .filter(|(of_table, _)| Some(*of_table) != independent_table)
+                    .map(|(_, selectivity)| selectivity);
+                if let Some(selectivity) = with_partners
+                    .or(equality.selectivity_with_rows)
+                    .or(with_lists)
                 {
                     of_class[class[left]] = selectivity;
                 }

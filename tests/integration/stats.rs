@@ -907,7 +907,7 @@ fn tables_with_row_sample(conn: &Arc<turso_core::Connection>) -> Vec<String> {
 }
 
 #[test]
-fn analyze_stores_a_row_sample_of_each_table_with_few_rows() {
+fn analyze_stores_a_row_sample_of_each_table_with_rows() {
     let (_dir, db) = open_db();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -926,7 +926,10 @@ fn analyze_stores_a_row_sample_of_each_table_with_few_rows() {
          ANALYZE",
     )
     .unwrap();
-    assert_eq!(tables_with_row_sample(&conn), ["most_rows", "small"]);
+    assert_eq!(
+        tables_with_row_sample(&conn),
+        ["most_rows", "small", "too_many_rows", "wide_value"]
+    );
     let kinds = |conn: &Arc<turso_core::Connection>| {
         limbo_exec_rows(
             conn,
@@ -938,7 +941,7 @@ fn analyze_stores_a_row_sample_of_each_table_with_few_rows() {
         kinds(&conn),
         [
             [Text("column".to_string()), Integer(5)],
-            [Text("row_sample".to_string()), Integer(2)]
+            [Text("row_sample".to_string()), Integer(4)]
         ]
     );
 
@@ -946,7 +949,7 @@ fn analyze_stores_a_row_sample_of_each_table_with_few_rows() {
     // each kind for the tables that it reads.
     conn.execute("PRAGMA analyze_options = 'row_sample_full_scan'; ANALYZE")
         .unwrap();
-    assert_eq!(kinds(&conn), [[Text("row_sample".to_string()), Integer(2)]]);
+    assert_eq!(kinds(&conn), [[Text("row_sample".to_string()), Integer(4)]]);
     conn.execute("PRAGMA analyze_options = 'column_stats_full_scan'; ANALYZE")
         .unwrap();
     assert_eq!(kinds(&conn), [[Text("column".to_string()), Integer(5)]]);
@@ -974,15 +977,19 @@ fn a_change_of_a_column_deletes_the_row_sample_of_its_table() {
                 "CREATE TABLE other (a INTEGER); INSERT INTO other VALUES (1); ANALYZE other",
             )
             .unwrap();
-            assert_eq!(tables_with_row_sample(&conn), ["other", "s"], "{change}");
+            assert_eq!(
+                tables_with_row_sample(&conn),
+                ["f", "other", "s"],
+                "{change}"
+            );
             conn.execute(change).unwrap();
-            assert_eq!(tables_with_row_sample(&conn), ["other"], "{change}");
+            assert_eq!(tables_with_row_sample(&conn), ["f", "other"], "{change}");
         }
         let db = open_db_at(path_str, DatabaseOpts::new());
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        assert_eq!(tables_with_row_sample(&conn), ["other"], "{change}");
+        assert_eq!(tables_with_row_sample(&conn), ["f", "other"], "{change}");
     }
 }
 
@@ -993,11 +1000,11 @@ fn a_change_of_a_table_keeps_the_row_sample_with_the_table() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute(ROW_SAMPLE_SETUP).unwrap();
-    assert_eq!(tables_with_row_sample(&conn), ["s"]);
+    assert_eq!(tables_with_row_sample(&conn), ["f", "s"]);
     conn.execute("ALTER TABLE s RENAME TO s2").unwrap();
-    assert_eq!(tables_with_row_sample(&conn), ["s2"]);
+    assert_eq!(tables_with_row_sample(&conn), ["f", "s2"]);
     conn.execute("DROP TABLE s2").unwrap();
-    assert!(tables_with_row_sample(&conn).is_empty());
+    assert_eq!(tables_with_row_sample(&conn), ["f"]);
 }
 
 #[test]

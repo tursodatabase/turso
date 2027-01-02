@@ -658,6 +658,8 @@ fn small_table_gets_a_row_sample_with_each_row() {
     ];
     let sample = row_sample_of(scan_with_rows(rows.clone())).unwrap();
     assert_eq!(sample.rows(), rows.clone().map(Vec::from));
+    assert!(sample.has_each_row());
+    assert_eq!(sample.table_rows(), 3);
     assert_eq!(
         sample.columns,
         [("id".to_string(), INTEGER), ("name".to_string(), TEXT)]
@@ -666,34 +668,63 @@ fn small_table_gets_a_row_sample_with_each_row() {
     let mut scan = scan_with_rows(rows);
     assert!(scan.stored_value(0).unwrap().is_some());
     assert!(scan.stored_row_sample().unwrap().is_some());
+
+    // The largest table whose sample has each row, and a table with no row.
+    let numbered = |count: i64| (0..count).map(|row| [integer(row), text(format!("n{row}"))]);
+    let largest = row_sample_of(scan_with_rows(numbered(ROW_SAMPLE_ROWS as i64))).unwrap();
+    assert!(largest.has_each_row());
+    assert_eq!(largest.rows().len(), ROW_SAMPLE_ROWS);
+    assert!(row_sample_of(scan_with_rows(numbered(0))).is_none());
 }
 
 #[test]
-fn table_gets_a_row_sample_only_if_the_sample_has_each_row() {
-    let rows = |count: i64| (0..count).map(|row| [integer(row), text(format!("n{row}"))]);
-    let largest = ROW_SAMPLE_ROWS as i64;
-    assert_eq!(
-        row_sample_of(scan_with_rows(rows(largest)))
-            .unwrap()
-            .rows()
-            .len(),
-        ROW_SAMPLE_ROWS
-    );
-    assert!(row_sample_of(scan_with_rows(rows(largest + 1))).is_none());
-    // A table with no row gets no statistics and no row sample.
-    assert!(row_sample_of(scan_with_rows(rows(0))).is_none());
+fn large_table_gets_a_sample_of_a_part_of_its_rows() {
+    for table_rows in [ROW_SAMPLE_ROWS as i64 + 1, 20_000, 100_000] {
+        let rows = (0..table_rows).map(|row| [integer(row), text(format!("n{row}"))]);
+        let sample = row_sample_of(scan_with_rows(rows)).unwrap();
+        assert!(!sample.has_each_row());
+        assert_eq!(sample.table_rows(), table_rows as u64);
+        assert_eq!(sample.rows().len(), ROW_SAMPLE_ROWS);
+        // Each row of the sample is a different row of the table.
+        let mut ids = Vec::new();
+        for row in sample.rows() {
+            let Value::Numeric(Numeric::Integer(id)) = row[0] else {
+                panic!("the first column has the number of the row: {row:?}");
+            };
+            assert_eq!(row[1], text(format!("n{id}")));
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), ROW_SAMPLE_ROWS);
+        // The rows come from each part of the table: each tenth of the table
+        // has about 100 rows of the sample. The standard deviation of that
+        // count is 9.5, and the random numbers do not change between runs.
+        if table_rows >= 20_000 {
+            for tenth in 0..10 {
+                let (low, high) = (tenth * table_rows / 10, (tenth + 1) * table_rows / 10);
+                let count = ids.iter().filter(|id| (low..high).contains(*id)).count();
+                assert!((60..=140).contains(&count), "{table_rows} {tenth}: {count}");
+            }
+        }
+    }
 }
 
 #[test]
-fn table_with_a_wide_value_gets_no_row_sample() {
+fn row_sample_has_no_value_of_more_than_the_wide_limit() {
     let wide = "w".repeat(WIDE_VALUE_BYTES + 1);
-    assert!(row_sample_of(scan_with_rows([
-        [integer(1), text("a")],
-        [integer(2), text(wide)]
-    ]))
-    .is_none());
     let not_wide = "w".repeat(WIDE_VALUE_BYTES);
-    assert!(row_sample_of(scan_with_rows([[integer(1), text(not_wide)]])).is_some());
+    let sample = row_sample_of(scan_with_rows([
+        [integer(1), text("a")],
+        [integer(2), text(wide)],
+        [integer(3), text(not_wide.clone())],
+    ]))
+    .unwrap();
+    // The sample has the row, and it has NULL for the wide value.
+    assert_eq!(sample.rows()[1], [integer(2), Value::Null]);
+    assert_eq!(sample.rows()[2], [integer(3), text(not_wide)]);
+    assert_eq!(sample.rows_without_value(0), &[] as &[u32]);
+    assert_eq!(sample.rows_without_value(1), &[1]);
 }
 
 #[test]
@@ -715,24 +746,31 @@ fn table_with_too_many_bytes_gets_no_row_sample() {
 
 #[test]
 fn reader_refuses_a_row_sample_that_is_not_possible() {
-    let mut scan = scan_with_rows([[integer(1), text("a")], [integer(2), Value::Null]]);
+    let wide = "w".repeat(WIDE_VALUE_BYTES + 1);
+    let mut scan = scan_with_rows([
+        [integer(1), text("a")],
+        [integer(2), Value::Null],
+        [integer(3), text(wide)],
+        [integer(4), text("d")],
+    ]);
     let (_, bytes) = scan.stored_row_sample().unwrap().unwrap();
     let bytes = bytes.to_vec();
-    assert!(RowSample::decode(&bytes).is_some());
+    let sample = RowSample::decode(&bytes).unwrap();
+    assert_eq!(sample.rows_without_value(1), &[2]);
     // Each shorter value, and a value with more bytes.
     for length in 0..bytes.len() {
         assert!(RowSample::decode(&bytes[..length]).is_none(), "{length}");
     }
-    let mut longer = bytes.clone();
+    let mut longer = bytes;
     longer.push(0);
     assert!(RowSample::decode(&longer).is_none());
 
-    let sample = RowSample::decode(&bytes).unwrap();
     let refused = |change: fn(&mut RowSample)| {
         let mut changed = sample.clone();
         change(&mut changed);
         RowSample::decode(&changed.encode().unwrap()).is_none()
     };
+    assert!(!refused(|_| {}));
     // A row with fewer values than columns, and with more.
     assert!(refused(|sample| {
         sample.rows[1].pop();
@@ -742,15 +780,30 @@ fn reader_refuses_a_row_sample_that_is_not_possible() {
     assert!(refused(|sample| {
         sample.columns.clear();
         sample.rows.iter_mut().for_each(Vec::clear);
+        sample.wide.clear();
     }));
-    assert!(refused(|sample| sample.rows.clear()));
+    assert!(refused(|sample| {
+        sample.rows.clear();
+        sample.wide.iter_mut().for_each(Vec::clear);
+    }));
     assert!(refused(|sample| {
         let row = sample.rows[0].clone();
         sample.rows.resize(ROW_SAMPLE_ROWS + 1, row);
+        sample.table_rows = ROW_SAMPLE_ROWS as u64 + 1;
     }));
+    // More rows than the table has.
+    assert!(refused(|sample| sample.table_rows = 3));
     // A column with no name, and a wide value.
     assert!(refused(|sample| sample.columns[0].0.clear()));
     assert!(refused(|sample| {
         sample.rows[0][1] = text("w".repeat(WIDE_VALUE_BYTES + 1));
     }));
+    // A row without a value: a row that the sample does not have, a value
+    // that is not NULL, and positions that do not ascend.
+    assert!(refused(|sample| sample.wide[1] = vec![4]));
+    assert!(refused(|sample| sample.wide[1] = vec![0]));
+    assert!(refused(|sample| sample.wide[1] = vec![2, 1]));
+    assert!(refused(|sample| sample.wide[1] = vec![2, 2]));
+    // A table with more rows than its sample is possible.
+    assert!(!refused(|sample| sample.table_rows = 5_000));
 }

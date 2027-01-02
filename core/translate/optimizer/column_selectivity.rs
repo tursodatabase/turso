@@ -320,69 +320,286 @@ impl<'a> ColumnEstimate<'a> {
 /// tuples (without replacement) from A and apply the selection A.x = 1 to
 /// obtain a sample". Two things are different from the paper:
 ///
-/// - The sample is a stored sample, and it has each row of the table. The
-///   paper makes a sample of 1,000 rows for each query at planning time.
-///   With each row of the table, the rows that pass are the exact rows, and
-///   a sample with no row that passes means that no row passes.
+/// - The sample is a stored sample. The paper makes a sample of 1,000 rows
+///   for each query at planning time. The stored sample of a small table
+///   has each row of the table: the rows that pass are then the exact rows,
+///   and a sample with no row that passes means that no row passes
+///   ([Self::is_exact]).
 /// - The paper counts the join partners of a sample row in an index. The
-///   estimate of a join reads the frequency of the value of the row from
-///   the statistics of the other column
-///   ([ColumnEstimate::selectivity_of_value]), because the optimizer reads
-///   no index at planning time.
+///   optimizer reads no index at planning time. It finds the partners in
+///   the sample of the other table when that sample has each row
+///   ([Self::join_partners]), and if not, it reads the frequency of the
+///   value of the row from the statistics of the other column
+///   ([ColumnEstimate::selectivity_of_value]).
 #[derive(Debug)]
 pub(super) struct SampleFilter {
     /// The stored sample. [Self::of] makes a filter only for a sample that
     /// the reader accepts.
     sample: Arc<StoredRowSample>,
     /// For each row of the sample, whether it passes each condition that
-    /// [Self::keep] applied.
+    /// [Self::keep] applied and that has an answer for the row.
     passes: Vec<bool>,
+    /// For each row of the sample, whether a condition that [Self::keep]
+    /// applied has no answer for the row: the sample does not have the value
+    /// of the row that the condition reads.
+    no_answer: Vec<bool>,
     /// The positions in the WHERE clause of the terms whose conditions
     /// [Self::keep] applied.
     applied_terms: Vec<usize>,
+    /// For a filter of the parts of a term with OR ([Self::of_parts]): the
+    /// rows of each part, with the position of the part. Such a filter does
+    /// not combine its conditions, because an OR combines them
+    /// ([Self::keep_condition]).
+    rows_of_parts: Option<Vec<(usize, RowsOfCondition)>>,
+}
+
+/// The rows of a sample for one condition.
+#[derive(Debug)]
+struct RowsOfCondition {
+    /// For each row of the sample, whether the condition is true.
+    is_true: Vec<bool>,
+    /// For each row of the sample, whether the condition has no answer: the
+    /// sample does not have a value that the condition reads.
+    no_answer: Vec<bool>,
+}
+
+/// The rows of a sample for `condition`, which AND and OR make from other
+/// conditions. `of_leaf` gives the rows for a condition that is not made
+/// with them, or `None` if the filter cannot apply it. The function calls
+/// `of_leaf` one time for each such leaf, from left to right, as
+/// [leaves_of_condition] gives them. Return `None` if the filter cannot
+/// apply the condition.
+///
+/// A leaf that the filter cannot apply removes no rows of an AND, as a WHERE
+/// term that the filter cannot apply. An OR with such a leaf has no rows. A
+/// NOT is a leaf: the rows for which a condition is not true are not the
+/// rows for which its negation is true, because of NULL.
+fn rows_of_condition(
+    condition: &ast::Expr,
+    of_leaf: &mut impl FnMut() -> Option<RowsOfCondition>,
+) -> Option<RowsOfCondition> {
+    let condition = unwrap_parens(condition).unwrap_or(condition);
+    match condition {
+        ast::Expr::Binary(left, ast::Operator::And, right) => {
+            let left = rows_of_condition(left, of_leaf);
+            let right = rows_of_condition(right, of_leaf);
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    // False if one side is false. If not, no answer if one
+                    // side has no answer.
+                    let is_false = |rows: &RowsOfCondition, row: usize| {
+                        !rows.is_true[row] && !rows.no_answer[row]
+                    };
+                    let rows = 0..left.is_true.len();
+                    Some(RowsOfCondition {
+                        is_true: rows
+                            .clone()
+                            .map(|row| left.is_true[row] && right.is_true[row])
+                            .collect(),
+                        no_answer: rows
+                            .map(|row| {
+                                (left.no_answer[row] || right.no_answer[row])
+                                    && !is_false(&left, row)
+                                    && !is_false(&right, row)
+                            })
+                            .collect(),
+                    })
+                }
+                (one, other) => one.or(other),
+            }
+        }
+        ast::Expr::Binary(left, ast::Operator::Or, right) => {
+            let left = rows_of_condition(left, of_leaf);
+            let right = rows_of_condition(right, of_leaf);
+            let (left, right) = (left?, right?);
+            // True if one side is true. If not, no answer if one side has no
+            // answer.
+            let rows = 0..left.is_true.len();
+            Some(RowsOfCondition {
+                is_true: rows
+                    .clone()
+                    .map(|row| left.is_true[row] || right.is_true[row])
+                    .collect(),
+                no_answer: rows
+                    .map(|row| {
+                        (left.no_answer[row] || right.no_answer[row])
+                            && !left.is_true[row]
+                            && !right.is_true[row]
+                    })
+                    .collect(),
+            })
+        }
+        _ => of_leaf(),
+    }
+}
+
+/// The conditions that AND and OR combine in `condition`, from left to
+/// right.
+pub(super) fn leaves_of_condition<'e>(condition: &'e ast::Expr, leaves: &mut Vec<&'e ast::Expr>) {
+    let condition = unwrap_parens(condition).unwrap_or(condition);
+    match condition {
+        ast::Expr::Binary(left, ast::Operator::And | ast::Operator::Or, right) => {
+            leaves_of_condition(left, leaves);
+            leaves_of_condition(right, leaves);
+        }
+        leaf => leaves.push(leaf),
+    }
+}
+
+/// The part of `rows` sample rows that `matching` of them are, as an
+/// estimate of the part of all rows. The sample is a part of the rows.
+///
+/// With no row or one row that matches, the count is not a good estimate of
+/// a small part. Hertzschuch, Moerkotte, Lehner, May, Wolf, Fricke ("Small
+/// Selectivities Matter: Lifting the Burden of Empty Samples", SIGMOD 2021)
+/// give the two values. For no row (equation 8 of section 5.2): "our initial
+/// and unbiased estimate in 0-TS is given by p0 := ln(2) / (2m)". It is the
+/// part for which a sample of two times the size has one matching row or
+/// more with the probability one half. For a sample that an earlier
+/// condition filtered, m is the number of rows that pass that condition
+/// (section 6.1: "m_B := Cnt(P_B, S)"). For one row (patch 1 of section
+/// 6.3): "estimating the selectivity as ln(2) / m instead of 1 / m is most
+/// beneficial for skewed distributions".
+fn part_of_sample(matching: usize, rows: usize) -> f64 {
+    let rows = rows.max(1) as f64;
+    match matching {
+        0 => std::f64::consts::LN_2 / (2.0 * rows),
+        1 => std::f64::consts::LN_2 / rows,
+        matching => matching as f64 / rows,
+    }
 }
 
 impl SampleFilter {
     /// The filter of `table` with no condition, or `None` if the table has
-    /// no row sample that the optimizer can use.
-    pub(super) fn of(schema: &Schema, resolver: &Resolver, table: &JoinedTable) -> Option<Self> {
+    /// no row sample that the optimizer can use. `joins_other_tables` says
+    /// whether the statement joins the table with a different table: a
+    /// sample of a part of the rows is only for the estimate of a join.
+    pub(super) fn of(
+        schema: &Schema,
+        resolver: &Resolver,
+        table: &JoinedTable,
+        joins_other_tables: bool,
+    ) -> Option<Self> {
         if resolver.ignore_column_stats
             || !matches!(table.table, Table::BTree(_))
             || table.namespace != NamespaceRef::root_of(crate::MAIN_DB_ID)
         {
             return None;
         }
-        let sample = schema.analyze_stats.row_sample(table.table.name())?;
-        let rows = sample.get()?.rows().len();
+        let stored = schema.analyze_stats.row_sample(table.table.name())?;
+        let sample = stored.get()?;
+        if !sample.has_each_row() && !joins_other_tables {
+            return None;
+        }
+        let rows = sample.rows().len();
         Some(Self {
-            sample,
+            sample: stored,
             passes: vec![true; rows],
+            no_answer: vec![false; rows],
             applied_terms: Vec::new(),
+            rows_of_parts: None,
         })
     }
 
+    /// A filter with the sample of this filter for the parts of a term with
+    /// OR. The positions of its terms are the positions of the parts
+    /// ([leaves_of_condition]), and [Self::keep_condition] reads it.
+    pub(super) fn of_parts(&self) -> Self {
+        Self {
+            sample: self.sample.clone(),
+            passes: Vec::new(),
+            no_answer: Vec::new(),
+            applied_terms: Vec::new(),
+            rows_of_parts: Some(Vec::new()),
+        }
+    }
+
+    /// Whether this is a filter for the parts of a term with OR.
+    pub(super) fn is_of_parts(&self) -> bool {
+        self.rows_of_parts.is_some()
+    }
+
+    /// Keep the rows that pass `condition`, which is the WHERE term at
+    /// position `term` and has AND and OR. `of_parts` has the rows of its
+    /// leaves ([Self::of_parts]).
+    pub(super) fn keep_condition(&mut self, term: usize, condition: &ast::Expr, of_parts: Self) {
+        let mut rows_of_parts = of_parts.rows_of_parts.unwrap_or_default();
+        let mut leaf = 0;
+        let rows = rows_of_condition(condition, &mut || {
+            let position = rows_of_parts.iter().position(|(part, _)| *part == leaf);
+            leaf += 1;
+            position.map(|position| rows_of_parts.swap_remove(position).1)
+        });
+        if let Some(rows) = rows {
+            self.apply(term, rows);
+        }
+    }
+
+    /// Keep the rows of `rows`, which are the rows of the condition of the
+    /// WHERE term at position `term`.
+    fn apply(&mut self, term: usize, rows: RowsOfCondition) {
+        match &mut self.rows_of_parts {
+            // Two conditions of one part are an AND.
+            Some(parts) => match parts.iter_mut().find(|(part, _)| *part == term) {
+                Some((_, known)) => {
+                    for row in 0..known.is_true.len() {
+                        let is_false = (!known.is_true[row] && !known.no_answer[row])
+                            || (!rows.is_true[row] && !rows.no_answer[row]);
+                        known.is_true[row] &= rows.is_true[row];
+                        known.no_answer[row] =
+                            (known.no_answer[row] || rows.no_answer[row]) && !is_false;
+                    }
+                }
+                None => parts.push((term, rows)),
+            },
+            None => {
+                for row in 0..self.passes.len() {
+                    self.passes[row] &= rows.is_true[row] || rows.no_answer[row];
+                    self.no_answer[row] |= rows.no_answer[row];
+                }
+            }
+        }
+        if !self.applied_terms.contains(&term) {
+            self.applied_terms.push(term);
+        }
+    }
+
+    /// Whether the rows that pass are exactly the rows of the table that
+    /// pass the conditions of [Self::applied_terms]: the sample has each row
+    /// of the table, and each condition has an answer for each row that the
+    /// other conditions keep.
+    pub(super) fn is_exact(&self) -> bool {
+        self.sample().has_each_row()
+            && !self
+                .passes
+                .iter()
+                .zip(&self.no_answer)
+                .any(|(passes, no_answer)| *passes && *no_answer)
+    }
+
     /// The part of the rows of the table that pass the conditions of the
-    /// terms of [Self::applied_terms]. The sample has each row of the table,
-    /// so this is the exact part. HyPer estimates the conditions of a table
-    /// in this way: it "applies the predicates on that sample" (Leis et al.,
-    /// VLDB 2015, section 3.1).
-    pub(super) fn selectivity(&self) -> f64 {
+    /// terms of [Self::applied_terms], if the filter is exact. HyPer
+    /// estimates the conditions of a table in this way: it "applies the
+    /// predicates on that sample" (Leis et al., VLDB 2015, section 3.1).
+    pub(super) fn exact_selectivity(&self) -> Option<f64> {
         let rows = self.passes.len().max(1) as f64;
-        self.passes.iter().filter(|passes| **passes).count() as f64 / rows
+        self.is_exact()
+            .then(|| self.passes.iter().filter(|passes| **passes).count() as f64 / rows)
+    }
+
+    /// The number of rows of the sample that pass the conditions.
+    pub(super) fn passing_rows(&self) -> usize {
+        self.passes
+            .iter()
+            .zip(&self.no_answer)
+            .filter(|(passes, no_answer)| **passes && !**no_answer)
+            .count()
     }
 
     /// The positions in the WHERE clause of the terms whose conditions the
-    /// filter applied. [Self::selectivity] has the selectivity of these
-    /// terms together.
+    /// filter applied.
     pub(super) fn applied_terms(&self) -> &[usize] {
         &self.applied_terms
-    }
-
-    /// The condition of the WHERE term at position `term` was applied.
-    fn applied(&mut self, term: usize, was_applied: bool) {
-        if was_applied && !self.applied_terms.contains(&term) {
-            self.applied_terms.push(term);
-        }
     }
 
     /// The rows of the sample.
@@ -392,24 +609,167 @@ impl SampleFilter {
             .expect("a filter has a sample that the reader accepts")
     }
 
-    /// Keep the rows whose value of `column` passes `test`. A row with NULL
-    /// in the column passes if `null_passes`. The filter does not change if
-    /// the sample does not have the column. Return whether the filter
-    /// applied the test.
-    fn keep(&mut self, column: &Column, null_passes: bool, test: impl Fn(&Value) -> bool) -> bool {
+    /// Keep the rows whose value of `column` passes `test`, for the condition
+    /// of the WHERE term at position `term`. A row with NULL in the column
+    /// passes if `null_passes`. The test has no answer for a row whose value
+    /// the sample does not have. The filter does not change if the sample
+    /// does not have the column.
+    fn keep(
+        &mut self,
+        term: usize,
+        column: &Column,
+        null_passes: bool,
+        test: impl Fn(&Value) -> bool,
+    ) {
         let Some(sample) = self.sample.get() else {
-            return false;
+            return;
         };
         let Some(position) = sample.position_of(column) else {
-            return false;
+            return;
         };
-        for (passes, row) in self.passes.iter_mut().zip(sample.rows()) {
-            *passes &= match &row[position] {
+        let mut rows = RowsOfCondition {
+            is_true: vec![false; sample.rows().len()],
+            no_answer: vec![false; sample.rows().len()],
+        };
+        let mut rows_without_value = sample.rows_without_value(position).iter().peekable();
+        for (row_position, row) in sample.rows().iter().enumerate() {
+            if rows_without_value
+                .next_if(|without| **without as usize == row_position)
+                .is_some()
+            {
+                rows.no_answer[row_position] = true;
+                continue;
+            }
+            rows.is_true[row_position] = match &row[position] {
                 Value::Null => null_passes,
                 value => test(value),
             };
         }
-        true
+        self.apply(term, rows);
+    }
+
+    /// The values of `column` in the rows that pass, or `None` if the sample
+    /// does not have the column. The rows for which a condition has no
+    /// answer, and the rows whose value of the column the sample does not
+    /// have, are not in the result.
+    pub(super) fn values_of<'s>(
+        &'s self,
+        column: &Column,
+    ) -> Option<impl Iterator<Item = &'s Value>> {
+        let sample = self.sample();
+        let position = sample.position_of(column)?;
+        let rows_without_value = sample.rows_without_value(position);
+        Some(
+            sample
+                .rows()
+                .iter()
+                .enumerate()
+                .filter(move |(row_position, _)| {
+                    self.passes[*row_position]
+                        && !self.no_answer[*row_position]
+                        && rows_without_value
+                            .binary_search(&(*row_position as u32))
+                            .is_err()
+                })
+                .map(move |(_, row)| &row[position]),
+        )
+    }
+
+    /// The part of the rows that pass the conditions of the table and that
+    /// do not have NULL in `column`. `None` if the filter applied no
+    /// condition (the statistics of the column then have the part for the
+    /// table), if the sample does not have the column, or if no row of the
+    /// sample passes.
+    ///
+    /// The statistics of a column have the part of all rows of the table
+    /// with NULL. A condition on a different column of the table can keep
+    /// rows with NULL in this column more often or less often than that.
+    pub(super) fn not_null_part(&self, column: &Column) -> Option<f64> {
+        if self.applied_terms.is_empty() {
+            return None;
+        }
+        let (mut rows, mut not_null) = (0, 0);
+        for value in self.values_of(column)? {
+            rows += 1;
+            not_null += usize::from(!matches!(value, Value::Null));
+        }
+        if rows == 0 {
+            return None;
+        }
+        Some(if self.is_exact() {
+            not_null as f64 / rows as f64
+        } else {
+            part_of_sample(not_null, rows)
+        })
+    }
+
+    /// The mean number of join partners of a row of this table that passes
+    /// its conditions, in the rows of the table of `partners` that pass
+    /// their conditions. A partner of a row has the value of the row in
+    /// `partner_column`, in the order `order`. `None` if the estimate does
+    /// not apply:
+    ///
+    /// - `partners` is not exact, so its rows are not each possible partner.
+    /// - This filter applied no condition. The statistics of `column` then
+    ///   have the frequency of each value in the table.
+    /// - A sample does not have its column, or no row of this sample passes.
+    ///
+    /// Index-based join sampling has this step (Leis et al., CIDR 2017,
+    /// section 3.1): for the join of a table A with a condition and a table
+    /// B, "using a sample of B, one can probe in the index A.p, and finally
+    /// apply the selection A.x = 1". Here A is `partners`, which the
+    /// optimizer has in memory with its conditions applied, so the probe
+    /// needs no index.
+    pub(super) fn join_partners(
+        &self,
+        column: &Column,
+        partners: &SampleFilter,
+        partner_column: &Column,
+        order: CollationSeq,
+    ) -> Option<f64> {
+        if !partners.is_exact() || self.applied_terms.is_empty() {
+            return None;
+        }
+        let mut partner_values: Vec<&Value> = partners
+            .values_of(partner_column)?
+            .filter(|value| !matches!(value, Value::Null))
+            .collect();
+        // The rows of `partners` are each possible partner, so a row of this
+        // table has no partner when they have none.
+        if partner_values.is_empty() {
+            return Some(0.0);
+        }
+        partner_values.sort_unstable_by(|a, b| order.compare(a.as_value_ref(), b.as_value_ref()));
+        let (mut rows, mut rows_with_partner, mut pairs) = (0, 0, 0);
+        for value in self.values_of(column)? {
+            rows += 1;
+            // A row with NULL joins no row.
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let compare =
+                |partner: &&Value| order.compare(partner.as_value_ref(), value.as_value_ref());
+            let first = partner_values.partition_point(|partner| compare(partner).is_lt());
+            let partners_of_row =
+                partner_values[first..].partition_point(|partner| compare(partner).is_eq());
+            rows_with_partner += usize::from(partners_of_row > 0);
+            pairs += partners_of_row;
+        }
+        if rows == 0 {
+            return None;
+        }
+        if self.is_exact() || rows_with_partner >= 2 {
+            return Some(pairs as f64 / rows as f64);
+        }
+        // The part of the rows with a partner, for a small number of such
+        // sample rows. A row with a partner has the mean number of partners
+        // of the sample rows with a partner, or one partner.
+        let partners_of_row = if rows_with_partner == 0 {
+            1.0
+        } else {
+            pairs as f64 / rows_with_partner as f64
+        };
+        Some(part_of_sample(rows_with_partner, rows) * partners_of_row)
     }
 
     /// Keep the rows that pass `column <operator> probe` for the operator
@@ -439,25 +799,24 @@ impl SampleFilter {
         }
         let is_null = matches!(value, Value::Null);
         let compare = |stored: &Value| order.compare(stored.as_value_ref(), value.as_value_ref());
-        let was_applied = match operator {
+        match operator {
             // A comparison with NULL is not true for each row.
             Equals | NotEquals | Less | LessEquals | Greater | GreaterEquals if is_null => {
-                self.keep(column, false, |_| false)
+                self.keep(term, column, false, |_| false)
             }
-            Equals => self.keep(column, false, |stored| compare(stored).is_eq()),
-            NotEquals => self.keep(column, false, |stored| compare(stored).is_ne()),
-            Less => self.keep(column, false, |stored| compare(stored).is_lt()),
-            LessEquals => self.keep(column, false, |stored| compare(stored).is_le()),
-            Greater => self.keep(column, false, |stored| compare(stored).is_gt()),
-            GreaterEquals => self.keep(column, false, |stored| compare(stored).is_ge()),
+            Equals => self.keep(term, column, false, |stored| compare(stored).is_eq()),
+            NotEquals => self.keep(term, column, false, |stored| compare(stored).is_ne()),
+            Less => self.keep(term, column, false, |stored| compare(stored).is_lt()),
+            LessEquals => self.keep(term, column, false, |stored| compare(stored).is_le()),
+            Greater => self.keep(term, column, false, |stored| compare(stored).is_gt()),
+            GreaterEquals => self.keep(term, column, false, |stored| compare(stored).is_ge()),
             // IS and IS NOT are `=` and `<>` for which NULL is a value.
-            Is if is_null => self.keep(column, true, |_| false),
-            IsNot if is_null => self.keep(column, false, |_| true),
-            Is => self.keep(column, false, |stored| compare(stored).is_eq()),
-            IsNot => self.keep(column, true, |stored| compare(stored).is_ne()),
-            _ => false,
-        };
-        self.applied(term, was_applied);
+            Is if is_null => self.keep(term, column, true, |_| false),
+            IsNot if is_null => self.keep(term, column, false, |_| true),
+            Is => self.keep(term, column, false, |stored| compare(stored).is_eq()),
+            IsNot => self.keep(term, column, true, |stored| compare(stored).is_ne()),
+            _ => {}
+        }
     }
 
     /// Keep the rows that pass `column IN (values)`, or `column NOT IN
@@ -496,13 +855,14 @@ impl SampleFilter {
                     .is_eq()
             })
         };
-        let was_applied = if negate {
+        if negate {
             // `x NOT IN (..., NULL)` is not true for each row.
-            self.keep(column, false, |stored| !has_null && !is_in_list(stored))
+            self.keep(term, column, false, |stored| {
+                !has_null && !is_in_list(stored)
+            });
         } else {
-            self.keep(column, false, is_in_list)
-        };
-        self.applied(term, was_applied);
+            self.keep(term, column, false, is_in_list);
+        }
     }
 
     /// Keep the rows that pass `like`, which is `column LIKE pattern` or
@@ -545,7 +905,7 @@ impl SampleFilter {
             return;
         }
         let not = *not;
-        let was_applied = self.keep(column, false, |stored| {
+        self.keep(term, column, false, |stored| {
             let is_match = match stored {
                 Value::Text(text) => matches(pattern, text.as_str()),
                 // The engine matches the text of a number.
@@ -557,25 +917,6 @@ impl SampleFilter {
             };
             is_match != not
         });
-        self.applied(term, was_applied);
-    }
-
-    /// The values of `column` in the rows that pass, or `None` if the sample
-    /// does not have the column.
-    pub(super) fn values_of<'s>(
-        &'s self,
-        column: &Column,
-    ) -> Option<impl Iterator<Item = &'s Value>> {
-        let sample = self.sample();
-        let position = sample.position_of(column)?;
-        Some(
-            sample
-                .rows()
-                .iter()
-                .zip(&self.passes)
-                .filter(|(_, passes)| **passes)
-                .map(move |(row, _)| &row[position]),
-        )
     }
 }
 

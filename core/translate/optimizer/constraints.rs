@@ -6,7 +6,9 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder, TableInternalId};
 use crate::dialect::{DialectTyper, KeyRequirement};
 use crate::translate::expr_context::{ExprContext, TableMetadata};
-use crate::translate::optimizer::column_selectivity::{ColumnEstimate, SampleFilter};
+use crate::translate::optimizer::column_selectivity::{
+    leaves_of_condition, ColumnEstimate, SampleFilter,
+};
 use crate::{
     function::{Func, ScalarFunc},
     numeric::Numeric,
@@ -857,6 +859,42 @@ pub(super) fn table_constraints_from_where_clause(
     params: &CostModelParams,
     resolver: &Resolver,
 ) -> Result<TableConstraints> {
+    let sample_filter = SampleFilter::of(
+        schema,
+        resolver,
+        table_reference,
+        table_references.joined_tables().len() > 1,
+    );
+    table_constraints_with_sample_filter(
+        table_reference,
+        where_clause,
+        term_collations,
+        table_references,
+        available_indexes,
+        subqueries,
+        schema,
+        params,
+        resolver,
+        sample_filter,
+    )
+}
+
+/// [table_constraints_from_where_clause] with the filter of the row sample
+/// of the table. The filter gets the conditions of the table that it can
+/// apply.
+#[expect(clippy::too_many_arguments)]
+fn table_constraints_with_sample_filter(
+    table_reference: &JoinedTable,
+    where_clause: &[WhereTerm],
+    term_collations: &mut [Option<CollationSeq>],
+    table_references: &TableReferences,
+    available_indexes: &AvailableIndexes,
+    subqueries: &[NonFromClauseSubquery],
+    schema: &Schema,
+    params: &CostModelParams,
+    resolver: &Resolver,
+    sample_filter: Option<SampleFilter>,
+) -> Result<TableConstraints> {
     let rowid_alias_column = table_reference
         .columns()
         .iter()
@@ -892,7 +930,7 @@ pub(super) fn table_constraints_from_where_clause(
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
         candidates,
-        sample_filter: SampleFilter::of(schema, resolver, table_reference),
+        sample_filter,
     };
     // Add a candidate for the rowid index, which is always available when the table has a rowid alias.
     cs.candidates.push(ConstraintUseCandidate {
@@ -1476,6 +1514,58 @@ pub(super) fn table_constraints_from_where_clause(
     });
     cs.temporary_index_terms =
         automatic_index_terms(table_reference, &cs, resolver.catalog.typer_if_any())?;
+
+    // A term with OR whose conditions read only this table removes rows of
+    // the table. The filter of the row sample applies the conditions that
+    // the OR combines one by one: each of them is a term of a WHERE clause
+    // for a second filter, which has the rows of each of them.
+    let applies_or_terms = cs
+        .sample_filter
+        .as_ref()
+        .is_some_and(|filter| !filter.is_of_parts());
+    for (i, term) in where_clause.iter().enumerate() {
+        if !applies_or_terms
+            || term.origin.is_outer_join()
+            || !matches!(
+                unwrap_parens(&term.expr),
+                Ok(ast::Expr::Binary(_, ast::Operator::Or, _))
+            )
+        {
+            continue;
+        }
+        let tables = table_mask_from_expr(&term.expr, table_references, subqueries)?;
+        if tables.count() != 1 || position_in_masks.is_none_or(|position| !tables.get(position)) {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        leaves_of_condition(&term.expr, &mut leaves);
+        let parts: Vec<WhereTerm> = leaves
+            .into_iter()
+            .map(|leaf| WhereTerm {
+                expr: leaf.clone(),
+                origin: term.origin,
+                consumed: false,
+            })
+            .collect();
+        let mut collations = vec![None; parts.len()];
+        let of_parts = cs.sample_filter.as_ref().map(SampleFilter::of_parts);
+        let of_parts = table_constraints_with_sample_filter(
+            table_reference,
+            &parts,
+            &mut collations,
+            table_references,
+            available_indexes,
+            subqueries,
+            schema,
+            params,
+            resolver,
+            of_parts,
+        )?
+        .sample_filter;
+        if let (Some(filter), Some(of_parts)) = (cs.sample_filter.as_mut(), of_parts) {
+            filter.keep_condition(i, &term.expr, of_parts);
+        }
+    }
     Ok(cs)
 }
 

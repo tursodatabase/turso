@@ -189,9 +189,9 @@ impl AnalyzeStats {
     }
 
     /// The row sample of a table of the root namespace, if ANALYZE stored one
-    /// and it still has each row of the table: the table has the number of
-    /// rows of the sample in `sqlite_stat1`, which later runs of plain
-    /// ANALYZE keep current.
+    /// and the table still has the number of rows that it had then. That
+    /// number is in `sqlite_stat1`, which later runs of plain ANALYZE keep
+    /// current.
     pub(crate) fn row_sample(&self, table_name: &str) -> Option<Arc<StoredRowSample>> {
         if self.column_stats.is_empty() {
             return None;
@@ -202,7 +202,7 @@ impl AnalyzeStats {
             .tables
             .get(&(NamespaceId::ROOT, table_name))?
             .row_count?;
-        (stored.get()?.rows().len() as u64 == row_count).then(|| stored.clone())
+        (stored.get()?.table_rows() == row_count).then(|| stored.clone())
     }
 
     /// Set the stored row sample of a table of the root namespace: the value

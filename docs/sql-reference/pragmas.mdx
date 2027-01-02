@@ -635,7 +635,7 @@ list. A name that is not an option is an error.
 | Option | Description |
 |--------|-------------|
 | `column_stats_full_scan` | `ANALYZE` also reads each row of each table and collects the statistics of each column. See [ANALYZE](/docs/sql-reference/statements/analyze#column-statistics). |
-| `row_sample_full_scan` | `ANALYZE` also reads each row of each table and stores a row sample of each small table. See [ANALYZE](/docs/sql-reference/statements/analyze#row-samples). |
+| `row_sample_full_scan` | `ANALYZE` also reads each row of each table and stores a row sample of each table: each row of a table with at most 1,000 rows, and 1,000 rows of a larger table. See [ANALYZE](/docs/sql-reference/statements/analyze#row-samples). |
 
 ```sql
 PRAGMA analyze_options;                              -- empty (default)

@@ -679,3 +679,152 @@ fn a_row_sample_is_for_a_join_of_exactly_two_equal_columns(tmp_db: TempDatabase)
     assert_eq!(with_samples, last_rows(&conn));
     assert_eq!(true_rows(&conn, query), 2000.0);
 }
+
+/// `kind` has 3 rows, so its row sample has each row. `info` has 60,000 rows
+/// and `ref` has 5,000 rows, so their row samples have 1,000 rows each.
+///
+/// - Half of the rows of `info` have the kind 1 (`plot`), 40% have the kind 2
+///   (`date`) and 10% have the kind 3 (`other`).
+/// - A `note` that starts with `USA:` is only in rows of the kind 2: 6,000
+///   rows. Each other `note` starts with `x`.
+/// - `ref` is NULL in each row of the kind 3, and in no other row.
+const LARGE_SAMPLE_SETUP: [&str; 9] = [
+    "CREATE TABLE kind (id INTEGER PRIMARY KEY, name TEXT)",
+    "INSERT INTO kind VALUES (1, 'plot'), (2, 'date'), (3, 'other')",
+    "CREATE TABLE info (id INTEGER PRIMARY KEY, kind_id INTEGER, note TEXT, ref INTEGER)",
+    "CREATE INDEX info_kind ON info(kind_id)",
+    "CREATE TABLE ref (id INTEGER PRIMARY KEY, label TEXT)",
+    "INSERT INTO ref SELECT value, 'r' || value FROM generate_series(1, 5000)",
+    "INSERT INTO info
+     SELECT value,
+            CASE WHEN value % 10 < 5 THEN 1 WHEN value % 10 < 9 THEN 2 ELSE 3 END,
+            CASE WHEN value % 10 >= 5 AND value % 10 < 9 AND value % 4 = 0
+                 THEN 'USA:' || value ELSE 'x' || value END,
+            CASE WHEN value % 10 = 9 THEN NULL ELSE 1 + value % 5000 END
+     FROM generate_series(1, 60000)",
+    "PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan'",
+    "ANALYZE",
+];
+
+fn connect_with_large_sample(tmp_db: &TempDatabase) -> Arc<Connection> {
+    let conn = tmp_db.connect_limbo();
+    for statement in LARGE_SAMPLE_SETUP {
+        limbo_exec_rows(&conn, statement);
+    }
+    conn
+}
+
+/// The estimate of the rows of `query`: the rows after the last table of its
+/// plan.
+fn estimated_rows_of_query(conn: &Arc<Connection>, query: &str) -> f64 {
+    let plan = explain_query_plan(conn, query).unwrap();
+    plan["nodes"].as_array().unwrap().last().unwrap()["op"]["estimate"]["output_rows"]
+        .as_f64()
+        .unwrap()
+}
+
+#[turso_macros::test]
+fn a_join_has_the_keys_of_the_sample_rows_that_pass_the_conditions_of_a_large_table(
+    tmp_db: TempDatabase,
+) {
+    let conn = connect_with_large_sample(&tmp_db);
+    let join = "SELECT 1 FROM kind AS k JOIN info AS i ON i.kind_id = k.id WHERE";
+    // The condition on `note` decides the kind of a row. The estimate is
+    // from a sample of 1,000 rows, so it is not exact: about 100 sample rows
+    // pass `note LIKE 'USA:%'`.
+    for (condition, low, high) in [
+        ("k.name = 'date' AND i.note LIKE 'USA:%'", 4_500.0, 7_500.0),
+        ("k.name = 'date' AND i.note LIKE 'x%'", 16_000.0, 20_000.0),
+        ("k.name = 'plot' AND i.note LIKE 'x%'", 28_000.0, 32_000.0),
+        // A term with OR.
+        (
+            "k.name = 'date' AND (i.note LIKE 'USA:%' OR i.note LIKE 'x1%')",
+            7_500.0,
+            11_500.0,
+        ),
+        // No row of the sample that passes has the key: the estimate is the
+        // value for no matching row of a sample, and not the product of the
+        // two selectivities.
+        ("k.name = 'plot' AND i.note LIKE 'USA:%'", 1.0, 100.0),
+        ("k.name = 'other' AND i.note LIKE 'USA:%'", 1.0, 100.0),
+    ] {
+        let query = format!("{join} {condition}");
+        let estimate = estimated_rows_of_query(&conn, &query);
+        let truth = true_rows(&conn, &query);
+        assert!(
+            (low..=high).contains(&estimate) && (low..=high).contains(&truth.max(1.0)),
+            "{condition}: estimate {estimate}, true rows {truth}"
+        );
+    }
+
+    // Without the row samples, the estimate is the product: `plot` has half
+    // of the rows, and the condition on `note` keeps 6,000 rows.
+    let query = format!("{join} k.name = 'plot' AND i.note LIKE 'USA:%'");
+    limbo_exec_rows(&conn, "PRAGMA analyze_options = 'column_stats_full_scan'");
+    limbo_exec_rows(&conn, "ANALYZE");
+    let without_samples = estimated_rows_of_query(&conn, &query);
+    assert!(without_samples > 1_000.0, "{without_samples}");
+}
+
+#[turso_macros::test]
+fn a_join_has_the_part_of_the_passing_rows_without_null_in_the_join_column(tmp_db: TempDatabase) {
+    let conn = connect_with_large_sample(&tmp_db);
+    let join = "SELECT 1 FROM info AS i JOIN ref AS r ON r.id = i.ref WHERE";
+    for (condition, low, high) in [
+        // Each row of the kind 3 has NULL in `ref`.
+        ("i.kind_id = 3", 1.0, 100.0),
+        // No row of the other kinds has NULL in `ref`. The statistics of the
+        // column say that 10% of all rows have NULL.
+        ("i.kind_id = 1", 29_000.0, 31_000.0),
+        ("i.note LIKE 'USA:%'", 4_500.0, 7_500.0),
+    ] {
+        let query = format!("{join} {condition}");
+        let estimate = estimated_rows_of_query(&conn, &query);
+        let truth = true_rows(&conn, &query);
+        assert!(
+            (low..=high).contains(&estimate) && (low..=high).contains(&truth.max(1.0)),
+            "{condition}: estimate {estimate}, true rows {truth}"
+        );
+    }
+}
+
+#[turso_macros::test]
+fn the_cost_of_an_index_search_does_not_depend_on_the_conditions_of_its_table(
+    tmp_db: TempDatabase,
+) {
+    let conn = connect_with_large_sample(&tmp_db);
+    // The search of `info_kind` reads each row of the kind `plot`. The
+    // condition on `note` removes rows after that, so it does not change
+    // the cost of the search. With `USA:%` no row passes, and with `x%` each
+    // row passes.
+    let access_cost = |pattern: &str| {
+        let query = format!(
+            "SELECT 1 FROM kind AS k JOIN info AS i INDEXED BY info_kind ON i.kind_id = k.id
+             WHERE k.name = 'plot' AND i.note LIKE '{pattern}'"
+        );
+        let plan = explain_query_plan(&conn, &query).unwrap();
+        let node = plan["nodes"].as_array().unwrap().last().unwrap().clone();
+        assert!(
+            node["detail"].as_str().unwrap().contains("info_kind"),
+            "{node}"
+        );
+        node["op"]["estimate"]["access_cost"].as_f64().unwrap()
+    };
+    let (no_row_passes, each_row_passes) = (access_cost("USA:%"), access_cost("x%"));
+    assert!(
+        (no_row_passes / each_row_passes - 1.0).abs() < 0.01,
+        "{no_row_passes} {each_row_passes}"
+    );
+}
+
+#[turso_macros::test]
+fn a_statement_with_one_table_does_not_use_a_sample_of_a_part_of_the_rows(tmp_db: TempDatabase) {
+    let conn = connect_with_large_sample(&tmp_db);
+    // The estimate of a filter is that of the column statistics, with and
+    // without the row samples.
+    let query = "SELECT * FROM info AS i WHERE i.note LIKE 'USA:%' AND i.kind_id = 2";
+    let with_samples = estimated_rows(&conn, query, "i");
+    limbo_exec_rows(&conn, "PRAGMA analyze_options = 'column_stats_full_scan'");
+    limbo_exec_rows(&conn, "ANALYZE");
+    assert_eq!(with_samples, estimated_rows(&conn, query, "i"));
+}

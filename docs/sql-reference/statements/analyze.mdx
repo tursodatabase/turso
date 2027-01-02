@@ -258,30 +258,38 @@ a table. Drop the table, and then run `ANALYZE` again.
 
 With the option `row_sample_full_scan` of
 [`PRAGMA analyze_options`](/docs/sql-reference/pragmas#analyze_options), `ANALYZE` also
-stores a row sample of each small table. Use it together with the column statistics:
+stores a row sample of each table. Use it together with the column statistics:
 
 ```sql
 PRAGMA analyze_options = 'column_stats_full_scan,row_sample_full_scan';
 ANALYZE;
 ```
 
-In this version, a table gets a row sample only when it has at most 1,000 rows. The sample
-then has each row of the table. These tables get no row sample:
+- The sample of a table with at most 1,000 rows has each row of the table.
+- The sample of a larger table has 1,000 rows. Each row of the table is in the sample with
+  the same probability.
 
-- A table with more than 1,000 rows.
-- A table with a text or a blob of more than 1,024 bytes.
-- A table whose rows have more than 1 MiB together.
+These tables get no row sample:
+
+- A table with no rows.
+- A table whose sample has more than 1 MiB.
 - A table that gets no column statistics. See
   [Which Columns Get Statistics](#which-columns-get-statistics).
 
-The sample has the columns that get column statistics.
+The sample has the columns that get column statistics. It does not keep a text or a blob of
+more than 1,024 bytes. A condition on that column has no answer for that row, and the
+optimizer does not count the row.
 
 ### How the Optimizer Uses a Row Sample
 
-The optimizer applies the conditions of the table to the rows of the sample. It then knows
-which rows pass, and the part of the rows of the table that they are. It uses these rows for
-an inner join of the table with a second table on equal columns, when the column of the
-second table has column statistics.
+The optimizer applies the conditions of a table to the rows of its sample. It then knows
+which rows of the sample pass. It uses these rows for three estimates.
+
+**The rows of a small table that pass its conditions.** When the sample has each row of the
+table, the number of rows that pass is exact. It is also exact for two conditions on columns
+that depend on each other.
+
+**An inner join with a small table on equal columns.**
 
 ```sql
 SELECT count(*)
@@ -296,18 +304,43 @@ name `open`, reads its `id`, and reads the part of the orders with that `status_
 column statistics of `orders.status_id`. The estimate is then correct for a status with many
 orders and for a status with few orders.
 
+If the second table has conditions too, the optimizer reads the sample of the second table.
+
+```sql
+SELECT count(*)
+FROM order_status AS s
+JOIN orders AS o ON o.status_id = s.id
+WHERE s.name = 'open' AND o.note LIKE 'urgent%';
+```
+
+The optimizer counts the rows of the sample of `orders` that pass `o.note LIKE 'urgent%'`,
+and how many of them have the `status_id` of the status `open`. The column statistics
+cannot give this number: they do not know if an urgent order is open more frequently than
+other orders.
+
+**NULL in a join column.** A row with `NULL` in a join column is in no row of an inner join.
+The column statistics have the part of all rows of a table with `NULL` in a column. The
+optimizer reads from the sample the part of the rows that pass the conditions of the table
+and that have `NULL` in the join column. For example, if each order with the note `draft`
+has no `customer_id`, a join of these orders with `customers` has no rows.
+
 The optimizer applies these conditions to a row sample: `=`, `<>`, `<`, `<=`, `>`, `>=`,
-`IS`, `IS NOT`, `IN` with a list, `LIKE` and `GLOB`, each with a constant. The same three
-statements as for the column statistics must be true. See
+`IS`, `IS NOT`, `IN` with a list, `LIKE` and `GLOB`, each with a constant, and terms that
+`AND` and `OR` make from them. The same three statements as for the column statistics must
+be true. See
 [How the Optimizer Uses Column Statistics](#how-the-optimizer-uses-column-statistics). A
 different condition removes no row of the sample.
 
+A sample of 1,000 rows gives an estimate, and not an exact number. When no row of such a
+sample has a key that passes, the estimate of the join is a small number and not zero.
+
 The optimizer does not use the row sample of a table in these cases:
 
-- The table has a different number of rows in `sqlite_stat1` than the sample. Run `ANALYZE`
-  with the option again.
+- The table has a different number of rows in `sqlite_stat1` than at the time of the sample.
+  Run `ANALYZE` with the option again.
 - The table is the right table of a `LEFT JOIN`, or it is in a subquery of `IN` or of
   `EXISTS` that the optimizer reads as a join.
+- The statement reads only this table, and the table has more than 1,000 rows.
 - The connection has the option `ignore_column_stats` of
   [`PRAGMA optimizer_options`](/docs/sql-reference/pragmas#optimizer_options).
 
@@ -315,6 +348,11 @@ The estimate of a join keeps the rule of the column statistics in these cases:
 
 - The join is an outer join.
 - The join has three or more equal columns, such as `a.id = b.a_id AND b.a_id = c.a_id`.
+- The two tables have more than 1,000 rows each. The part of the rows with `NULL` in a join
+  column is then the only number that the samples give.
+
+To plan a statement with a join, the optimizer applies each condition of a table to each row
+of its sample. This adds planning time for such a statement.
 
 A row sample changes the plan of a statement and not its result.
 
@@ -322,8 +360,8 @@ A row sample changes the plan of a statement and not its result.
 
 `ANALYZE` stores the row sample of a table in one row of the table `__turso_internal_stats`.
 The rules of [Where the Statistics Are Stored](#where-the-statistics-are-stored) apply. The
-row sample is a copy of the rows of its table, so it has the values of each row. A row that
-a statement deletes from the table stays in the row sample until the next `ANALYZE` with the
+row sample is a copy of rows of its table, so it has the values of these rows. A row that a
+statement deletes from the table stays in the row sample until the next `ANALYZE` with the
 option.
 
 `ALTER TABLE` with `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN` or `RENAME COLUMN` deletes the

@@ -417,8 +417,8 @@ expect {
 }
 
 # With the option row_sample_full_scan, ANALYZE stores one row with the row
-# sample of each table that has at most 1,000 rows. The row has an empty name.
-test analyze-stores-the-row-sample-of-a-small-table {
+# sample of each table that has a row. The row has an empty name.
+test analyze-stores-the-row-sample-of-each-table-with-rows {
     CREATE TABLE small(a, b);
     INSERT INTO small VALUES (1, 'p'), (2, 'p'), (3, NULL);
     CREATE TABLE large(a);
@@ -431,6 +431,7 @@ test analyze-stores-the-row-sample-of-a-small-table {
 }
 expect {
     large|column|a|1|blob
+    large|row_sample||1|blob
     small|column|a|1|blob
     small|column|b|1|blob
     small|row_sample||1|blob

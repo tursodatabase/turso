@@ -187,21 +187,28 @@ That estimate is exact for the values that are in the two lists, which a uniform
 For a class of three or more columns, PostgreSQL estimates one pair of columns for each join step, so its estimate depends on the join order.
 Such a class keeps the rule without lists here, because the estimate of a set of tables must not depend on the order.
 
-A row sample (the option `row_sample_full_scan` of `PRAGMA analyze_options`) removes the uniformity assumption for a small table.
-ANALYZE stores each row of a table that has at most 1,000 rows.
-The optimizer applies the conditions of the table with a constant to these rows (`SampleFilter` in `column_selectivity.rs`).
+A row sample (the option `row_sample_full_scan` of `PRAGMA analyze_options`) removes the uniformity assumption for a join with a small table, and the independence assumption between the conditions of a table and its join column.
+ANALYZE stores each row of a table that has at most 1,000 rows, and a uniform sample of 1,000 rows of a larger table.
+The optimizer applies the conditions of the table with a constant to these rows (`SampleFilter` in `column_selectivity.rs`), also the terms that AND and OR make from such conditions.
 HyPer estimates the conditions of a table in this way: it "uses a random sample of 1000 rows per table and applies the predicates on that sample" (Leis et al., "How Good Are Query Optimizers, Really?", VLDB 2015, section 3.1).
 It is also the first step of index-based join sampling (Leis et al., "Cardinality Estimation Done Right: Index-Based Join Sampling", CIDR 2017, section 3.1).
-The rows that pass change two things.
-The selectivity of the conditions that the filter applied is the part of the rows that pass, which is exact also when the columns of the conditions depend on each other.
-For a class of two columns, each row that passes joins the rows of the other table that have its value.
-The selectivity of the class is thus the mean of the frequencies of these values in the statistics of the other column (`var_eq_const` in `selfuncs.c`).
-This is different from the paper, which counts the rows of a value in an index at planning time.
-The optimizer reads no index at planning time, so it reads the frequency from the statistics.
-The sample has each row of its table, so a filter with no row that passes means a join with no row, and the estimate is then the smallest estimate.
-A sample of a part of a larger table does not give this conclusion, so a larger table gets no sample.
-The rule does not see a dependence between a condition of the other table and its join column.
-For example, `mi.info LIKE 'USA:%'` keeps only rows with one value of `mi.info_type_id`, and the estimate multiplies the two selectivities.
+The rows that pass change four things.
+
+- A sample with each row of its table gives the exact selectivity of the conditions that the filter applied, also when the columns of the conditions depend on each other. A sample of a part of the rows does not replace the estimates of the conditions.
+- For a class of two columns, a sample with each row gives the rows that pass and thus their join values. Each such row joins the rows of the other table that have its value. If the other table has no condition that its filter applied, the selectivity of the class is the mean of the frequencies of these values in the statistics of the other column (`var_eq_const` in `selfuncs.c`).
+- If the other table has such conditions, the optimizer finds the join partners of the rows of its sample that pass: "using a sample of B, one can probe in the index A.p, and finally apply the selection A.x = 1" (section 3.1 of the second paper). The small table is in memory with its conditions applied, so the probe needs no index. The selectivity then has the dependence between the conditions of the other table and its join column. For example, `mi.info LIKE 'USA:%'` keeps only rows with one value of `mi.info_type_id`.
+- The part of the rows with NULL in a join column is the part of the sample rows that pass the conditions of the table.
+
+The paper counts the rows of a value in an index at planning time.
+The optimizer reads no index at planning time, so it has these partners only for a table whose sample has each row.
+For two larger tables, only the NULL part comes from the samples.
+
+A sample with each row of its table has no sampling error: a filter with no row that passes means a join with no row, and the estimate is then the smallest estimate.
+A sample of a part of the rows can have no row, or one row, that passes and has a partner.
+The estimate of the part is then `ln(2) / (2 m)` for no row and `ln(2) / m` for one row, where `m` is the number of sample rows that pass the conditions of the table (Hertzschuch et al., "Small Selectivities Matter: Lifting the Burden of Empty Samples", SIGMOD 2021, equation 8 and patch 1).
+
+A search of the table with the join column as its key reads each row with the key, also the rows that do not pass the conditions of the table.
+Thus the number of rows of such a search is the estimate of the join without the dependence (`dependence_on_conditions_of` in `cardinality.rs`).
 
 Each value of an `IN` list keeps the rows that `=` with one value keeps.
 The values are different, so the selectivities of the values add up.
