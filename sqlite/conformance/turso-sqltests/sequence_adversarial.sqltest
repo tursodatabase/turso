@@ -191,8 +191,8 @@ expect error {
     nextval: reached minimum value of sequence "down"
 }
 
-# Descending CYCLE wraps to MAXVALUE. The inline compaction for CYCLE
-# (emit_backing_table_compaction at the bottom of nextval) is exercised
+# Descending CYCLE wraps to MAXVALUE. The delete of the replaced row for
+# CYCLE (emit_replaced_row_delete at the bottom of nextval) is exercised
 # here: without it the descending Rewind would re-read pre-wrap rows.
 test descending-cycle-wrap-to-max {
     CREATE SEQUENCE wd START WITH 2 INCREMENT BY -1 MINVALUE 0 MAXVALUE 3 CYCLE;

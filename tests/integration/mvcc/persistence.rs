@@ -387,6 +387,9 @@ fn test_descending_sequence_compaction() {
         .unwrap();
     conn.execute("CREATE SEQUENCE desc_seq START WITH 100 INCREMENT BY -1 MINVALUE 1 MAXVALUE 100")
         .unwrap();
+    // A checkpoint compacts a backing table only when the table has a root page in the
+    // database file. This checkpoint gives it one.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
 
     // Call nextval 5 times across separate transactions.
     // Descending: produces 100, 99, 98, 97, 96
@@ -401,6 +404,11 @@ fn test_descending_sequence_compaction() {
     let rows = get_rows(&conn, "SELECT nextval('desc_seq')");
     let last_val = rows[0][0].as_int().unwrap();
     assert_eq!(last_val, 95, "6th call should return 95");
+
+    // The 6th call replaced the row of the 5th call only. The rows of the calls
+    // before it are there for the checkpoint to delete.
+    let rows = get_rows(&conn, "SELECT value FROM __turso_internal_seq_desc_seq");
+    assert_eq!(rows.len(), 5, "the checkpoint has rows to compact");
 
     // Checkpoint → compaction runs. Should keep the most advanced (lowest) value.
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
