@@ -288,3 +288,38 @@ expect {
     101
     102
 }
+
+# DISTINCT ON (x) does not compare the select list, so '9' has no type until the INSERT makes it an
+# integer.
+@setup default_and_text
+@setup numbers
+test distinct-on-source-untyped-literal-takes-the-column-type {
+    INSERT INTO e SELECT DISTINCT ON (x) '9', y FROM s ORDER BY x, y;
+    INSERT INTO e SELECT DISTINCT ON (x) NULL, 'k' FROM s LIMIT 1;
+    SELECT * FROM e ORDER BY a, b;
+}
+expect {
+    9|p
+    9|q
+    9|
+    |k
+}
+
+@setup default_and_text
+@setup numbers
+test distinct-on-source-invalid-literal {
+    INSERT INTO e (a) SELECT DISTINCT ON (x) 'z' FROM s;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "z"
+}
+
+@setup default_and_text
+test distinct-source-null-is-text {
+    INSERT INTO e (a) SELECT DISTINCT NULL;
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}

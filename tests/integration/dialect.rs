@@ -5207,10 +5207,12 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         ],
         None,
     );
+    // DISTINCT compares `a`, so the typer finishes `a` as a key, and then as a result column.
     check(
         "SELECT DISTINCT a FROM t",
         &[
             "type_node Column",
+            "finish SortOrGroup",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",
@@ -5597,9 +5599,11 @@ fn typer_converts_the_values_of_insert() {
         &[
             "type_node Column",
             "type_node Column",
+            "finish SortOrGroup",
+            "finish SortOrGroup",
             "finish Result",
             "finish Result",
-            "finish_result_list Query 2",
+            "finish_result_list InsertSource 2",
             "assign a integer Insert",
             "finish Stored",
             "assign b text Insert",
