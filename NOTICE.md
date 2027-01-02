@@ -120,6 +120,11 @@ The FTS profiler depends on spin, distributed by the spin-rs authors:
 * License: licenses/perf/spin-mit-license.md (MIT License)
 * Homepage: https://github.com/mvdnes/spin-rs
 
+The TPC-H benchmark depends on tpchgen, distributed by the tpcgen-rs authors:
+
+* License: licenses/perf/tpchgen-apache-license.md (Apache License v2.0)
+* Homepage: https://github.com/datafusion-contrib/tpcgen-rs
+
 The PostgreSQL frontend contains Rust translated from PostgreSQL 18.6 in
 postgres/frontend/resolve/, the rules that choose a function from the types of
 its arguments:

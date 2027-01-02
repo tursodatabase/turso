@@ -173,29 +173,29 @@ clickbench:
 build-release: check-rust-version
 	cargo build --bin tursodb --release --features=tracing_release
 
-bench-exclude-tpc-h:
-	@benchmarks=$$(cargo bench --bench 2>&1 | grep -A 1000 '^Available bench targets:' | grep -v '^Available bench targets:' | grep -v '^ *$$' | grep -v 'tpc_h_benchmark' | xargs -I {} printf -- "--bench %s " {}); \
+bench:
+	@benchmarks=$$($(MAKE) --no-print-directory codspeed-benchmarks | xargs -I {} printf -- "--bench %s " {}); \
 	if [ -z "$$benchmarks" ]; then \
-		echo "No benchmarks found (excluding tpc_h_benchmark)."; \
+		echo "No benchmarks found."; \
 		exit 1; \
 	else \
 		cargo bench $$benchmarks --features bench; \
 	fi
-.PHONY: bench-exclude-tpc-h
+.PHONY: bench
 
-codspeed-benchmarks-exclude-tpc-h:
-	@cargo bench --bench 2>&1 | awk '/^Available bench targets:/{list=1; next} list && NF {print $$1}' | grep -vx 'tpc_h_benchmark'
-.PHONY: codspeed-benchmarks-exclude-tpc-h
+codspeed-benchmarks:
+	@cargo bench --bench 2>&1 | awk '/^Available bench targets:/{list=1; next} list && NF {print $$1; found=1} END {exit !found}'
+.PHONY: codspeed-benchmarks
 
-codspeed-build-bench-exclude-tpc-h:
-	@benchmarks=$$($(MAKE) --no-print-directory codspeed-benchmarks-exclude-tpc-h | xargs -I {} printf -- "--bench %s " {}); \
+codspeed-build-bench:
+	@benchmarks=$$($(MAKE) --no-print-directory codspeed-benchmarks | xargs -I {} printf -- "--bench %s " {}); \
 	if [ -z "$$benchmarks" ]; then \
-		echo "No benchmarks found (excluding tpc_h_benchmark)."; \
+		echo "No benchmarks found."; \
 		exit 1; \
 	else \
 		cargo codspeed build $$benchmarks --features codspeed; \
 	fi
-.PHONY: codspeed-build-bench-exclude-tpc-h
+.PHONY: codspeed-build-bench
 
 docker-cli-build:
 	docker build -f Dockerfile.cli -t turso-cli .
