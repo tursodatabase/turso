@@ -331,6 +331,40 @@ def test_cursor_description(provider):
     conn.close()
 
 
+@pytest.mark.parametrize(
+    "alter",
+    [
+        "ALTER TABLE t DROP COLUMN other",
+        "ALTER TABLE t ADD COLUMN extra DEFAULT 'e'",
+        "ALTER TABLE t RENAME COLUMN other TO renamed",
+    ],
+)
+def test_cursor_description_matches_rows_after_schema_change(alter):
+    conn = connect("turso", ":memory:")
+    sqlite_conn = connect("sqlite3", ":memory:")
+    for c in (conn, sqlite_conn):
+        c.execute("CREATE TABLE t (a, other, b)")
+        c.execute("INSERT INTO t VALUES ('a0', 'd', 'b0')")
+        c.commit()
+    conn.row_factory = turso.Row
+    sqlite_conn.row_factory = sqlite3.Row
+
+    cursor = conn.execute("SELECT * FROM t")
+    conn.execute(alter)
+    # sqlite3 takes the first step in execute(), and SQLite 3.55 refuses DROP COLUMN
+    # while that read is active. So sqlite3 runs its SELECT after the change.
+    sqlite_conn.execute(alter)
+    sqlite_cursor = sqlite_conn.execute("SELECT * FROM t")
+
+    row = cursor.fetchone()
+    expected = sqlite_cursor.fetchone()
+    assert cursor.description == sqlite_cursor.description
+    assert (row.keys(), tuple(row)) == (expected.keys(), tuple(expected))
+    assert (row["a"], row["b"]) == ("a0", "b0")
+    conn.close()
+    sqlite_conn.close()
+
+
 @pytest.mark.parametrize("provider", ["sqlite3", "turso"])
 def test_cursor_rowcount_insert(provider):
     conn = connect(provider, ":memory:")
@@ -2570,6 +2604,24 @@ def test_batch_preserves_rollback_failure_on_primary_error():
 
     conn._exec_ddl_only = execute_transaction_sql
     conn.rollback()
+    conn.close()
+
+
+def test_batch_describes_the_rows_after_schema_change():
+    conn = _batch_connection()
+    prepare_first = conn._prepare_first
+
+    # Another process can change the schema between the prepare and the first step
+    def prepare_then_alter(sql):
+        prepared = prepare_first(sql)
+        conn._exec_ddl_only("ALTER TABLE t_batch ADD COLUMN extra DEFAULT 'e'")
+        return prepared
+
+    conn.batch(["INSERT INTO t_batch (name) VALUES ('Alice')"])
+    conn._prepare_first = prepare_then_alter
+    [result] = conn.batch(["SELECT * FROM t_batch"])
+    assert [column[0] for column in result.description] == ["id", "name", "extra"]
+    assert result.rows == [(1, "Alice", "e")]
     conn.close()
 
 

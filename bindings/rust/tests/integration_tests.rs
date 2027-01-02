@@ -1150,6 +1150,45 @@ async fn test_prepare_cached_reprepare_on_query_only_change() {
 }
 
 #[tokio::test]
+async fn test_held_select_star_returns_current_columns_after_schema_change() {
+    let db = Builder::new_local(":memory:").build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t (a TEXT, other TEXT, b TEXT)", ())
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('a0', 'd', 'b0')", ())
+        .await
+        .unwrap();
+
+    let mut select = conn.prepare("SELECT * FROM t").await.unwrap();
+    for (alter, names, values) in [
+        (None, vec!["a", "other", "b"], vec!["a0", "d", "b0"]),
+        (
+            Some("ALTER TABLE t DROP COLUMN other"),
+            vec!["a", "b"],
+            vec!["a0", "b0"],
+        ),
+        (
+            Some("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'e'"),
+            vec!["a", "b", "extra"],
+            vec!["a0", "b0", "e"],
+        ),
+    ] {
+        if let Some(alter) = alter {
+            conn.execute(alter, ()).await.unwrap();
+        }
+        let mut rows = select.query(()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let row_values: Vec<String> = (0..row.column_count())
+            .map(|i| row.get(i).unwrap())
+            .collect();
+        assert_eq!(row_values, values, "{alter:?}");
+        assert_eq!(rows.column_names(), names, "{alter:?}");
+        assert!(rows.next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn test_drop_column_after_schema_change_in_txn_with_live_index_statement() {
     let db = Builder::new_local(":memory:").build().await.unwrap();
     let conn = db.connect().unwrap();
@@ -2483,6 +2522,13 @@ async fn test_multiprocess_wal_second_process_open() {
         "second multiprocess open must succeed in a child process: stdout={child_stdout}; stderr={}",
         String::from_utf8_lossy(&child_output.stderr)
     );
+
+    // The child process added a column. This process prepares the SELECT with its old
+    // schema, and the first step prepares it again.
+    let results = conn.batch(["SELECT * FROM test"]).await.unwrap();
+    let names: Vec<_> = results[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["x", "y"]);
+    assert_eq!(results[0].rows()[0].column_count(), 2);
 }
 
 #[cfg(all(unix, target_pointer_width = "64"))]
@@ -2501,6 +2547,10 @@ async fn multiprocess_wal_second_open_child_process() {
     let mut rows = conn.query("SELECT count(*) FROM test", ()).await.unwrap();
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get_value(0).unwrap(), Value::Integer(1));
+    drop(rows);
+    conn.execute("ALTER TABLE test ADD COLUMN y INTEGER", ())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

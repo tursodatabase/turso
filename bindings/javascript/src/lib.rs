@@ -584,9 +584,6 @@ impl Database {
             .map_err(with_string_code)?
             .prepare(&sql)
             .map_err(to_sqlite_error)?;
-        let column_names: Vec<std::ffi::CString> = (0..stmt.num_columns())
-            .map(|i| std::ffi::CString::new(stmt.get_column_name(i).to_string()).unwrap())
-            .collect();
         #[allow(clippy::arc_with_non_send_sync)]
         let stmt: StatementHandle = Arc::new(RefCell::new(Some(stmt)));
         {
@@ -600,7 +597,8 @@ impl Database {
         }
         Ok(Statement {
             stmt,
-            column_names,
+            column_names: RefCell::default(),
+            reprepare_count: Cell::default(),
             mode: RefCell::new(PresentationMode::Expanded),
             safe_integers: Cell::new(*inner.default_safe_integers.lock().unwrap()),
         })
@@ -801,7 +799,10 @@ impl BatchExecutor {
 #[napi]
 pub struct Statement {
     stmt: StatementHandle,
-    column_names: Vec<std::ffi::CString>,
+    column_names: RefCell<Vec<std::ffi::CString>>,
+    /// The [`turso_core::Statement::reprepare_count`] that `column_names` was read at,
+    /// or `None` before the first read.
+    reprepare_count: Cell<Option<u64>>,
     mode: RefCell<PresentationMode>,
     safe_integers: Cell<bool>,
 }
@@ -965,12 +966,23 @@ impl Statement {
                 to_js_value(env, value, safe_integers)?
             }
             PresentationMode::Expanded => {
+                // A step prepares the statement again after a schema change, and that can
+                // change the result columns.
+                let reprepare_count = Some(stmt.reprepare_count());
+                if self.reprepare_count.replace(reprepare_count) != reprepare_count {
+                    *self.column_names.borrow_mut() = (0..stmt.num_columns())
+                        .map(|i| {
+                            std::ffi::CString::new(stmt.get_column_name(i).to_string()).unwrap()
+                        })
+                        .collect();
+                }
+                let column_names = self.column_names.borrow();
                 let row = Object::new(env)?;
                 let raw_row = row.raw();
                 let raw_env = env.raw();
                 for idx in 0..row_data.len() {
                     let value = row_data.get_value(idx);
-                    let column_name = &self.column_names[idx];
+                    let column_name = &column_names[idx];
                     let js_value = to_js_value(env, value, safe_integers)?;
                     check_status!(unsafe {
                         napi::sys::napi_set_named_property(

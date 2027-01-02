@@ -109,6 +109,56 @@ test('expanded rows collapse duplicate column names like better-sqlite3', () => 
     expect(stmt.raw(true).get()).toEqual(["/Employee", "/"]);
 })
 
+test('a held statement names its columns after a schema change, as in better-sqlite3', () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t(a, other, b); INSERT INTO t VALUES ('a0', 'd', 'b0')");
+    const stmt = db.prepare("SELECT * FROM t");
+    expect(stmt.all()).toEqual([{ a: "a0", other: "d", b: "b0" }]);
+
+    db.exec("ALTER TABLE t DROP COLUMN other");
+    expect(stmt.all()).toEqual([{ a: "a0", b: "b0" }]);
+
+    db.exec("ALTER TABLE t ADD COLUMN c DEFAULT 'c0'");
+    db.exec("ALTER TABLE t ADD COLUMN d DEFAULT 'd0'");
+    expect(stmt.get()).toEqual({ a: "a0", b: "b0", c: "c0", d: "d0" });
+
+    db.exec("ALTER TABLE t RENAME COLUMN a TO z");
+    expect(stmt.get()).toEqual({ z: "a0", b: "b0", c: "c0", d: "d0" });
+})
+
+test('batch reports the current columns when the schema changes after the prepare', () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t(a TEXT, other TEXT, b INTEGER); INSERT INTO t VALUES ('a0', 'd', 1)");
+
+    // Another process can change the schema between the prepare and the first step.
+    const native = (db as any).db;
+    const prepare = native.prepare.bind(native);
+    let alter = "";
+    native.prepare = (sql: string) => {
+        const stmt = prepare(sql);
+        const alterStmt = prepare(alter);
+        const STEP_DONE = 2;
+        while (alterStmt.stepSync()[0] !== STEP_DONE) native.ioLoopSync();
+        alterStmt.finalize();
+        return stmt;
+    };
+
+    alter = "ALTER TABLE t DROP COLUMN other";
+    let [result] = db.batch(["SELECT * FROM t"], { raw: true });
+    expect(result.columns).toEqual(["a", "b"]);
+    expect(result.columnTypes).toEqual(["TEXT", "INTEGER"]);
+    expect(result.rows).toEqual([["a0", 1]]);
+
+    alter = "ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'c0'";
+    [result] = db.batch(["SELECT * FROM t"]);
+    expect(result.columns).toEqual(["a", "b", "c"]);
+    expect(result.rows).toEqual([{ a: "a0", b: 1, c: "c0" }]);
+
+    alter = "ALTER TABLE t RENAME COLUMN a TO z";
+    [result] = db.batch(["SELECT * FROM t WHERE false"]);
+    expect(result.columns).toEqual(["z", "b", "c"]);
+})
+
 test('readonly-db', () => {
     const path = `test-${randomUUID()}.db`;
     try {
