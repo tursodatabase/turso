@@ -1199,6 +1199,75 @@ fn custom_collations_cover_dotnet_create_collation_cases(
 
 #[turso_macros::test]
 #[serial]
+fn compound_and_recursive_order_by_use_registered_collations(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x TEXT, marked INTEGER DEFAULT 0)")?;
+    let contents = "SELECT x, marked FROM t ORDER BY rowid";
+    for name in ["REV", "MY_REV", "NOCASE"] {
+        conn.register_external_collation(
+            name.to_string(),
+            0,
+            dotnet_case_sensitive_collation,
+            None,
+        );
+        let first =
+            format!("SELECT 'a' AS x UNION ALL SELECT 'Z' ORDER BY x COLLATE {name} LIMIT 1");
+        assert_that!(limbo_exec_rows(&conn, &first)).is_equal_to(vec![row!["Z"]]);
+        conn.execute(format!("INSERT INTO t(x) {first}"))?;
+        assert_that!(limbo_exec_rows(&conn, "SELECT x FROM t")).is_equal_to(vec![row!["Z"]]);
+        conn.execute("INSERT INTO t(x) VALUES ('a')")?;
+        conn.execute(format!("UPDATE t SET marked = 1 WHERE x = ({first})"))?;
+        assert_that!(limbo_exec_rows(&conn, contents))
+            .is_equal_to(vec![row!["Z", 1], row!["a", 0]]);
+        conn.execute(format!("DELETE FROM t WHERE x = ({first})"))?;
+        assert_that!(limbo_exec_rows(&conn, contents)).is_equal_to(vec![row!["a", 0]]);
+        conn.execute("DELETE FROM t")?;
+
+        let sql = format!(
+            "WITH RECURSIVE q(x) AS (
+                VALUES ('a'), ('Z') UNION ALL SELECT x FROM q WHERE 0
+                ORDER BY 1 COLLATE {name} LIMIT 1
+            ) SELECT x FROM q"
+        );
+        assert_that!(limbo_exec_rows(&conn, &sql)).is_equal_to(vec![row!["Z"]]);
+        conn.unregister_external_collation(name);
+    }
+    Ok(())
+}
+
+#[turso_macros::test]
+#[serial]
+fn reindex_prefers_registered_collation_to_index(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("CREATE INDEX rev ON t(x COLLATE NOCASE)")?;
+    conn.execute("CREATE TABLE my_rev(x)")?;
+    conn.execute("CREATE INDEX ix_trim ON my_rev(x COLLATE RTRIM)")?;
+    conn.execute("CREATE INDEX ix_binary ON t(x COLLATE BINARY)")?;
+    conn.execute("PRAGMA query_only = 1")?;
+    for name in ["REV", "MY_REV", "NOCASE", "RTRIM", "BINARY"] {
+        conn.register_external_collation(
+            name.to_string(),
+            0,
+            dotnet_case_sensitive_collation,
+            None,
+        );
+    }
+    conn.execute("REINDEX rev")?;
+    conn.execute("REINDEX my_rev")?;
+    for name in ["main.rev", "main.my_rev", "nocase", "rtrim", "binary"] {
+        assert!(matches!(
+            conn.execute(format!("REINDEX {name}")),
+            Err(LimboError::ReadOnly)
+        ));
+    }
+    Ok(())
+}
+
+#[turso_macros::test]
+#[serial]
 fn ordered_set_aggregates_reject_custom_collations(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.register_external_collation(
