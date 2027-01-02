@@ -1026,3 +1026,29 @@ expect {
     11
     13
 }
+
+# The CASCADE of row 1 repairs one violation of `y`, and the one of row 2 stays.
+test fk-error-names-a-key-that-an-action-repairs-for-another-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (x int REFERENCES p ON DELETE CASCADE, y int REFERENCES p);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1, 1), (NULL, 2);
+    DELETE FROM p;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "p" violates foreign key constraint "c_y_fkey" on table "c"
+}
+
+# The same, with a second key that stays broken after `y` is repaired.
+test fk-error-names-the-key-that-stays-broken-after-an-action-repairs-another {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (x int REFERENCES p ON DELETE CASCADE, y int REFERENCES p, z int REFERENCES p);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1, 1, NULL), (NULL, NULL, 2);
+    DELETE FROM p;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "p" violates foreign key constraint "c_z_fkey" on table "c"
+}
