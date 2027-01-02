@@ -489,8 +489,8 @@ mod tests {
         }
         assert_eq!(injector.injected_faults(), before + 1);
         assert_eq!(
-            lhs.exec_concat(&rhs).unwrap().to_blob(),
-            Some([1, 2, 3, 4].as_slice())
+            lhs.exec_concat(&rhs).unwrap().to_text(),
+            Some("\u{1}\u{2}\u{3}\u{4}")
         );
 
         let before = injector.injected_faults();

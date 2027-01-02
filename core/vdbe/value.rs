@@ -1323,7 +1323,9 @@ impl Value {
                 )?;
             blob.extend_from_slice(lhs);
             blob.extend_from_slice(rhs);
-            return Ok(Value::Blob(blob));
+            // The bytes are joined before the conversion to text, because a
+            // character can start in one operand and end in the other.
+            return join_text(&String::from_utf8_lossy(&blob), "");
         }
 
         // Two TEXT operands, the usual case, need no conversion.
@@ -1342,8 +1344,8 @@ impl Value {
 
     /// The TEXT result of `self || rhs`, written into `dest`, which keeps its
     /// buffer when the buffer is large enough. Returns false, and leaves
-    /// `dest` as it was, when the result is not TEXT: two BLOBs give a BLOB,
-    /// and a NULL operand gives NULL.
+    /// `dest` as it was, for a NULL operand and for two BLOBs.
+    /// [Self::exec_concat] gives the result of these.
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub(super) fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
         let mut lhs_integer = None;
@@ -1357,9 +1359,10 @@ impl Value {
         Ok(true)
     }
 
-    /// The operands of `self || rhs` as text, or `None` when the result is
-    /// not TEXT: two BLOBs give a BLOB, and a NULL operand gives NULL. The
-    /// text of an integer operand goes into `lhs_integer` or `rhs_integer`.
+    /// The operands of `self || rhs` as text, or `None` for a NULL operand,
+    /// which gives NULL, and for two BLOBs, whose bytes are joined before the
+    /// conversion to text. The text of an integer operand goes into
+    /// `lhs_integer` or `rhs_integer`.
     /// [Self::exec_concat] and [Self::exec_concat_into] get their operands
     /// from this function, so the rules for the operands of `||` are here.
     #[inline(always)]
@@ -2502,11 +2505,11 @@ mod tests {
     }
 
     #[test]
-    fn exec_concat_builds_blob_fallibly() {
-        let lhs = blob(&[1, 2]);
-        let rhs = blob(&[3, 4]);
+    fn exec_concat_joins_the_bytes_of_two_blobs_before_the_conversion_to_text() {
+        let lhs = blob(&[0xe2]);
+        let rhs = blob(&[0x82, 0xac]);
 
-        assert_eq!(lhs.exec_concat(&rhs).unwrap(), blob(&[1, 2, 3, 4]));
+        assert_eq!(lhs.exec_concat(&rhs).unwrap(), Value::build_text("€"));
     }
 
     #[test]
@@ -2582,7 +2585,6 @@ mod tests {
             for rhs in &values {
                 let expected = match (lhs, rhs) {
                     (Value::Null, _) | (_, Value::Null) => Value::Null,
-                    (Value::Blob(l), Value::Blob(r)) => blob(&[&l[..], &r[..]].concat()),
                     _ => Value::build_text(format!("{lhs}{rhs}")),
                 };
                 assert_eq!(
