@@ -363,7 +363,8 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     mvcc_meta_table: Option<(MVTableId, usize)>,
     /// File-backed databases must persist replay boundary durably.
     durable_mvcc_metadata: bool,
-    /// Header staged into pager page 1 before commit; published to global_header on success.
+    /// Header staged into pager page 1 before commit. On success, its pager-maintained fields
+    /// are published to global_header.
     staged_checkpoint_header: Option<DatabaseHeader>,
     /// Guard to avoid restaging page 1 across CommitPagerTxn async retries.
     header_staged_for_commit: bool,
@@ -2175,12 +2176,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         self.state = CheckpointState::CheckpointWal;
         self.lock_states.pager_read_tx = false;
         self.lock_states.pager_write_tx = false;
-        let header = self.staged_checkpoint_header.take().ok_or_else(|| {
+        let mut header = self.staged_checkpoint_header.take().ok_or_else(|| {
             LimboError::InternalError(
                 "checkpoint header was not staged before pager commit".to_string(),
             )
         })?;
-        self.mvstore.global_header.write().replace(header);
+        {
+            // A passive checkpoint does not stop commits, so a transaction can publish a newer
+            // header after this one was staged. Keep the changes of that transaction.
+            let mut global_header = self.mvstore.global_header.write();
+            let current = global_header
+                .as_ref()
+                .expect("global_header was read to stage the checkpoint header");
+            header.copy_transaction_fields(current);
+            global_header.replace(header);
+        }
         crate::without_allocation_faults!(self
             .publish_checkpointed_schema_roots()
             .expect(crate::alloc::ALLOC_ERR_MSG));
@@ -3279,16 +3289,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             self.database.schema.lock().schema_version.into();
                         let staged_header = self.pager.io.block(|| {
                             self.pager.with_header_mut(|header| {
-                                // Keep pager-maintained fields (for example database_size/change_counter)
-                                // intact, and apply only MVCC header mutations that are authored via
-                                // SetCookie/PRAGMA paths.
-                                header.schema_cookie = checkpoint_header.schema_cookie;
-                                header.user_version = checkpoint_header.user_version;
-                                header.application_id = checkpoint_header.application_id;
-                                header.vacuum_mode_largest_root_page =
-                                    checkpoint_header.vacuum_mode_largest_root_page;
-                                header.incremental_vacuum_enabled =
-                                    checkpoint_header.incremental_vacuum_enabled;
+                                header.copy_transaction_fields(&checkpoint_header);
                                 *header
                             })
                         })?;

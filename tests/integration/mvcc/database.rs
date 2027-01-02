@@ -1940,7 +1940,8 @@ fn advance_checkpoint_until_wal_has_commit_frame(mvcc_store: Arc<Store>, conn: &
 /// `selection_key` reaches `point`. A yielded COMMIT is kept unfinished.
 struct CommitWriterOnExclusiveAcquireInjector {
     point: YieldPoint,
-    selection_key: u64,
+    /// The transaction that acquires the lock, or `None` for any transaction.
+    selection_key: Option<u64>,
     writer: Arc<Connection>,
     writer_commit: Mutex<Option<turso_core::Statement>>,
     fired: AtomicBool,
@@ -1950,9 +1951,24 @@ impl CommitWriterOnExclusiveAcquireInjector {
     fn new(point: YieldPoint, selection_key: u64, writer: Arc<Connection>) -> Arc<Self> {
         Arc::new(Self {
             point,
-            selection_key,
+            selection_key: Some(selection_key),
             writer,
             writer_commit: Mutex::new(None),
+            fired: AtomicBool::new(false),
+        })
+    }
+
+    /// Resumes `commit`, a commit of `writer` that is paused, instead of a new COMMIT.
+    fn resuming(
+        point: YieldPoint,
+        writer: Arc<Connection>,
+        commit: turso_core::Statement,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            point,
+            selection_key: None,
+            writer,
+            writer_commit: Mutex::new(Some(commit)),
             fired: AtomicBool::new(false),
         })
     }
@@ -1975,12 +1991,13 @@ impl std::fmt::Debug for CommitWriterOnExclusiveAcquireInjector {
 impl YieldInjector for CommitWriterOnExclusiveAcquireInjector {
     fn should_yield(&self, _instance_id: u64, selection_key: u64, point: YieldPoint) -> bool {
         if point != self.point
-            || selection_key != self.selection_key
+            || self.selection_key.is_some_and(|key| key != selection_key)
             || self.fired.swap(true, Ordering::AcqRel)
         {
             return false;
         }
-        let mut commit = self.writer.prepare("COMMIT").unwrap();
+        let paused_commit = self.writer_commit.lock().take();
+        let mut commit = paused_commit.unwrap_or_else(|| self.writer.prepare("COMMIT").unwrap());
         loop {
             match commit.step().unwrap() {
                 StepResult::Done => break,
@@ -13373,6 +13390,329 @@ fn test_create_index_exclusive_acquire_rechecks_committed_tx_after_cas() {
     observer.execute("CREATE INDEX idx_v ON t(v)").unwrap();
     let rows = get_rows(&observer, "SELECT id FROM t INDEXED BY idx_v WHERE v = 200");
     assert_eq!(rows.len(), 1);
+}
+
+/// Connection A commits a schema change after connection B takes its begin timestamp and
+/// before B takes the exclusive lock. B must use the header that A committed.
+#[test]
+fn schema_change_committed_before_exclusive_lock_is_kept() {
+    struct Case {
+        a: &'static str,
+        b: &'static [&'static str],
+        /// Queries and their result, before and after the database is opened again.
+        expected: &'static [(&'static str, i64)],
+        /// Statements that must fail, because B dropped the table.
+        refused: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            a: "CREATE TABLE a(x)",
+            b: &["CREATE TABLE b(x)"],
+            expected: &[("SELECT count(*) FROM a", 0), ("SELECT count(*) FROM b", 0)],
+            refused: &[],
+        },
+        Case {
+            a: "CREATE TABLE a(x)",
+            b: &["CREATE INDEX i ON t(x)", "INSERT INTO t VALUES (1)"],
+            expected: &[
+                ("SELECT count(*) FROM a", 0),
+                ("SELECT count(*) FROM t INDEXED BY i WHERE x = 1", 1),
+            ],
+            refused: &[],
+        },
+        Case {
+            a: "CREATE INDEX i ON t(x)",
+            b: &[
+                "BEGIN",
+                "INSERT INTO t VALUES (1)",
+                "CREATE TABLE b(x)",
+                "COMMIT",
+            ],
+            expected: &[
+                ("SELECT count(*) FROM b", 0),
+                ("SELECT count(*) FROM t INDEXED BY i WHERE x = 1", 1),
+            ],
+            refused: &[],
+        },
+        Case {
+            a: "CREATE TABLE a(x)",
+            b: &["DROP TABLE t"],
+            expected: &[("SELECT count(*) FROM a", 0)],
+            refused: &["INSERT INTO t VALUES (1)"],
+        },
+        Case {
+            a: "CREATE TABLE a(x)",
+            b: &["PRAGMA user_version = 5"],
+            expected: &[("SELECT count(*) FROM a", 0), ("PRAGMA user_version", 5)],
+            refused: &[],
+        },
+        Case {
+            a: "PRAGMA user_version = 5",
+            b: &["CREATE TABLE b(x)"],
+            expected: &[("SELECT count(*) FROM b", 0), ("PRAGMA user_version", 5)],
+            refused: &[],
+        },
+        Case {
+            a: "CREATE INDEX i ON t(x)",
+            b: &[
+                "BEGIN",
+                "INSERT INTO t VALUES (1)",
+                "CREATE TABLE b(x)",
+                "ROLLBACK",
+                "INSERT INTO t VALUES (2)",
+            ],
+            expected: &[
+                ("SELECT count(*) FROM sqlite_schema WHERE name = 'b'", 0),
+                ("SELECT count(*) FROM t INDEXED BY i WHERE x > 0", 1),
+            ],
+            refused: &[],
+        },
+    ];
+
+    for Case {
+        a,
+        b,
+        expected,
+        refused,
+    } in cases
+    {
+        let mut db = MvccTestDbNoConn::new_with_random_db();
+        let conn_a = db.connect();
+        let conn_b = db.connect();
+        conn_a.execute("CREATE TABLE t(x)").unwrap();
+        // B loads the schema before A changes it.
+        assert!(get_rows(&conn_b, "SELECT * FROM t").is_empty());
+
+        // A takes its commit timestamp and pauses before it publishes its header.
+        conn_a.set_yield_injector(Some(FixedYieldInjector::new([LogRecordPrepared.point()])));
+        let mut commit = conn_a.prepare(a).unwrap();
+        let io = conn_a.get_pager().io.clone();
+        assert!(matches!(
+            step_until_yield_or_done_pumping_io(&mut commit, io.as_ref()),
+            StepResult::Yield
+        ));
+
+        let injector = CommitWriterOnExclusiveAcquireInjector::resuming(
+            ExclusiveTxYieldPoint::BeforeTimestampCheck.point(),
+            conn_a.clone(),
+            commit,
+        );
+        conn_b.set_yield_injector(Some(injector.clone()));
+        for sql in b {
+            conn_b
+                .execute(sql)
+                .unwrap_or_else(|err| panic!("A: {a}, B: {sql}: {err}"));
+        }
+        assert!(injector.fired());
+        assert!(injector.writer_commit.lock().is_none(), "A must finish");
+        conn_b.set_yield_injector(None);
+        conn_a.set_yield_injector(None);
+
+        let check = |conn: &Arc<Connection>, when: &str| {
+            for (query, value) in expected {
+                let rows = get_rows(conn, query);
+                let found = rows[0][0].as_int();
+                assert_eq!(found, Some(*value), "A: {a}, B: {b:?}, {when}: {query}");
+            }
+            for sql in refused {
+                let result = conn.execute(sql);
+                assert!(result.is_err(), "A: {a}, B: {b:?}, {when}: {sql}");
+            }
+            assert_integrity_ok(conn);
+        };
+        for conn in [&conn_a, &conn_b, &db.connect()] {
+            check(conn, "before reopen");
+        }
+        drop((conn_a, conn_b, injector));
+        db.restart();
+        check(&db.connect(), "after reopen");
+    }
+}
+
+/// A transaction that began before `PRAGMA user_version` and commits after it must not
+/// bring back the old header.
+#[test]
+fn commit_keeps_header_of_newer_transaction() {
+    for (sql, query) in [
+        ("PRAGMA user_version = 5", "PRAGMA user_version"),
+        ("PRAGMA application_id = 5", "PRAGMA application_id"),
+    ] {
+        let mut db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        let older = db.connect();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        older.execute("BEGIN CONCURRENT").unwrap();
+        older.execute("INSERT INTO t VALUES (1)").unwrap();
+        conn.execute(sql).unwrap();
+        older.execute("COMMIT").unwrap();
+
+        assert_eq!(get_rows(&conn, query)[0][0].as_int(), Some(5), "{sql}");
+        assert_eq!(get_rows(&conn, "SELECT * FROM t").len(), 1);
+
+        // This commit writes the whole header to the log.
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        drop((conn, older));
+        db.restart();
+        let conn = db.connect();
+        assert_eq!(get_rows(&conn, query)[0][0].as_int(), Some(5), "{sql}");
+        assert_eq!(get_rows(&conn, "SELECT * FROM t").len(), 1);
+    }
+}
+
+/// Four connections create and drop tables at the same time. Each one uses its own table.
+#[test]
+fn concurrent_create_table_is_not_lost() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    std::thread::scope(|scope| {
+        for n in 0..4 {
+            let conn = db.connect();
+            scope.spawn(move || {
+                for _ in 0..200 {
+                    execute_with_retry(&conn, &format!("CREATE TABLE t{n}(x)"));
+                    execute_with_retry(&conn, &format!("DROP TABLE t{n}"));
+                }
+            });
+        }
+    });
+}
+
+/// Four connections create indexes and insert rows at the same time. Each one uses its own
+/// table.
+#[test]
+fn concurrent_create_index_does_not_corrupt_the_database() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let conns: Vec<_> = (0..4).map(|_| db.connect()).collect();
+    for (n, conn) in conns.iter().enumerate() {
+        conn.execute(format!("CREATE TABLE t{n}(x)")).unwrap();
+    }
+    std::thread::scope(|scope| {
+        for (n, conn) in conns.into_iter().enumerate() {
+            scope.spawn(move || {
+                for i in 0..50 {
+                    execute_with_retry(&conn, &format!("CREATE INDEX t{n}_{i} ON t{n}(x)"));
+                    execute_with_retry(&conn, &format!("INSERT INTO t{n} VALUES ({i})"));
+                }
+            });
+        }
+    });
+    db.restart();
+    let conn = db.connect();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_integrity_ok(&conn);
+}
+
+/// A transaction that begins while a commit has its timestamp, but has not published its
+/// header, would read the new rows with the old header. It must get Busy. When it runs
+/// again after the commit, it must not bring back the old header.
+#[test]
+fn transaction_does_not_begin_with_header_older_than_its_rows() {
+    for pragma in ["PRAGMA user_version", "PRAGMA application_id"] {
+        for begin in ["BEGIN", "BEGIN CONCURRENT"] {
+            let mut db = MvccTestDbNoConn::new_with_random_db();
+            let conn_a = db.connect();
+            let conn_b = db.connect();
+            conn_a.execute("CREATE TABLE t(x)").unwrap();
+            conn_a.execute("BEGIN").unwrap();
+            conn_a.execute("INSERT INTO t VALUES (5)").unwrap();
+            conn_a.execute(format!("{pragma} = 5")).unwrap();
+            conn_a.set_yield_injector(Some(FixedYieldInjector::new([LogRecordPrepared.point()])));
+            let mut commit = conn_a.prepare("COMMIT").unwrap();
+            let io = conn_a.get_pager().io.clone();
+            assert!(matches!(
+                step_until_yield_or_done_pumping_io(&mut commit, io.as_ref()),
+                StepResult::Yield
+            ));
+
+            conn_b.execute(begin).unwrap();
+            let read = conn_b.execute("SELECT * FROM t");
+            assert!(
+                matches!(read, Err(LimboError::Busy)),
+                "{pragma}, {begin}: {read:?}"
+            );
+            commit.run_ignore_rows().unwrap();
+            drop(commit);
+
+            assert_eq!(get_rows(&conn_b, "SELECT * FROM t").len(), 1);
+            assert_eq!(get_rows(&conn_b, pragma)[0][0].as_int(), Some(5));
+            if begin == "BEGIN" {
+                for sql in [
+                    "SAVEPOINT s",
+                    "CREATE TABLE b(x)",
+                    "ROLLBACK TO s",
+                    "CREATE TABLE c(x)",
+                ] {
+                    conn_b.execute(sql).unwrap();
+                }
+            }
+            conn_b.execute("COMMIT").unwrap();
+
+            assert_eq!(get_rows(&conn_a, pragma)[0][0].as_int(), Some(5));
+            drop((conn_a, conn_b));
+            db.restart();
+            assert_eq!(get_rows(&db.connect(), pragma)[0][0].as_int(), Some(5));
+        }
+    }
+}
+
+/// Each commit of one connection adds 1 to `t.v` and to a field of the database header. A
+/// transaction that reads both must see the same commit in both.
+#[test]
+fn read_transaction_sees_rows_and_header_of_same_commit() {
+    for pragma in ["PRAGMA schema_version", "PRAGMA user_version"] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let writer = db.connect();
+        writer.execute("CREATE TABLE t(v)").unwrap();
+        let start = get_rows(&writer, pragma)[0][0].as_int().unwrap();
+        writer
+            .execute(format!("INSERT INTO t VALUES ({start})"))
+            .unwrap();
+        let readers: Vec<_> = (0..4).map(|_| db.connect()).collect();
+        let writer = std::thread::spawn(move || {
+            for i in 0..500 {
+                let change_header = match pragma {
+                    "PRAGMA user_version" => format!("PRAGMA user_version = {}", start + i + 1),
+                    _ if i % 2 == 0 => "CREATE TABLE u(x)".to_string(),
+                    _ => "DROP TABLE u".to_string(),
+                };
+                for sql in ["BEGIN", "UPDATE t SET v = v + 1", &change_header, "COMMIT"] {
+                    execute_with_retry(&writer, sql);
+                }
+            }
+        });
+        std::thread::scope(|scope| {
+            let writer = &writer;
+            for conn in readers {
+                scope.spawn(move || {
+                    while !writer.is_finished() {
+                        execute_with_retry(&conn, "BEGIN CONCURRENT");
+                        // The first read starts the transaction. It fails with Busy while the
+                        // writer commits its header.
+                        let rows = conn
+                            .prepare("SELECT v FROM t")
+                            .and_then(|mut stmt| stmt.run_collect_rows());
+                        match rows {
+                            Ok(rows) => {
+                                let header = get_rows(&conn, pragma);
+                                assert_eq!(rows[0][0].as_int(), header[0][0].as_int(), "{pragma}");
+                            }
+                            Err(err) => assert!(matches!(err, LimboError::Busy), "{err}"),
+                        }
+                        execute_with_retry(&conn, "ROLLBACK");
+                    }
+                });
+            }
+        });
+        writer.join().unwrap();
+    }
+}
+
+/// Runs `sql`, and runs it again if it fails because of another connection.
+fn execute_with_retry(conn: &Arc<Connection>, sql: &str) {
+    while let Err(err) = conn.execute(sql) {
+        let retry = matches!(err, LimboError::Busy | LimboError::SchemaConflict);
+        assert!(retry, "{sql}: {err}");
+        std::thread::yield_now();
+    }
 }
 
 /// Regression for abandoned COMMIT cleanup with attached MVCC databases.

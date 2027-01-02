@@ -1916,6 +1916,9 @@ pub enum CommitYieldPoint {
 #[repr(u8)]
 pub enum ExclusiveTxYieldPoint {
     AfterTimestampCheckBeforeCas,
+    /// Fires before the first check of `acquire_exclusive_tx`. A new transaction
+    /// has its begin timestamp here, but not the exclusive lock.
+    BeforeTimestampCheck,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -3932,6 +3935,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         self.connection.publish_database_schema(self.db_id);
                     }
                 }
+                // A transaction that did not change the header has the header of its snapshot.
+                // A newer header can be committed since then, so do not publish the old one.
+                //
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
                 // (the conditional at the top of BeginCommitLogicalLog) and
@@ -3940,11 +3946,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // older write would regress `global_header.schema_cookie`
                 // below the latest committed value. The same monotonicity
                 // applies in FinalizeCommit below.
-                let prev_hdr_ts = mvcc_store
-                    .last_global_header_ts
-                    .fetch_max(*end_ts, Ordering::AcqRel);
-                if prev_hdr_ts <= *end_ts {
-                    self.header.write().replace(tx_header);
+                if tx_unlocked.header_dirty.load(Ordering::Acquire) {
+                    let prev_hdr_ts = mvcc_store
+                        .last_global_header_ts
+                        .fetch_max(*end_ts, Ordering::AcqRel);
+                    if prev_hdr_ts <= *end_ts {
+                        self.header.write().replace(tx_header);
+                    }
                 }
                 tracing::trace!("end_commit_logical_log(tx_id={})", self.tx_id);
                 self.state = CommitState::CommitEnd { end_ts: *end_ts };
@@ -6698,8 +6706,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // committer's commit path could compute an LWM above our begin_ts
             // and reclaim a version this snapshot still needs. The header read
             // (possibly blocking I/O) happens before the clock lock is taken;
-            // the error paths below remove this tx if begin fails. The real
-            // header is set here, so the tail only flips `pager_commit_lock_held`.
+            // the error paths below remove this tx if begin fails.
             // Ensure page 1 / global_header is initialized (pager I/O only on first init). The
             // header + schema_generation are re-read inside the clock callback below, not captured
             // here, so a passive publish (which swaps global_header + bumps schema_generation under
@@ -6807,47 +6814,31 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             unlock_checkpoint_guard();
         };
 
-        if let Some(existing_tx_id) = maybe_existing_tx_id {
-            // Upgrade path: read the (possibly blocking) header now that all
-            // locks are held, then apply it to the already-published txn.
-            let header = self.get_new_transaction_database_header(&pager);
-            // Re-fetch the Ref now that all blocking I/O is done. If the tx
-            // vanished between the earlier validation and now (extraordinarily
-            // narrow window — only checkpoint can remove a tx and it cannot
-            // race a commit-lock holder), release what we acquired and bail.
-            let tx = self.txs.get(&existing_tx_id).ok_or_else(|| {
-                handle_err();
-                LimboError::NoSuchTransactionID(existing_tx_id.to_string())
-            })?;
-            tx.value()
-                .pager_commit_lock_held
-                .store(true, Ordering::Release);
-            *tx.value().header.write() = header;
-            tracing::trace!(
-                "begin_exclusive_tx(tx_id={}, begin_ts={}) - upgraded existing transaction",
-                tx_id,
-                begin_ts
-            );
-            tracing::debug!("begin_exclusive_tx: tx_id={} succeeded", tx_id);
-            return Ok(tx_id);
-        }
-
-        // Fresh path: the transaction (with its header) was already published
-        // into `txs` under the clock lock during begin_ts allocation. Now that
-        // we hold the commit lock, just record that.
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .expect("fresh exclusive tx was published during begin_ts allocation");
+        // Copy the header again, now that no other transaction can commit one. A schema
+        // change can commit before our begin_ts and publish its header only after our first
+        // copy. With that old copy, we would use an old schema, reuse the schema cookie of
+        // the other transaction and overwrite its header at commit.
+        // acquire_exclusive_tx refused every commit after begin_ts, so the new copy matches
+        // our snapshot.
+        let header = self.get_new_transaction_database_header(&pager);
+        // Re-fetch the Ref now that all blocking I/O is done. If the tx
+        // vanished between the earlier validation and now (extraordinarily
+        // narrow window — only checkpoint can remove a tx and it cannot
+        // race a commit-lock holder), release what we acquired and bail.
+        let tx = self.txs.get(&tx_id).ok_or_else(|| {
+            handle_err();
+            LimboError::NoSuchTransactionID(tx_id.to_string())
+        })?;
         tx.value()
             .pager_commit_lock_held
             .store(true, Ordering::Release);
-        tracing::trace!(
-            "begin_exclusive_tx(tx_id={}, begin_ts={}) - exclusive write logical log transaction",
+        *tx.value().header.write() = header;
+        tracing::debug!(
+            "begin_exclusive_tx(tx_id={}, begin_ts={}) succeeded, upgraded={}",
             tx_id,
-            begin_ts
+            begin_ts,
+            maybe_existing_tx_id.is_some()
         );
-        tracing::debug!("begin_exclusive_tx: tx_id={} succeeded", tx_id);
         Ok(tx_id)
     }
 
@@ -6933,7 +6924,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         pager.mvcc_refresh_if_db_changed();
         let read_mark = WalPos::from_pair(pager.wal_pos());
         let mut schema_stale = false;
-        let mut schema_change_unpublished = false;
+        let mut header_unpublished = false;
         let begin_ts = self.clock.get_timestamp(|ts| {
             // Capture header (cookie) + schema_generation INSIDE the clock so they are
             // consistent with the root map at insert time: a passive publish runs under this
@@ -6946,26 +6937,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 schema_stale = true;
                 return;
             }
+            // A commit that already has its end_ts but has not published its header yet
+            // would be visible in our row snapshot but not in our header. We would run our old
+            // schema against the new rows, or read an old user_version with them.
+            if self.exclusive_tx_has_unpublished_header() {
+                header_unpublished = true;
+                return;
+            }
+            // Copy the header after the check, because that commit can end at any time. A new
+            // one cannot take its end_ts while we hold the clock.
             let header = self
                 .global_header
                 .read()
                 .expect("global_header initialized above");
-            // A schema change that already has its end_ts but has not published its schema
-            // cookie yet would be visible in our row snapshot but not in our header, so the
-            // statement would run its old schema against the new rows.
-            if self.exclusive_tx_has_unpublished_schema_cookie(header.schema_cookie.get()) {
-                schema_change_unpublished = true;
-                return;
-            }
             self.insert_new_tx(tx_id, ts, || {
                 Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
             });
         });
-        if schema_stale || schema_change_unpublished {
+        if schema_stale || header_unpublished {
             if !passive {
                 self.blocking_checkpoint_lock.unlock();
             }
-            if schema_change_unpublished {
+            if header_unpublished {
                 return Err(LimboError::Busy);
             }
             return Err(LimboError::SchemaUpdated);
@@ -7564,8 +7557,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// Raises `last_committed_tx_ts` to `end_ts` and publishes the transaction's
-    /// header as the global header, unless a newer commit already did.
+    /// Raises `last_committed_tx_ts` to `end_ts`. If the transaction changed its header,
+    /// publishes it as the global header, unless a newer transaction already committed.
     fn publish_committed_tx(&self, tx: &Transaction<A>, end_ts: u64) {
         let tx_header = *tx.header.read();
         // Hold the header lock across the watermark update and header
@@ -7579,7 +7572,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let last_committed_ts = self
             .last_committed_tx_ts
             .fetch_max(end_ts, Ordering::AcqRel);
-        if last_committed_ts <= end_ts {
+        if last_committed_ts <= end_ts && tx.header_dirty.load(Ordering::Acquire) {
             global_header.replace(tx_header);
         }
     }
@@ -7936,16 +7929,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.exclusive_tx.load(Ordering::Acquire) != NO_EXCLUSIVE_TX
     }
 
-    /// Returns true if the exclusive transaction is committing a schema cookie other than
-    /// `global_schema_cookie`, and has already taken its commit timestamp.
-    fn exclusive_tx_has_unpublished_schema_cookie(&self, global_schema_cookie: u32) -> bool {
+    /// Returns true if the exclusive transaction has taken its commit timestamp, but its
+    /// header changes are not in `global_header` yet.
+    fn exclusive_tx_has_unpublished_header(&self) -> bool {
         let Some(entry) = self.txs.get(&self.exclusive_tx.load(Ordering::Acquire)) else {
             return false;
         };
         let tx = entry.value();
-        matches!(tx.shared.state.load(), TransactionState::Preparing(_))
-            && tx.header_dirty.load(Ordering::Acquire)
-            && tx.header.read().schema_cookie.get() != global_schema_cookie
+        // A dropped COMMIT statement is Committed before it publishes its header.
+        if !matches!(
+            tx.shared.state.load(),
+            TransactionState::Preparing(_) | TransactionState::Committed(_)
+        ) || !tx.header_dirty.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let tx_header = *tx.header.read();
+        let published = self
+            .global_header
+            .read()
+            .expect("begin_tx initialized global_header");
+        let mut expected = published;
+        expected.copy_transaction_fields(&tx_header);
+        expected != published
     }
 
     /// Whether a transaction other than `tx_id` is `Preparing` (it will eventually
@@ -7977,6 +7983,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // Re-entrant upgrade attempt for the same transaction.
             return Ok(());
         }
+        #[cfg(any(test, injected_yields))]
+        let run_injected_interleaving = |point: ExclusiveTxYieldPoint| {
+            if let Some(yield_context) = yield_context {
+                if yield_context.injector.as_ref().is_some_and(|injector| {
+                    injector.should_yield(
+                        yield_context.instance_id,
+                        yield_context.selection_key,
+                        point.point(),
+                    )
+                }) {
+                    tracing::debug!(tx_id, ?point, "injected exclusive acquisition interleaving");
+                }
+            }
+        };
+        #[cfg(any(test, injected_yields))]
+        run_injected_interleaving(ExclusiveTxYieldPoint::BeforeTimestampCheck);
         // if some other transaction is preparing, or committed after our begin_ts, then we
         // cannot let this tx continue
         if self.has_committing_tx_other_than(*tx_id) {
@@ -7996,20 +8018,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
         }
         #[cfg(any(test, injected_yields))]
-        if let Some(yield_context) = yield_context {
-            if yield_context.injector.as_ref().is_some_and(|injector| {
-                injector.should_yield(
-                    yield_context.instance_id,
-                    yield_context.selection_key,
-                    ExclusiveTxYieldPoint::AfterTimestampCheckBeforeCas.point(),
-                )
-            }) {
-                tracing::debug!(
-                    tx_id,
-                    "injected exclusive acquisition interleaving before CAS"
-                );
-            }
-        }
+        run_injected_interleaving(ExclusiveTxYieldPoint::AfterTimestampCheckBeforeCas);
         match self.exclusive_tx.compare_exchange(
             NO_EXCLUSIVE_TX,
             *tx_id,
