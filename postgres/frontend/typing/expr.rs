@@ -95,6 +95,11 @@ type RowComparisonColumns = (
     Option<(CompareType, Vec<Vec<OpIndexInterpretation>>)>,
 );
 
+/// The result of [ParseState::sublink_comparisons]: the test of each pair of a field and a
+/// subquery column, and how these tests give the test of the row. With
+/// [ast::SubqueryColumnTests::Order], each test comes with the comparison function of its pair.
+type SublinkComparisons = (Vec<(Expr, Option<FunctionId>)>, ast::SubqueryColumnTests);
+
 impl ParseState<'_> {
     /// Port of `transformExprRecurse` for one node whose children are typed.
     pub(super) fn transform_expr(&mut self, node: &mut Expr) -> Result<()> {
@@ -539,8 +544,8 @@ impl ParseState<'_> {
         let Expr::SubqueryResult { subquery_id, .. } = subquery else {
             // In the condition of a policy, the one value of `(SELECT value)` is here. ANY and ALL
             // of one row are the comparison with that row.
-            let (mut comparisons, _, _) = self.sublink_comparisons(name, left, vec![subquery])?;
-            return Ok(comparisons.remove(0));
+            let (mut comparisons, _) = self.sublink_comparisons(name, left, vec![subquery])?;
+            return Ok(comparisons.remove(0).0);
         };
         let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
         if self.can_change_between_subquery_rows(&lhs)? {
@@ -585,19 +590,17 @@ impl ParseState<'_> {
             })
             .collect();
         let is_row = is_row_expr(&lhs);
-        let (comparisons, column_tests, compares) =
-            self.sublink_comparisons(opname, lhs, columns)?;
-        let mut compares = compares.into_iter();
+        let (comparisons, column_tests) = self.sublink_comparisons(opname, lhs, columns)?;
         let mut lefts = Vec::with_capacity(comparisons.len());
         let mut tests = Vec::with_capacity(comparisons.len());
-        for mut comparison in comparisons {
+        for (mut comparison, compare) in comparisons {
             self.assign_expr_collations(&mut comparison)?;
             let (operator, function, left, value, _, input_collation) = op_parts(comparison);
             lefts.push(left);
             tests.push(InSubqueryColumnTest {
                 operator,
                 // A test of the order calls the comparison function of the pair.
-                function: compares.next().unwrap_or(function),
+                function: compare.unwrap_or(function),
                 input_collation,
                 value,
             });
@@ -1428,14 +1431,14 @@ impl ParseState<'_> {
     /// The test of an ANY or ALL sublink for one row of the subquery: `lefthand opname column` for
     /// each of `right_list`, the subquery's columns. A row compares each field with one column.
     /// Also returns how the tests of the fields give the test of the row. For a test of the order,
-    /// such as `(a, b) < ANY (SELECT x, y ..)`, the last item is the comparison function of each
-    /// pair, as PostgreSQL's RowCompareExpr has it. Else it is empty.
+    /// such as `(a, b) < ANY (SELECT x, y ..)`, each test comes with the comparison function of its
+    /// pair, as PostgreSQL's RowCompareExpr has it. Else each test comes with `None`.
     fn sublink_comparisons(
         &mut self,
         opname: &OperatorName,
         lefthand: Expr,
         right_list: Vec<Expr>,
-    ) -> Result<(Vec<Expr>, ast::SubqueryColumnTests, Vec<FunctionId>)> {
+    ) -> Result<SublinkComparisons> {
         let left_list = if is_row_expr(&lefthand) {
             row_args(lefthand)
         } else {
@@ -1444,26 +1447,33 @@ impl ParseState<'_> {
         check_sublink_column_count(left_list.len(), right_list.len())?;
         let (comparisons, interpretation) =
             self.row_comparison_columns(opname, left_list, right_list)?;
-        let Some((cmptype, opinfo_lists)) = interpretation else {
-            return Ok((comparisons, ast::SubqueryColumnTests::All, Vec::new()));
+        let pairs = comparisons.len();
+        let (column_tests, compares) = match interpretation {
+            None => (ast::SubqueryColumnTests::All, vec![None; pairs]),
+            Some((cmptype, opinfo_lists)) => match cmptype.row_order() {
+                // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is
+                // `a <> x OR b <> y`.
+                None if cmptype == CompareType::Ne => {
+                    (ast::SubqueryColumnTests::Any, vec![None; pairs])
+                }
+                None => (ast::SubqueryColumnTests::All, vec![None; pairs]),
+                Some(strategy) => {
+                    assert_eq!(
+                        opinfo_lists.len(),
+                        pairs,
+                        "a row comparison has the btree families of each pair"
+                    );
+                    let compares = opinfo_lists
+                        .into_iter()
+                        .map(|opinfos| self.row_compare_function(cmptype, opinfos).map(Some))
+                        .collect::<Result<_>>()?;
+                    (ast::SubqueryColumnTests::Order(strategy), compares)
+                }
+            },
         };
-        let Some(strategy) = cmptype.row_order() else {
-            // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is `a <> x OR b <> y`.
-            let column_tests = if cmptype == CompareType::Ne {
-                ast::SubqueryColumnTests::Any
-            } else {
-                ast::SubqueryColumnTests::All
-            };
-            return Ok((comparisons, column_tests, Vec::new()));
-        };
-        let compares = opinfo_lists
-            .into_iter()
-            .map(|opinfos| self.row_compare_function(cmptype, opinfos))
-            .collect::<Result<_>>()?;
         Ok((
-            comparisons,
-            ast::SubqueryColumnTests::Order(strategy),
-            compares,
+            comparisons.into_iter().zip(compares).collect(),
+            column_tests,
         ))
     }
 }
