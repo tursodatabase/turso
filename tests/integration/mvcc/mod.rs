@@ -1,6 +1,7 @@
 mod busy_log_storage;
 mod checkpoint;
 mod concurrent_inserts;
+mod count_cache;
 // The cursor work counters exist in debug builds only.
 #[cfg(debug_assertions)]
 mod cost_scaling;
