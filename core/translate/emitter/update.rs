@@ -14,7 +14,7 @@ use crate::translate::plan::{update_changes_key, ColumnMask};
 use crate::translate::stmt_journal::any_effective_replace;
 use crate::{
     ast, emit_explain,
-    error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
+    error::ErrorAction,
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Index,
         EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
@@ -40,7 +40,7 @@ use crate::{
             affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
             has_post_update_fk_steps,
         },
-        insert::format_unique_violation_desc,
+        insert::{emit_rowid_conflict_halt, format_unique_violation_desc},
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
             EvalAt, IterationDirection, JoinOrderMember, JoinedTable, NonFromClauseSubquery,
@@ -58,7 +58,7 @@ use crate::{
     vdbe::{
         builder::{CursorKey, DmlColumnContext},
         insn::{
-            to_u32, CmpInsFlags, ConstraintInfo, HaltAction, IdxInsertFlags, InsertFlags, Insn,
+            to_u32, CmpInsFlags, ConstraintInfo, HaltError, IdxInsertFlags, InsertFlags, Insn,
             RegisterOrLiteral,
         },
         BranchOffset,
@@ -69,9 +69,8 @@ use compact_str::CompactString;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert, turso_assert_eq};
 
-/// Info about position of rowid alias in the table if present + whether the current UPDATE statement will update the rowid.
+/// Whether the current UPDATE statement will update the rowid.
 struct RowidUpdateInfo {
-    rowid_alias_index: Option<usize>,
     updates_rowid: bool,
     /// Whether a SET clause sets the rowid. When only a BEFORE trigger can set it, the new rowid
     /// is the old one until the trigger sets it.
@@ -86,11 +85,9 @@ fn rowid_update_info(
     columns_modified_by_triggers: &ColumnMask,
 ) -> RowidUpdateInfo {
     let columns = target_table.table.columns();
-    let rowid_alias_index = columns.iter().position(|column| column.is_rowid_alias());
     let set_columns = || set_clauses.iter().map(|set_clause| set_clause.column_index);
 
     RowidUpdateInfo {
-        rowid_alias_index,
         updates_rowid: update_changes_key(columns, set_columns(), columns_modified_by_triggers),
         set_clauses_update_rowid: update_changes_key(
             columns,
@@ -665,7 +662,6 @@ fn emit_notnull_constraint_check(
     skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || compact_str::format_compact!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
@@ -698,16 +694,14 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(
+        program.emit_halt_err_if_null(
+            target_reg,
+            HaltError::not_null(
                 table_name,
                 &table_column.name,
-            ))),
-            target_reg,
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: description(),
-            on_error: crate::error::ErrorAction::from_resolve_type(or_conflict),
-        });
+                ErrorAction::from_resolve_type(or_conflict),
+            ),
+        );
     }
     Ok(())
 }
@@ -1166,7 +1160,6 @@ fn emit_update_insns<'a>(
         set_clauses,
         columns_modified_by_triggers,
     );
-    let rowid_alias_index = rowid_update.rowid_alias_index;
     let updates_rowid = rowid_update.updates_rowid;
 
     let beg = program.alloc_registers(
@@ -1792,8 +1785,8 @@ fn emit_update_insns<'a>(
                 // ABORT/FAIL/ROLLBACK behavior
                 emit_rowid_conflict_halt(
                     program,
-                    &target_table,
-                    rowid_alias_index,
+                    target_table.namespace.id,
+                    &*target_table.table.require_btree()?,
                     target_reg,
                     effective_rowid_alias_conflict,
                 );
@@ -1839,7 +1832,6 @@ fn emit_update_insns<'a>(
                 start,
                 effective_rowid_reg,
                 rowid_set_clause_reg,
-                rowid_alias_index,
                 updates_rowid,
                 effective_rowid_alias_conflict,
                 statement_or_conflict,
@@ -2230,7 +2222,6 @@ fn emit_update_index_and_fk_checks(
     start: usize,
     effective_rowid_reg: usize,
     rowid_set_clause_reg: Option<usize>,
-    rowid_alias_index: Option<usize>,
     updates_rowid: bool,
     effective_rowid_alias_conflict: ResolveType,
     statement_or_conflict: Option<ResolveType>,
@@ -2573,8 +2564,8 @@ fn emit_update_index_and_fk_checks(
             });
             emit_rowid_conflict_halt(
                 program,
-                target_table,
-                rowid_alias_index,
+                target_table.namespace.id,
+                &*target_table.table.require_btree()?,
                 target_reg,
                 ResolveType::Abort,
             );
@@ -2805,45 +2796,6 @@ fn emit_rowid_replace<'a>(
     Ok(())
 }
 
-/// Halt with the PRIMARY KEY error for a new rowid that is already taken.
-fn emit_rowid_conflict_halt(
-    program: &mut ProgramBuilder,
-    target_table: &JoinedTable,
-    rowid_alias_index: Option<usize>,
-    target_reg: usize,
-    on_conflict: ResolveType,
-) {
-    let table_name = target_table.table.name();
-    let raw_desc = if let Some(idx) = rowid_alias_index {
-        compact_str::format_compact!(
-            "{table_name}.{}",
-            target_table.table.columns().get(idx).unwrap().name
-        )
-    } else {
-        compact_str::format_compact!("{table_name}.rowid")
-    };
-    program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-            target_table.namespace.id,
-            table_name,
-            target_table
-                .table
-                .btree()
-                .unwrap()
-                .primary_key_constraint_name
-                .clone(),
-            [rowid_alias_index.map_or("rowid", |idx| {
-                target_table.table.columns()[idx].name.as_str()
-            })],
-            [target_reg],
-        ))),
-        err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-        description: raw_desc,
-        on_error: HaltAction::Error(crate::error::ErrorAction::from_resolve_type(on_conflict)),
-        description_reg: None,
-    });
-}
-
 /// Halt with the UNIQUE error for the new key in `idx_start_reg..idx_start_reg + num_cols`.
 fn emit_unique_conflict_halt(
     program: &mut ProgramBuilder,
@@ -2862,13 +2814,10 @@ fn emit_unique_conflict_halt(
         idx_start_reg..idx_start_reg + num_cols,
     );
     emit_typed_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
-    let err_code = constraint_info.kind.sqlite_extended_result_code();
-    program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(constraint_info)),
-        err_code,
+    program.emit_halt_err(HaltError::Constraint {
+        info: constraint_info,
         description: format_unique_violation_desc(btree_table, index),
-        on_error: HaltAction::Error(crate::error::ErrorAction::from_resolve_type(on_conflict)),
-        description_reg: None,
+        action: ErrorAction::from_resolve_type(on_conflict),
     });
     Ok(())
 }

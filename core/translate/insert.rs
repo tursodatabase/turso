@@ -15,7 +15,7 @@ use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
-    error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
+    error::ErrorAction,
     schema::{
         self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, ResolvedFkRef,
         Table, SQLITE_SEQUENCE_TABLE_NAME,
@@ -60,7 +60,9 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorKey, CursorType, DmlColumnContext, ProgramBuilder, ProgramBuilderOpts},
-        insn::{to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn},
+        insn::{
+            to_u32, ConstraintInfo, FkCounterKind, HaltError, IdxInsertFlags, InsertFlags, Insn,
+        },
         BranchOffset,
     },
     Connection, LimboError, Result, VirtualTable,
@@ -180,10 +182,17 @@ pub(super) struct InsertEmitCtx<'a> {
     /// When present, RETURNING rows are buffered into an ephemeral table during the DML loop,
     /// then scanned back and yielded to the caller after all DML is complete.
     pub(super) returning_buffer: Option<ReturningBufferCtx>,
-    /// Ephemeral table of the rowids this statement inserted or updated, used
-    /// when a DO UPDATE must fail on such a row (see
-    /// [crate::dialect::WriteFacts::upsert_rejects_row_written_by_same_statement]).
-    pub(super) written_rowids_cursor_id: Option<usize>,
+    /// The rows that this statement inserted or updated, when a DO UPDATE must
+    /// fail on them.
+    pub(super) written_rows: Option<WrittenRows>,
+}
+
+/// See [crate::dialect::DialectChecks::check_do_update_of_written_row].
+pub(super) struct WrittenRows {
+    /// Ephemeral table of the rowids of the rows.
+    pub(super) rowids_cursor_id: usize,
+    /// The error of a DO UPDATE of one of the rows.
+    pub(super) error: LimboError,
 }
 
 impl<'a> InsertEmitCtx<'a> {
@@ -233,7 +242,7 @@ impl<'a> InsertEmitCtx<'a> {
             autoincrement_meta: None,
             namespace,
             returning_buffer: None,
-            written_rowids_cursor_id: None,
+            written_rows: None,
         })
     }
 }
@@ -788,20 +797,23 @@ pub(super) fn compile_insert(
         )?);
     }
 
-    if resolver
-        .facts()
-        .writes
-        .upsert_rejects_row_written_by_same_statement
-        && upsert_actions
-            .iter()
-            .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
+    if upsert_actions
+        .iter()
+        .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
     {
-        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(btree_table.clone()));
-        program.emit_insn(Insn::OpenEphemeral {
-            cursor_id,
-            is_table: true,
-        });
-        ctx.written_rowids_cursor_id = Some(cursor_id);
+        let checks = resolver.catalog.dialect.checks();
+        if let Err(error) = checks.check_do_update_of_written_row() {
+            let rowids_cursor_id =
+                program.alloc_cursor_id(CursorType::BTreeTable(btree_table.clone()));
+            program.emit_insn(Insn::OpenEphemeral {
+                cursor_id: rowids_cursor_id,
+                is_table: true,
+            });
+            ctx.written_rows = Some(WrittenRows {
+                rowids_cursor_id,
+                error,
+            });
+        }
     }
 
     if ctx.table.has_autoincrement && !is_mvcc {
@@ -1483,7 +1495,7 @@ pub(super) fn emit_remember_written_rowid(
     ctx: &InsertEmitCtx,
     rowid_reg: usize,
 ) {
-    let Some(cursor_id) = ctx.written_rowids_cursor_id else {
+    let Some(written_rows) = &ctx.written_rows else {
         return;
     };
     let empty_record_reg = program.alloc_register();
@@ -1495,7 +1507,7 @@ pub(super) fn emit_remember_written_rowid(
         affinity_str: None,
     });
     program.emit_insn(Insn::Insert {
-        cursor: cursor_id,
+        cursor: written_rows.rowids_cursor_id,
         key_reg: rowid_reg,
         record_reg: empty_record_reg,
         // The rowid comes from the row, not from NewRowid, so the insert has to
@@ -1881,13 +1893,7 @@ fn emit_rowid_generation(
             collation: CollationSeq::for_internal_values(),
         });
 
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: crate::error::SQLITE_FULL,
-            description: CompactString::const_new("database or disk is full"),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::DatabaseFull);
 
         program.preassign_label_to_next_insn(no_overflow_label);
 
@@ -2219,21 +2225,22 @@ fn emit_notnulls(
                     &row_names,
                 )?;
             }
-            program.emit_insn(Insn::HaltIfNull {
-                constraint_info: Some(Box::new(constraint_info)),
-                target_reg: check_reg,
-                err_code: SQLITE_CONSTRAINT_NOTNULL,
-                description: {
-                    let mut description = CompactString::with_capacity(
-                        ctx.table.name.as_str().len() + column_mapping.column.name.len() + 2,
-                    );
-                    description.push_str(ctx.table.name.as_str());
-                    description.push('.');
-                    description.push_str(&column_mapping.column.name);
-                    description
+            program.emit_halt_err_if_null(
+                check_reg,
+                HaltError::Constraint {
+                    info: constraint_info,
+                    description: {
+                        let mut description = CompactString::with_capacity(
+                            ctx.table.name.as_str().len() + column_mapping.column.name.len() + 2,
+                        );
+                        description.push_str(ctx.table.name.as_str());
+                        description.push('.');
+                        description.push_str(&column_mapping.column.name);
+                        description
+                    },
+                    action: ErrorAction::from_resolve_type(effective),
                 },
-                on_error: crate::error::ErrorAction::from_resolve_type(effective),
-            });
+            );
             program.preassign_label_to_next_insn(value_not_null);
         }
     }
@@ -2946,14 +2953,6 @@ impl InsertionKey<'_> {
             InsertionKey::RowidAlias(x) => x.register,
         }
     }
-
-    fn column_name(&self) -> &str {
-        match self {
-            InsertionKey::RowidAlias(x) => x.column.name.as_str(),
-            InsertionKey::LiteralRowid { .. } => ROWID_STRS[0],
-            InsertionKey::Autogenerated { .. } => ROWID_STRS[0],
-        }
-    }
 }
 
 /// Represents how a column in a table should be populated during an INSERT.
@@ -3593,14 +3592,10 @@ fn emit_pk_uniqueness_check(
                 &mut constraint_info,
                 &[],
             )?;
-            program.emit_insn(Insn::Halt {
-                constraint_info: Some(Box::new(constraint_info)),
-                err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
+            program.emit_halt_err(HaltError::Constraint {
+                info: constraint_info,
                 description: raw_desc,
-                on_error: crate::vdbe::insn::HaltAction::Error(
-                    crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
-                ),
-                description_reg: None,
+                action: ErrorAction::from_resolve_type(preflight.effective_on_conflict),
             });
         }
         program.preassign_label_to_next_insn(no_conflict);
@@ -3613,7 +3608,6 @@ fn emit_pk_uniqueness_check(
         rowid_reg: insertion.key_register(),
         target_pc: make_record_label,
     });
-    let rowid_column_name = insertion.key.column_name();
 
     // Conflict on rowid: attempt to route through UPSERT if it targets the PK, otherwise raise constraint.
     // emit Halt for every case *except* when upsert handles the conflict
@@ -3651,23 +3645,13 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc =
-            compact_str::format_compact!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
-        program.emit_insn(Insn::Halt {
-            constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-                ctx.namespace.id,
-                ctx.table.name.as_str(),
-                ctx.table.primary_key_constraint_name.clone(),
-                [rowid_column_name],
-                [insertion.key_register()],
-            ))),
-            err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: raw_desc,
-            on_error: crate::vdbe::insn::HaltAction::Error(
-                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
-            ),
-            description_reg: None,
-        });
+        emit_rowid_conflict_halt(
+            program,
+            ctx.namespace.id,
+            ctx.table,
+            insertion.key_register(),
+            preflight.effective_on_conflict,
+        );
     }
     program.preassign_label_to_next_insn(make_record_label);
     Ok(())
@@ -3835,15 +3819,10 @@ fn emit_unique_index_check(
             &mut constraint_info,
             &[],
         )?;
-        let err_code = constraint_info.kind.sqlite_extended_result_code();
-        program.emit_insn(Insn::Halt {
-            constraint_info: Some(Box::new(constraint_info)),
-            err_code,
+        program.emit_halt_err(HaltError::Constraint {
+            info: constraint_info,
             description: raw_desc,
-            on_error: crate::vdbe::insn::HaltAction::Error(
-                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
-            ),
-            description_reg: None,
+            action: ErrorAction::from_resolve_type(preflight.effective_on_conflict),
         });
     }
     program.preassign_label_to_next_insn(ok);
@@ -4396,6 +4375,32 @@ fn insert_select_temp_table(table: &Table, columns: &[InsertTarget]) -> Result<A
         crate::alloc::vec![],
         None,
     )))
+}
+
+/// Halt with the PRIMARY KEY error for the new rowid in `rowid_reg`, which
+/// another row of `table` already has.
+pub(super) fn emit_rowid_conflict_halt(
+    program: &mut ProgramBuilder,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    rowid_reg: usize,
+    on_conflict: ResolveType,
+) {
+    let table_name = table.name.as_str();
+    let key_name = table
+        .get_rowid_alias_column()
+        .map_or(ROWID_STRS[0], |(_, column)| column.name.as_str());
+    program.emit_halt_err(HaltError::Constraint {
+        info: ConstraintInfo::primary_key(
+            namespace,
+            table_name,
+            table.primary_key_constraint_name.clone(),
+            [key_name],
+            [rowid_reg],
+        ),
+        description: compact_str::format_compact!("{table_name}.{key_name}"),
+        action: ErrorAction::from_resolve_type(on_conflict),
+    });
 }
 
 /// Build the UNIQUE constraint error description to match sqlite
