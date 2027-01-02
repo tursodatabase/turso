@@ -686,6 +686,8 @@ impl CommitState {
 
             let db_id = database.db_id;
 
+            drop(database);
+
             if db_id != crate::MAIN_DB_ID
                 && connection
                     .database_schemas()
@@ -696,7 +698,6 @@ impl CommitState {
                 connection.bump_prepare_context_generation();
             }
 
-            drop(database);
             connection.end_abandoned_mvcc_commit(db_id);
         }
 

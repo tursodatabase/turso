@@ -2364,10 +2364,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
             }
             if !matches!(self.state, CommitState::Checkpoint { .. }) {
+                let prior_schema_cookie = self
+                    .header
+                    .read()
+                    .as_ref()
+                    .map(|header| header.schema_cookie.get());
                 self.mvcc_store.cleanup_dropped_commit(
                     self.tx_id,
                     self.connection.as_ref(),
                     self.db_id,
+                    self.did_commit_schema_change,
+                    prior_schema_cookie,
                 );
             }
         }
@@ -4136,12 +4143,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         != Some(tx_header.schema_cookie.get());
                 self.did_commit_schema_change = schema_did_change;
                 if schema_did_change {
-                    if self.db_id == crate::MAIN_DB_ID {
-                        let schema = self.connection.schema.read().clone();
-                        self.connection.db.update_schema_if_newer(schema);
-                    } else {
-                        self.connection.publish_database_schema(self.db_id);
-                    }
+                    publish_committed_schema(&self.connection, self.db_id);
                 }
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
@@ -7759,7 +7761,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             )
     }
 
-    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
+    fn cleanup_dropped_commit(
+        &self,
+        tx_id: TxID,
+        connection: &Connection,
+        db_id: usize,
+        did_commit_schema_change: bool,
+        prior_schema_cookie: Option<u32>,
+    ) {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
             match tx.shared.state.load() {
@@ -7789,9 +7798,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // removed TxID (https://github.com/tursodatabase/turso/issues/7477).
                 self.rewrite_live_versions_for_committed_tx(tx_id, end_ts);
                 if let Some(tx) = self.txs.get(&tx_id) {
+                    let tx_header = *tx.value().header.read();
+                    let schema_did_change = did_commit_schema_change
+                        || prior_schema_cookie != Some(tx_header.schema_cookie.get());
+
+                    if schema_did_change {
+                        publish_committed_schema(connection, db_id);
+                    }
+
                     self.notify_committed_dependents(tx.value());
                     self.unlock_commit_lock_if_held(tx.value());
                     self.publish_committed_tx(tx.value(), end_ts);
+
+                    if schema_did_change {
+                        self.last_committed_schema_change_ts
+                            .fetch_max(end_ts, Ordering::AcqRel);
+                    }
                 }
                 if self.is_exclusive_tx(&tx_id) {
                     self.release_exclusive_tx(&tx_id);
@@ -11253,6 +11275,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         } else {
             false
         }
+    }
+}
+
+fn publish_committed_schema(connection: &Connection, db_id: usize) {
+    if db_id == crate::MAIN_DB_ID {
+        let schema = connection.schema.read().clone();
+        connection.db.update_schema_if_newer(schema);
+    } else {
+        connection.publish_database_schema(db_id);
     }
 }
 

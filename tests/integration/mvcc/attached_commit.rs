@@ -819,6 +819,60 @@ fn commit_dropped_in_its_checkpoint_keeps_the_new_temp_table() {
     assert_eq!(ints(&conn, "SELECT v FROM temp.u"), vec![8]);
 }
 
+/// A database whose log record was written commits when the COMMIT statement is
+/// dropped before it finishes, so a table created in the main database or in an
+/// attached database stays in the schema of all connections and conflicts with
+/// an older concurrent writer.
+#[test]
+fn commit_dropped_after_log_write_keeps_new_tables() {
+    for (db_index, table, other_write) in [
+        (0, "main_created", "INSERT INTO m VALUES (99)"),
+        (1, "x.attached_created", "INSERT INTO x.p VALUES (99)"),
+    ] {
+        let (main, attached) = main_and_attached();
+        let conn = connect(&main, &attached);
+        let concurrent = connect(&main, &attached);
+        execute_all(&concurrent, &["BEGIN CONCURRENT", other_write]);
+
+        let create = format!("CREATE TABLE {table}(v INTEGER)");
+        let insert = format!("INSERT INTO {table} VALUES (7)");
+        execute_all(
+            &conn,
+            &[
+                "BEGIN",
+                "INSERT INTO m VALUES (1)",
+                "INSERT INTO x.p VALUES (5)",
+                &create,
+                &insert,
+            ],
+        );
+        // If `table` is in main, drop right after main's log write (skip = 0);
+        // if `table` is in `x`, drop right after `x`'s log write (skip = 1).
+        conn.set_yield_injector(Some(Arc::new(YieldAtDatabase {
+            point: CommitYieldPoint::LogRecordMarkedWritten.point(),
+            skip: AtomicUsize::new(db_index),
+        })));
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        assert!(
+            matches!(commit.step().unwrap(), StepResult::Yield),
+            "{table}"
+        );
+        drop(commit);
+
+        let select = format!("SELECT v FROM {table}");
+
+        for reader in [&conn, &connect(&main, &attached)] {
+            assert_eq!(ints(reader, &select), vec![7], "{table}");
+        }
+
+        let conflict = concurrent.execute("COMMIT").unwrap_err();
+        assert!(
+            matches!(conflict, LimboError::SchemaConflict),
+            "{table}: {conflict:?}"
+        );
+    }
+}
+
 /// A COMMIT that has written one database and still writes the other one does
 /// not hold the first one back: its log can be truncated.
 #[test]
