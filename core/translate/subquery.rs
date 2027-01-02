@@ -616,8 +616,7 @@ pub(super) fn plan_bound_query(
 /// [crate::translate::window::plan_windows]), so it is planned before the
 /// query that reads it.
 ///
-/// In a statement of a trigger, a virtual table whose module is not innocuous is an error, as in
-/// SQLite.
+/// In a trigger, a virtual table whose module is not innocuous is an error, as in SQLite.
 pub(super) fn plan_from_clause_subqueries(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
