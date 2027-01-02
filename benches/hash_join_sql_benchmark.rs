@@ -29,9 +29,28 @@
 //!   for each key. The probe keys have other letter case, so each match
 //!   compares two keys under NOCASE, and each probe that matches reads 4 rows.
 //!
-//! The joins probe with the 200,000 rows of `p`. The first table in FROM is the
-//! build side, because there are no statistics. The database is in memory, so the
-//! benchmarks measure CPU work and not disk IO.
+//! The joins above probe with the 200,000 rows of `p`. The first table in FROM
+//! is the build side, because there are no statistics. The database is in
+//! memory, so the benchmarks measure CPU work and not disk IO.
+//!
+//! The cases below join on an equality and a range. For them, the planner
+//! chooses between a hash join, a temporary index and a seek in the inner table
+//! for each outer row, and the seek can read most of the inner table for each
+//! outer row. Thus their tables are small:
+//!
+//! - join_range_2k_rows: `b.user_id = a.user_id AND b.id < a.id` in a table of
+//!   2,000 rows, 10 rows for each user.
+//! - left_join_constant_range_2k_rows: the same table in a LEFT JOIN with the
+//!   constant bound `b.id > 10`, which holds almost all rows.
+//! - range_and_key_join_3k_by_100k_rows: `rk.a = lk.x AND rk.id < lk.id * 10`,
+//!   with 3,000 outer rows and 100,000 inner rows, 100 inner rows for each key.
+//! - narrow_constant_range_left_join: 10 outer rows and 200,000 inner rows with
+//!   statistics, and `bo.id > 199990`, which holds 10 rows.
+//! - wide_constant_range_left_join: the same tables with `bo.id > 10`, which
+//!   holds almost all rows.
+//!
+//! ANALYZE runs only on the tables of the last two cases, so the other cases
+//! have no statistics.
 //!
 //! CodSpeed runs the whole process in a CPU simulation that is much slower than
 //! a real CPU, also the setup. Thus all cases share one database, whose tables
@@ -75,6 +94,18 @@ const SETUP: &[&str] = &[
     "INSERT INTO p SELECT value, value * 3 FROM generate_series(1, 200000)",
     "CREATE TABLE n(id INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, v INTEGER)",
     "INSERT INTO n SELECT value, 'Key_' || (value / 4), value FROM generate_series(1, 200000)",
+    "CREATE TABLE ev(id INTEGER PRIMARY KEY, user_id INTEGER)",
+    "INSERT INTO ev SELECT value, value % 200 FROM generate_series(1, 2000)",
+    "CREATE TABLE lk(id INTEGER PRIMARY KEY, x INTEGER)",
+    "INSERT INTO lk SELECT value, value % 1000 FROM generate_series(1, 3000)",
+    "CREATE TABLE rk(id INTEGER PRIMARY KEY, a INTEGER)",
+    "INSERT INTO rk SELECT value, value % 1000 FROM generate_series(1, 100000)",
+    "CREATE TABLE ao(id INTEGER PRIMARY KEY, k INTEGER)",
+    "INSERT INTO ao SELECT value, value + 89 FROM generate_series(1, 10)",
+    "CREATE TABLE bo(id INTEGER PRIMARY KEY, k INTEGER)",
+    "INSERT INTO bo SELECT value, value % 100 FROM generate_series(1, 200000)",
+    "ANALYZE ao",
+    "ANALYZE bo",
 ];
 
 struct Case {
@@ -130,6 +161,56 @@ const CASES: &[Case] = &[
         query: "SELECT count(*), sum(n.v) FROM n JOIN p ON n.t = 'key_' || p.k",
         plan: &["HASH JOIN p", "SCAN n"],
         result: &[66664, 6666633324],
+        spills: Some(false),
+    },
+    Case {
+        name: "join_range_2k_rows",
+        query: "SELECT count(*) FROM ev a JOIN ev b ON b.user_id = a.user_id AND b.id < a.id",
+        plan: &[
+            "SCAN ev AS a",
+            "SEARCH b USING INTEGER PRIMARY KEY (rowid<?)",
+        ],
+        result: &[9000],
+        spills: Some(false),
+    },
+    Case {
+        name: "left_join_constant_range_2k_rows",
+        query: "SELECT count(*), count(b.id) FROM ev a \
+                LEFT JOIN ev b ON b.user_id = a.user_id AND b.id > 10",
+        plan: &[
+            "SCAN ev AS a",
+            "SEARCH b USING INTEGER PRIMARY KEY (rowid>?) LEFT-JOIN",
+        ],
+        result: &[19900, 19900],
+        spills: Some(false),
+    },
+    Case {
+        name: "range_and_key_join_3k_by_100k_rows",
+        query: "SELECT count(*), sum(rk.id) FROM lk JOIN rk ON rk.a = lk.x AND rk.id < lk.id * 10",
+        plan: &["HASH JOIN lk", "SCAN rk"],
+        result: &[45012, 449940280],
+        spills: Some(false),
+    },
+    Case {
+        name: "narrow_constant_range_left_join",
+        query: "SELECT count(*), count(bo.id) FROM ao \
+                LEFT JOIN bo ON bo.k = ao.k AND bo.id > 199990",
+        plan: &[
+            "SCAN ao",
+            "SEARCH bo USING INTEGER PRIMARY KEY (rowid>?) LEFT-JOIN",
+        ],
+        result: &[10, 9],
+        spills: Some(false),
+    },
+    Case {
+        name: "wide_constant_range_left_join",
+        query: "SELECT count(*), count(bo.id) FROM ao \
+                LEFT JOIN bo ON bo.k = ao.k AND bo.id > 10",
+        plan: &[
+            "SCAN ao",
+            "SEARCH bo USING INTEGER PRIMARY KEY (rowid>?) LEFT-JOIN",
+        ],
+        result: &[20000, 20000],
         spills: Some(false),
     },
 ];
